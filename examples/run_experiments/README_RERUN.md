@@ -33,13 +33,14 @@ cd Frontier/examples/run_experiments
 ./run_experiments.sh
 ```
 
-默认跑 `core` 实验集（87 个配置）：
+默认跑 `core` 实验集（95 个配置）：
 
 - 2 个基线校验（8 请求，stream 0/3）
 - 31 个 Burst 配比（2/4/6/8/12/16 张 H200，含 6 个 AF2/AF4 对照）
 - 7 个多 attention replica 并行点（8:8 / 4:12 / 6:10 / 8:16 / 16:8 / 8:24 / 16:16）
 - 33 个 Poisson 在线点（64 请求，QPS 20/50/100/150/250）
 - 4 个 M2N 敏感性点（AF1，Direct vs HostBounce，0/20 µs）
+- 8 个 AllReduce 敏感性点（AF1，ring 0/1/2/5/10/20 µs，local-copy 0/5 µs）
 - 10 个权重流式点（0/1/2/3 层，AF1，单/双 FFN 副本，流式下的 P:D 配比）
 
 每个配置写到独立目录：
@@ -81,6 +82,9 @@ Frontier/outputs/runs/<YYYYmmdd_HHMMSS>_<commit>/
 # 只跑 Poisson 在线
 ./run_experiments.sh --stage gpu_scale_poisson --workers 3
 
+# 只跑 AllReduce 固定延迟 + local-copy 对照
+./run_experiments.sh --stage allreduce_sensitivity --workers 3
+
 # 只跑多 attention replica 并行（当前可跑）
 ./run_experiments.sh --stage attn_stage_parallel --workers 3
 
@@ -106,8 +110,8 @@ Frontier/outputs/runs/<YYYYmmdd_HHMMSS>_<commit>/
 | 名称                     | 内容                                                 | 大约配置数 |
 | ------------------------ | ---------------------------------------------------- | ---------: |
 | `--profile smoke`        | 基线 + 4 个关键配比（含 AF4 回归）                   |          5 |
-| `--profile core`（默认） | 配比 + 多 attention replica + 在线 + 关键 M2N + 流式 |         87 |
-| `--profile full`         | core + AF2/AF4 全对照 + 全部 M2N/流式                |        136 |
+| `--profile core`（默认） | 配比 + 多 attention replica + 在线 + 关键 M2N/AllReduce + 流式 |         95 |
+| `--profile full`         | core + AF2/AF4 全对照 + 全部 M2N/AllReduce/流式      |        144 |
 | `--suite calibration10`  | 官方 `tests/performance/qwen3_4b_pdaf` 10-case       |         10 |
 | `--stage online_long`    | 400 请求 × 5 种子（不在任何 profile 里默认跑）       |         20 |
 
@@ -294,6 +298,12 @@ uv pip install --python .venv/bin/python -e .
 - **M2N**：默认 `p2p_protocol=host_bounce`，366 Gbps 只计 IB 段；
   每层 PCIe 段由 HPP2 CPU-overhead 表计。不要再叠加 122.44 Gbps
   的单段有效带宽。
+- **AllReduce**：`allreduce_sensitivity` 只改 DECODE_FFN（HPP2 TP16）
+  的 all-reduce，attention/prefill 保持基线；ring 点只改固定延迟，
+  `local_ddr_copy` 点的倍率在预检时从 `all_reduce.csv` 的
+  local-copy/ring 比值读取（当前约 3.5239×），放大传输项，固定延迟不放大；
+  实际倍率写入 manifest 和 summary。analytical CC 没有独立的 local-copy
+  backend 模式，这是 sensitivity 口径，不是实现切换。
 - **KV**：当前仍按 NVLink 3172.5 Gbps 计，12/16 卡跨节点时偏乐观
   （issue #10）。
 - **HPP2 SRAM**：仍按 192 MiB 名义容量；170 MB 可用口径尚未落地
@@ -348,6 +358,7 @@ _add(
 - Burst 配比的 H200 卡数、P/D 拓扑、AF、TTFT、TPOT、E2E、tok/s/卡；
 - Poisson 每个 QPS 点的 TTFT/TPOT/E2E/完成请求数；
 - M2N 协议/带宽/延迟对比；
+- AllReduce ring 固定延迟与 local-copy 对照；
 - 权重流式的层数、FFN 副本、AF 对比；
 - 关键对照：16 卡 8:8 / 6:10 / 4:12、12 卡 4:8、8 卡 TP1、AF1/AF2/AF4。
 
