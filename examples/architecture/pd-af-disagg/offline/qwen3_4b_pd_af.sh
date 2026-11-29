@@ -20,6 +20,10 @@
 #     - <=8 H200 total (same_node):  NVLink_IntraNode (measured LUT, ~3172.5 Gbps / 0.0208 ms)
 #     - >8 H200 total (cross_node):  RDMA_IB_400G_Direct (400 Gbps SOL, ~1.51 ms @ 512 tok)
 #   HPP2 ring:  2984 Gbps intra-node (373 GB/s), 0 latency
+#
+# Topology overrides:
+#   PREFILL_REPLICAS / PREFILL_TP        default 1 / 8
+#   DECODE_ATTN_REPLICAS / DECODE_ATTN_TP default 1 / 8
 
 set -euo pipefail
 
@@ -66,6 +70,27 @@ if [ "$KV_PD_PLACEMENT" = "same_node" ] && [ "$H200_TOTAL_CARDS" -gt 8 ] && [ "$
   fi
   echo "WARNING: Running infeasible KV_PD_PLACEMENT=same_node on ${H200_TOTAL_CARDS} H200 GPUs with KV_ALLOW_INFEASIBLE_PLACEMENT=1." >&2
 fi
+
+PREFILL_REPLICAS="${PREFILL_REPLICAS:-1}"
+PREFILL_TP="${PREFILL_TP:-8}"
+DECODE_ATTN_REPLICAS="${DECODE_ATTN_REPLICAS:-1}"
+DECODE_ATTN_TP="${DECODE_ATTN_TP:-8}"
+
+# Validate and normalize topology overrides before they reach CLI or Bash
+# arithmetic.  Leading zeros are accepted but converted to base 10.
+for topology_var in PREFILL_REPLICAS PREFILL_TP DECODE_ATTN_REPLICAS DECODE_ATTN_TP; do
+  topology_value="${!topology_var}"
+  if [[ ! "$topology_value" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: $topology_var must be a positive decimal integer, got '$topology_value'" >&2
+    exit 2
+  fi
+  topology_normalized=$((10#$topology_value))
+  if (( topology_normalized <= 0 )); then
+    echo "ERROR: $topology_var must be a positive decimal integer, got '$topology_value'" >&2
+    exit 2
+  fi
+  printf -v "$topology_var" '%d' "$topology_normalized"
+done
 
 cd "$REPO_ROOT"
 

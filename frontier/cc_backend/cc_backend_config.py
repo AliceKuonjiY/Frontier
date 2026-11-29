@@ -112,6 +112,7 @@ class AnalyticalCCBackendConfig(BaseCCBackendConfig):
         network_bandwidth_gbps: Network bandwidth in Gbps
         network_latency_us: Network latency in microseconds
         intra_node_bandwidth_gbps: Intra-node bandwidth in Gbps (NVLink)
+        all_reduce_time_scale: Multiplier on the all-reduce transfer term only
     """
 
     network_bandwidth_gbps: float = field(
@@ -125,6 +126,16 @@ class AnalyticalCCBackendConfig(BaseCCBackendConfig):
     intra_node_bandwidth_gbps: float = field(
         default=600.0,
         metadata={"help": "Intra-node bandwidth in Gbps (NVLink)."},
+    )
+    all_reduce_time_scale: float = field(
+        default=1.0,
+        metadata={
+            "help": (
+                "Multiplier applied to the predictive all-reduce transfer term "
+                "(not the fixed latency). 1.0 keeps the ring model; HPP2's "
+                "local-DDR-copy estimate is about 3.5239x the ring estimate."
+            )
+        },
     )
 
     @staticmethod
