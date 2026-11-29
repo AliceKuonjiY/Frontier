@@ -1329,6 +1329,17 @@ class ClusterConfig(ClusterRoleConfigBuilder, ClusterTopologySummary):
             "mode_dependency": "pd-af-disaggregation",
         },
     )
+    decode_ffn_cc_backend_config_all_reduce_time_scale: Optional[float] = field(
+        default=None,
+        metadata={
+            "help": (
+                "Multiplier on the all-reduce transfer term for decode FFN "
+                "cluster CC backend (analytical mode). 1.0 keeps ring; "
+                "3.5239 emulates the HPP2 local-DDR-copy estimate."
+            ),
+            "mode_dependency": "pd-af-disaggregation",
+        },
+    )
     decode_ffn_cc_backend_config_repo_root: Optional[str] = field(
         default=None,
         metadata={
