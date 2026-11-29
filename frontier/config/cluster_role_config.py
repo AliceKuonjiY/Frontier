@@ -422,6 +422,7 @@ class ClusterRoleConfigBuilder:
             network_bandwidth_gbps=get_value("network_bandwidth_gbps", 100.0),
             network_latency_us=get_value("network_latency_us", 1.0),
             intra_node_bandwidth_gbps=get_value("intra_node_bandwidth_gbps", 600.0),
+            all_reduce_time_scale=get_value("all_reduce_time_scale", 1.0),
         )
 
     def _create_vidur_cc_backend_config(

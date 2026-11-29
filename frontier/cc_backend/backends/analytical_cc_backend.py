@@ -61,10 +61,17 @@ class AnalyticalCCBackend(BaseCCBackend):
         self._bandwidth_gbps = config.network_bandwidth_gbps
         self._latency_us = config.network_latency_us
         self._intra_node_bandwidth_gbps = config.intra_node_bandwidth_gbps
+        self._all_reduce_time_scale = float(config.all_reduce_time_scale)
+        if self._all_reduce_time_scale <= 0:
+            raise ValueError(
+                "all_reduce_time_scale must be > 0, "
+                f"got {self._all_reduce_time_scale}"
+            )
 
         logger.info(
             f"AnalyticalCCBackend initialized with bandwidth={self._bandwidth_gbps} Gbps, "
-            f"latency={self._latency_us} us, intra_node_bandwidth={self._intra_node_bandwidth_gbps} Gbps"
+            f"latency={self._latency_us} us, intra_node_bandwidth={self._intra_node_bandwidth_gbps} Gbps, "
+            f"all_reduce_time_scale={self._all_reduce_time_scale}"
         )
 
     def _calculate_time(
@@ -72,17 +79,20 @@ class AnalyticalCCBackend(BaseCCBackend):
         data_size_bytes: int,
         num_devices: int,
         is_intra_node: bool = True,
+        transfer_time_scale: float = 1.0,
     ) -> float:
         """
         Calculate communication time using analytical formula.
 
         The formula used is:
-            time_ms = latency_ms + (data_size_bytes / bandwidth_bytes_per_ms)
+            time_ms = latency_ms + transfer_time_scale * (data_size_bytes / bandwidth_bytes_per_ms)
 
         Args:
             data_size_bytes: Size of data in bytes
             num_devices: Number of participating devices
             is_intra_node: Whether communication is intra-node (uses higher bandwidth)
+            transfer_time_scale: Multiplier on the bandwidth term only; the
+                fixed latency is not scaled.
 
         Returns:
             Communication time in milliseconds (non-negative)
@@ -99,8 +109,10 @@ class AnalyticalCCBackend(BaseCCBackend):
         # Convert latency from us to ms
         latency_ms = self._latency_us / 1000
 
-        # time = latency + (data_size / bandwidth)
-        time_ms = latency_ms + (data_size_bytes / bandwidth_bytes_per_ms)
+        # time = latency + transfer_time_scale * (data_size / bandwidth)
+        time_ms = latency_ms + transfer_time_scale * (
+            data_size_bytes / bandwidth_bytes_per_ms
+        )
 
         logger.debug(
             f"_calculate_time: data_size={data_size_bytes} bytes, "
@@ -145,7 +157,11 @@ class AnalyticalCCBackend(BaseCCBackend):
         # Ring all-reduce data volume: 2 * (n-1) / n * data_size
         effective_data_size = 2 * (num_devices - 1) / num_devices * data_size_bytes
 
-        result = self._calculate_time(effective_data_size, num_devices)
+        result = self._calculate_time(
+            effective_data_size,
+            num_devices,
+            transfer_time_scale=self._all_reduce_time_scale,
+        )
 
         logger.debug(
             f"predict_allreduce: data_size={data_size_bytes}, num_devices={num_devices}, "

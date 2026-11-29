@@ -568,3 +568,42 @@ def test_run_one_honours_cancellation_before_spawn(tmp_path: Path) -> None:
     finally:
         runner.CANCEL_EVENT.clear()
     assert (name, row, err, elapsed) == ("g16_p8_d8_tp2", None, "cancelled", 0.0)
+
+
+def test_allreduce_sensitivity_covers_latency_sweep_and_local_copy() -> None:
+    cfgs = [
+        c for c in runner.build_all_configs() if c.stage == "allreduce_sensitivity"
+    ]
+    ring_latencies = {c.cc_latency_us for c in cfgs if c.cc_model == "ring"}
+    local_latencies = {c.cc_latency_us for c in cfgs if c.cc_model == "local_ddr_copy"}
+
+    assert ring_latencies == {0.0, 1.0, 2.0, 5.0, 10.0, 20.0}
+    assert local_latencies == {0.0, 5.0}
+    expected_scale = runner.LOCAL_COPY_SCALE
+    assert expected_scale == pytest.approx(3.5238545, rel=1e-6)
+    assert runner.allreduce_local_copy_scale() == pytest.approx(
+        expected_scale, rel=1e-9
+    )
+    for cfg in cfgs:
+        assert cfg.num_req == 32
+        assert (cfg.p_rep, cfg.p_tp, cfg.d_rep, cfg.d_tp) == (4, 2, 4, 2)
+        if cfg.cc_model == "local_ddr_copy":
+            assert cfg.cc_allreduce_scale == pytest.approx(expected_scale)
+        else:
+            assert cfg.cc_allreduce_scale == 1.0
+
+
+def test_build_command_passes_allreduce_latency_and_scale() -> None:
+    exp = next(
+        c
+        for c in runner.build_all_configs()
+        if c.name == "ar_g16_p8d8_af1_localcopy_lat5us"
+    )
+    cmd = runner.build_command(exp)
+
+    latency_flag = "--cluster_config_decode_ffn_cc_backend_config_network_latency_us"
+    scale_flag = "--cluster_config_decode_ffn_cc_backend_config_all_reduce_time_scale"
+    assert cmd[cmd.index(latency_flag) + 1] == "5.0"
+    assert cmd[cmd.index(scale_flag) + 1] == str(exp.cc_allreduce_scale)
+    assert cmd[cmd.index("--analytical_cc_backend_config_network_latency_us") + 1] == "0.0"
+    assert cmd[cmd.index("--analytical_cc_backend_config_all_reduce_time_scale") + 1] == "1.0"
