@@ -300,9 +300,10 @@ uv pip install --python .venv/bin/python -e .
   的单段有效带宽。
 - **AllReduce**：`allreduce_sensitivity` 只改 DECODE_FFN（HPP2 TP16）
   的 all-reduce，attention/prefill 保持基线；ring 点只改固定延迟，
-  `local_ddr_copy` 点用 `all_reduce.csv` 的 local-copy/ring 比值
-  （约 3.5239×）放大传输项，固定延迟不放大。analytical CC 没有独立的
-  local-copy backend 模式，这是 sensitivity 口径，不是实现切换。
+  `local_ddr_copy` 点的倍率在预检时从 `all_reduce.csv` 的
+  local-copy/ring 比值读取（当前约 3.5239×），放大传输项，固定延迟不放大；
+  实际倍率写入 manifest 和 summary。analytical CC 没有独立的 local-copy
+  backend 模式，这是 sensitivity 口径，不是实现切换。
 - **KV**：当前仍按 NVLink 3172.5 Gbps 计，12/16 卡跨节点时偏乐观
   （issue #10）。
 - **HPP2 SRAM**：仍按 192 MiB 名义容量；170 MB 可用口径尚未落地

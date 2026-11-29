@@ -62,9 +62,12 @@ class AnalyticalCCBackend(BaseCCBackend):
         self._latency_us = config.network_latency_us
         self._intra_node_bandwidth_gbps = config.intra_node_bandwidth_gbps
         self._all_reduce_time_scale = float(config.all_reduce_time_scale)
-        if self._all_reduce_time_scale <= 0:
+        if (
+            not math.isfinite(self._all_reduce_time_scale)
+            or self._all_reduce_time_scale <= 0
+        ):
             raise ValueError(
-                "all_reduce_time_scale must be > 0, "
+                "all_reduce_time_scale must be finite and > 0, "
                 f"got {self._all_reduce_time_scale}"
             )
 

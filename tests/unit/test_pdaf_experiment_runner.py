@@ -593,6 +593,18 @@ def test_allreduce_sensitivity_covers_latency_sweep_and_local_copy() -> None:
             assert cfg.cc_allreduce_scale == 1.0
 
 
+def test_apply_allreduce_local_copy_scale_uses_resolved_ratio() -> None:
+    cfgs = runner.build_all_configs(local_copy_scale=9.5)
+    applied = runner.apply_allreduce_local_copy_scale(cfgs, 3.75)
+    by_name = {c.name: c for c in applied}
+
+    local = by_name["ar_g16_p8d8_af1_localcopy_lat0us"]
+    ring = by_name["ar_g16_p8d8_af1_ring_lat0us"]
+    assert local.cc_allreduce_scale == 3.75
+    assert ring.cc_allreduce_scale == 1.0
+    assert local.note == "local DDR copy 等效：ring 传输项按 all_reduce.csv 比值放大"
+
+
 def test_build_command_passes_allreduce_latency_and_scale() -> None:
     exp = next(
         c

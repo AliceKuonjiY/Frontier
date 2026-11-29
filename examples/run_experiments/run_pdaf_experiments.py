@@ -71,7 +71,7 @@ import tempfile
 import threading
 import time
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from importlib.metadata import PackageNotFoundError, version as package_version
 from importlib.util import find_spec
 
@@ -247,7 +247,19 @@ def allreduce_local_copy_scale() -> float:
             ratios.append(local_ms / ring_ms)
     if not ratios:
         raise RuntimeError(f"no valid 16-rank all-reduce rows in {path}")
-    return statistics.median(ratios)
+    # Round to the same precision as LOCAL_COPY_SCALE so the default listing
+    # and a preflight-resolved run produce identical config fingerprints.
+    return round(statistics.median(ratios), 10)
+
+
+def apply_allreduce_local_copy_scale(
+    cfgs: Iterable[Experiment], scale: float
+) -> list[Experiment]:
+    """Return configs with local-copy points pinned to the profiling ratio."""
+    return [
+        replace(c, cc_allreduce_scale=scale) if c.cc_model == "local_ddr_copy" else c
+        for c in cfgs
+    ]
 
 
 BURST_SPECS: list[tuple[str, tuple[int, int], tuple[int, int]]] = [
@@ -311,7 +323,9 @@ ONLINE_SPECS: list[tuple[str, tuple[int, int], tuple[int, int], int, int]] = [
 ]
 
 
-def build_all_configs() -> list[Experiment]:
+def build_all_configs(
+    local_copy_scale: float = LOCAL_COPY_SCALE,
+) -> list[Experiment]:
     cfgs: list[Experiment] = []
 
     # 0) 基线校验：8 请求，512:64，对应 RUN_QWEN3_4B_PD_AF.md
@@ -567,7 +581,6 @@ def build_all_configs() -> list[Experiment]:
     #    统一 32 请求、8:8 AF1、HostBounce 366G；all-reduce 走 FFN TP16。
     #    local-copy 没有独立的 backend 模式，用 CSV 中的
     #    local_ddr_copy / ring 比值放大 all-reduce 传输项。
-    local_copy_scale = LOCAL_COPY_SCALE
     for lat_us in (0, 1, 2, 5, 10, 20):
         _add(
             cfgs,
@@ -595,7 +608,7 @@ def build_all_configs() -> list[Experiment]:
             cc_allreduce_scale=local_copy_scale,
             cc_model="local_ddr_copy",
             tier="core",
-            note=f"local DDR copy 等效：ring 时间 × {local_copy_scale:.4f}",
+            note="local DDR copy 等效：ring 传输项按 all_reduce.csv 比值放大",
         )
 
     # 5) 权重流式：0/1/2/3 层，AF1 为主；AF2/AF4 只做 full 对照
@@ -2028,8 +2041,8 @@ def write_summary(rows: list[dict[str, Any]], path: Path, manifest: dict[str, An
         out.append("")
         out.append(
             "> 仅改 DECODE_FFN（HPP2 TP16）的 all-reduce；attention/prefill 保持基线。"
-            "`ring` 使用 analytical CC 的 ring 公式；`local_ddr_copy` 用 "
-            "`all_reduce.csv` 的 local-copy/ring 比值放大传输项，固定延迟不放大。"
+            "`ring` 使用 analytical CC 的 ring 公式；`local_ddr_copy` 的倍率"
+            "在预检时从 `all_reduce.csv` 读取，放大传输项，固定延迟不放大。"
         )
         out.append("")
 
@@ -2289,7 +2302,11 @@ def resolve_output_dir(path: Path | None, *, create: bool) -> Path:
     return resolved
 
 
-def preflight(selection_label: str, stages: set[str], selected: list[Experiment]) -> None:
+def preflight(
+    selection_label: str,
+    stages: set[str],
+    selected: list[Experiment],
+) -> float | None:
     errors: list[str] = []
     if not (REPO_ROOT / ".git").exists():
         errors.append(f"Frontier 不是 git 仓库：{REPO_ROOT}")
@@ -2349,6 +2366,25 @@ def preflight(selection_label: str, stages: set[str], selected: list[Experiment]
         )
         raise SystemExit(2)
 
+    local_copy_scale: float | None = None
+    if any(c.cc_model == "local_ddr_copy" for c in selected):
+        try:
+            local_copy_scale = allreduce_local_copy_scale()
+        except Exception as exc:
+            print("预检失败：", file=sys.stderr)
+            print(
+                f"  - 无法从 all_reduce.csv 读取 local-copy 倍率：{exc}",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+        if not math.isfinite(local_copy_scale) or local_copy_scale <= 0:
+            print("预检失败：", file=sys.stderr)
+            print(
+                f"  - all_reduce.csv 得到非法 local-copy 倍率：{local_copy_scale!r}",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+
     git = git_info()
     print("预检通过")
     print(f"  Frontier : {REPO_ROOT}")
@@ -2359,10 +2395,19 @@ def preflight(selection_label: str, stages: set[str], selected: list[Experiment]
     print(f"  Python   : {sys.executable} ({platform.python_version()})")
     if git["branch"] != "qwen3-4b-pd-af-simulator":
         print(f"  WARNING  : 当前分支不是 qwen3-4b-pd-af-simulator，而是 {git['branch']}")
+    if local_copy_scale is not None:
+        print(
+            "  allreduce local-copy scale: "
+            f"{local_copy_scale:.10f} (all_reduce.csv)"
+        )
+    return local_copy_scale
 
 
-def select_configs(args: argparse.Namespace) -> list[Experiment]:
-    all_cfgs = build_all_configs()
+def select_configs(
+    args: argparse.Namespace,
+    local_copy_scale: float = LOCAL_COPY_SCALE,
+) -> list[Experiment]:
+    all_cfgs = build_all_configs(local_copy_scale=local_copy_scale)
     by_name = {c.name: c for c in all_cfgs}
     if len(by_name) != len(all_cfgs):
         raise RuntimeError("实验名重复，请检查 build_all_configs()")
@@ -2489,7 +2534,9 @@ def main() -> int:
         return 0
 
     stages = {c.stage for c in selected}
-    preflight(selection_label, stages, selected)
+    local_copy_scale = preflight(selection_label, stages, selected)
+    if local_copy_scale is not None:
+        selected = apply_allreduce_local_copy_scale(selected, local_copy_scale)
 
     if args.dry_run:
         preview_dir = resolve_output_dir(args.output_dir, create=False)
@@ -2565,7 +2612,13 @@ def main() -> int:
         source = current_source(git, exclude_paths=[output_dir])
         source_fp = source_fingerprint(source)
         predictor_cache_dir = resolve_predictor_cache(output_dir)
-        all_cfgs = build_all_configs()
+        all_cfgs = build_all_configs(
+            local_copy_scale=(
+                local_copy_scale
+                if local_copy_scale is not None
+                else LOCAL_COPY_SCALE
+            )
+        )
         all_run_fps = {c.name: run_fingerprint(c, source) for c in all_cfgs}
         config_fps = {c.name: config_fingerprint(c) for c in selected}
         run_fps = {c.name: all_run_fps[c.name] for c in selected}
@@ -2628,6 +2681,12 @@ def main() -> int:
             "include_experimental": bool(args.include_experimental),
             "force": bool(args.force),
             "stages": sorted(stages),
+            "allreduce_local_copy_scale": local_copy_scale,
+            "allreduce_local_copy_source": (
+                "data/profiling/network/hpp2_16rank/all_reduce.csv"
+                if local_copy_scale is not None
+                else None
+            ),
             "workers": args.workers,
             "training_threads": args.training_threads,
             "timeout_s": args.timeout,

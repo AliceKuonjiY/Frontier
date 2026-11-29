@@ -71,6 +71,7 @@ def test_fixed_latency_is_not_scaled() -> None:
     assert with_latency - scaled_transfer == pytest.approx(0.005, abs=1e-12)
 
 
-def test_rejects_non_positive_scale() -> None:
+@pytest.mark.parametrize("scale", [0.0, -1.0, float("nan"), float("inf")])
+def test_rejects_non_positive_or_non_finite_scale(scale: float) -> None:
     with pytest.raises(ValueError, match="all_reduce_time_scale"):
-        _backend(scale=0.0)
+        _backend(scale=scale)
