@@ -1621,25 +1621,6 @@ def source_fingerprint(source: dict[str, Any]) -> str:
     return _sha256_text(payload)
 
 
-def pending_marker_active(path: Path, current_fingerprint: str | None) -> bool:
-    """Whether a pending marker belongs to the current source snapshot.
-
-    Corrupt or old-format markers are treated as active conservatively.  A
-    valid marker from another source snapshot is stale and must not block a
-    restored historical result.
-    """
-    if not path.is_file():
-        return False
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return True
-    recorded = data.get("run_fingerprint") if isinstance(data, dict) else None
-    if not isinstance(recorded, str) or not recorded:
-        return True
-    return current_fingerprint is not None and recorded == current_fingerprint
-
-
 def load_existing_rows(results_csv: Path) -> list[dict[str, Any]]:
     if not results_csv.exists():
         return []
@@ -1759,21 +1740,14 @@ def _table(headers: list[str], rows: Iterable[Iterable[Any]]) -> str:
 
 def write_summary(rows: list[dict[str, Any]], path: Path, manifest: dict[str, Any], failures: list[tuple[str, str]]) -> None:
     all_rows = rows
-    current_fps = manifest.get("current_fingerprints") or {
-        e.get("name"): e.get("run_fingerprint")
-        for e in manifest.get("experiments", [])
-        if isinstance(e, dict) and e.get("name")
-    }
     pending_set = set(manifest.get("pending", []))
-    valid_names = set(manifest.get("valid_current_names", current_fps.keys()))
+    valid_names = set(manifest.get("valid_current_names", []))
     invalid_names = set(manifest.get("invalid_current_names", []))
-    # Rankings and calibration views must use only rows whose fixed publication
-    # was validated.  Historical rows stay in the CSV and provenance table.
+    # Same-directory reuse: any published row with complete metrics is usable,
+    # regardless of its historical source fingerprint.
     rows = [
         r for r in all_rows
-        if r.get("run_fingerprint")
-        and r["run_fingerprint"] == current_fps.get(r["name"])
-        and r["name"] in valid_names
+        if r.get("name") in valid_names
         and r["name"] not in pending_set
         and r["name"] not in invalid_names
     ]
@@ -1802,7 +1776,7 @@ def write_summary(rows: list[dict[str, Any]], path: Path, manifest: dict[str, An
     historical = max(0, len(all_rows) - len(rows) - len(pending_in_table))
     out.append(
         f"- 结果 {len(all_rows)} 条（历史尝试 {manifest.get('num_attempts', '—')}；"
-        f"当前源码 {len(rows)}，历史 {historical}，待重跑 {len(pending_set)}；"
+        f"可复用 {len(rows)}，历史/无效 {historical}，待重跑 {len(pending_set)}；"
         f"本次运行 {manifest.get('num_run', '—')}，"
         f"缓存 {manifest.get('num_cached', '—')}）；失败 {len(failures)}"
         + (f"；中断取消 {cancelled}" if cancelled else "")
@@ -2031,8 +2005,8 @@ def write_summary(rows: list[dict[str, Any]], path: Path, manifest: dict[str, An
                 state = "指标缺失"
             elif not fp:
                 state = "无指纹"
-            elif fp == current_fps.get(name) and name in valid_names:
-                state = "当前"
+            elif name in valid_names:
+                state = "可复用"
             else:
                 state = "旧/不匹配"
             provenance_rows.append([
@@ -2151,6 +2125,31 @@ def _create_unique_run_dir(commit: str) -> Path:
         except FileExistsError:
             continue
     raise RuntimeError(f"无法为 {stamp}_{commit} 创建唯一输出目录")
+
+
+def resolve_predictor_cache(output_dir: Path, *, create: bool = True) -> Path:
+    """Stable per-output-directory predictor cache.
+
+    Reuse the existing cache regardless of source fingerprint so reruns do not
+    retrain models.  Older layouts stored caches under
+    ``predictor_cache/<source_fp>/``; when the parent has no model files yet,
+    keep using the newest such subdirectory.
+    """
+    root = output_dir / "predictor_cache"
+    if root.exists():
+        if any(root.glob("*.pkl")):
+            return root
+        subdirs = [p for p in root.iterdir() if p.is_dir()]
+        if subdirs:
+            return max(subdirs, key=lambda p: p.stat().st_mtime_ns)
+    # Fall back to the repository-level shared cache so a fresh output
+    # directory does not trigger a full retrain.
+    shared = REPO_ROOT / "cache"
+    if shared.exists() and any(shared.glob("*.pkl")):
+        return shared
+    if create:
+        root.mkdir(parents=True, exist_ok=True)
+    return root
 
 
 def resolve_output_dir(path: Path | None, *, create: bool) -> Path:
@@ -2379,9 +2378,7 @@ def main() -> int:
         OUT_ROOT = preview_dir / "outputs"
         METRICS_ROOT = OUT_ROOT / "qwen3_4b" / "offline_batch"
         RESULTS_CSV = preview_dir / "sweep_results.csv"
-        preview_cache = preview_dir / "predictor_cache" / source_fingerprint(
-            current_source()
-        )
+        preview_cache = resolve_predictor_cache(preview_dir, create=False)
         print(f"\n将执行 {len(selected)} 个配置（dry-run，不创建目录）：")
         for c in selected:
             print(f"  {c.name}")
@@ -2449,8 +2446,7 @@ def main() -> int:
         git = git_info(exclude_paths=[output_dir])
         source = current_source(git, exclude_paths=[output_dir])
         source_fp = source_fingerprint(source)
-        predictor_cache_dir = output_dir / "predictor_cache" / source_fp
-        predictor_cache_dir.mkdir(parents=True, exist_ok=True)
+        predictor_cache_dir = resolve_predictor_cache(output_dir)
         all_cfgs = build_all_configs()
         all_run_fps = {c.name: run_fingerprint(c, source) for c in all_cfgs}
         config_fps = {c.name: config_fingerprint(c) for c in selected}
@@ -2458,54 +2454,40 @@ def main() -> int:
 
         history_rows = load_existing_rows(RESULTS_CSV)
         rows_by_name: dict[str, dict[str, Any]] = latest_by_name(history_rows)
-        current_by_name: dict[str, dict[str, Any]] = {}
-        for existing_row in history_rows:
-            row_name = existing_row.get("name")
-            row_fp = existing_row.get("run_fingerprint")
-            if row_name and row_fp and row_fp == all_run_fps.get(row_name):
-                current_by_name[row_name] = existing_row
-
-        # The fixed published path may belong to another source snapshot after
-        # switching A -> B -> A.  Restore it from the matching immutable attempt.
         cfg_by_name = {c.name: c for c in all_cfgs}
-        pending_now: set[str] = set()
-        for marker in pending_dir.glob("*.json"):
-            if pending_marker_active(marker, all_run_fps.get(marker.stem)):
-                pending_now.add(marker.stem)
-            else:
-                marker.unlink(missing_ok=True)
-        # A pending case must not expose a fixed published copy, even when the
-        # current selection does not include it.
-        for name in pending_now:
-            exp = cfg_by_name.get(name)
-            if exp is not None:
-                withdraw_published(exp, output_dir)
-        for name in list(current_by_name):
-            if name in pending_now:
-                continue
-            exp = cfg_by_name.get(name)
-            if exp is None or not ensure_published(
-                current_by_name[name], output_dir, exp
-            ):
-                del current_by_name[name]
 
-        # Withdraw published copies whose source does not match the current
-        # snapshot; they remain recoverable from attempts/ if the source returns.
-        for name in rows_by_name:
-            if name in current_by_name or name in pending_now:
-                continue
+        # Simplified resume rule: the same output directory is authoritative.
+        # Reuse the latest completed row whenever its attempt metrics and fixed
+        # publication can be validated, regardless of source fingerprint.
+        current_by_name: dict[str, dict[str, Any]] = {}
+        invalid_current: set[str] = set()
+        for name, existing_row in rows_by_name.items():
+            exp = cfg_by_name.get(name)
+            if exp is not None and ensure_published(existing_row, output_dir, exp):
+                current_by_name[name] = existing_row
+                pending_path(exp).unlink(missing_ok=True)
+            else:
+                invalid_current.add(name)
+
+        # Pending entries without a reusable completed row must not expose a
+        # fixed published directory.
+        for marker in pending_dir.glob("*.json"):
+            name = marker.stem
+            if name not in current_by_name:
+                exp = cfg_by_name.get(name)
+                if exp is not None:
+                    withdraw_published(exp, output_dir)
+
+        for name in invalid_current:
             exp = cfg_by_name.get(name)
             if exp is not None:
                 withdraw_published(exp, output_dir)
 
         def cache_state(exp: Experiment) -> str:
-            if pending_marker_active(pending_path(exp), run_fps[exp.name]):
+            if exp.name in current_by_name:
+                return "current"
+            if pending_path(exp).exists():
                 return "pending"
-            row = current_by_name.get(exp.name)
-            if row is not None:
-                if ensure_published(row, output_dir, exp):
-                    return "current"
-                del current_by_name[exp.name]
             return "stale" if exp.name in rows_by_name else "missing"
 
         stale = [c for c in selected if cache_state(c) == "stale"]
@@ -2541,14 +2523,8 @@ def main() -> int:
             "source_fingerprint": source_fp,
             "predictor_cache_dir": str(predictor_cache_dir),
             "current_fingerprints": all_run_fps,
-        "valid_current_names": sorted(current_by_name),
-        "invalid_current_names": sorted(
-            name
-            for name, row in rows_by_name.items()
-            if name not in current_by_name
-            and name not in pending_now
-            and row.get("run_fingerprint") == all_run_fps.get(name)
-        ),
+            "valid_current_names": sorted(current_by_name),
+            "invalid_current_names": sorted(invalid_current),
             "num_selected": len(selected),
             "num_run": len(to_run),
             "num_cached": len(selected) - len(to_run),
@@ -2606,11 +2582,7 @@ def main() -> int:
         def current_rows_now(
             exclude_names: set[str] | None = None,
         ) -> list[dict[str, Any]]:
-            pending = {
-                p.stem
-                for p in pending_dir.glob("*.json")
-                if pending_marker_active(p, all_run_fps.get(p.stem))
-            }
+            pending = {p.stem for p in pending_dir.glob("*.json")}
             excluded = pending | (exclude_names or set())
             return [
                 r for r in current_by_name.values()
@@ -2621,11 +2593,9 @@ def main() -> int:
         print(f"输出目录 : {output_dir}")
         print(f"配置数   : {len(selected)}（缓存 {len(selected) - len(to_run)}，待跑 {len(to_run)}）")
         if stale and not args.force:
-            print(f"旧结果   : {len(stale)} 个源码/配置指纹不匹配，将重跑")
+            print(f"不可复用 : {len(stale)} 个已有记录缺少可恢复指标，将重跑")
         pending_before = [
-            c
-            for c in selected
-            if pending_marker_active(pending_path(c), run_fps[c.name])
+            c for c in selected if pending_path(c).exists()
         ]
         if pending_before:
             print(f"待重跑   : {len(pending_before)} 个上次中断/失败未完成")
@@ -2731,6 +2701,7 @@ def main() -> int:
                 else:
                     rows_by_name[name] = row
                     current_by_name[name] = row
+                    invalid_current.discard(name)
                     history_rows.append(row)
                     ok_names.add(name)
                     save_csv(history_rows, RESULTS_CSV)
@@ -2757,16 +2728,12 @@ def main() -> int:
         # A pending case must never leave a published fixed path behind, including
         # results that finished in a worker while the main loop was interrupted.
         for exp in selected:
-            if pending_marker_active(pending_path(exp), run_fps[exp.name]):
+            if pending_path(exp).exists():
                 withdraw_published(exp, output_dir)
 
         ordered = ordered_rows()
         save_csv(history_rows, RESULTS_CSV)
-        pending_names = sorted(
-            p.stem
-            for p in pending_dir.glob("*.json")
-            if pending_marker_active(p, all_run_fps.get(p.stem))
-        )
+        pending_names = sorted(p.stem for p in pending_dir.glob("*.json"))
         pending_set = set(pending_names)
         current_rows = current_rows_now()
         save_csv(current_rows, current_csv)
@@ -2774,11 +2741,7 @@ def main() -> int:
         num_cancelled = max(0, len(to_run) - len(ok_names) - len(failures))
         manifest["valid_current_names"] = sorted(current_by_name)
         manifest["invalid_current_names"] = sorted(
-            name
-            for name, row in rows_by_name.items()
-            if name not in current_by_name
-            and name not in pending_set
-            and row.get("run_fingerprint") == all_run_fps.get(name)
+            invalid_current - set(current_by_name)
         )
         manifest["finished_at"] = datetime.now().isoformat(timespec="seconds")
         manifest["num_ok"] = len(ok_names)

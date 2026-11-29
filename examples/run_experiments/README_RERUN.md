@@ -55,7 +55,7 @@ Frontier/outputs/runs/<YYYYmmdd_HHMMSS>_<commit>/
 ├── summaries/<run_id>.md
 ├── commands/<run_id>.txt
 ├── attempts/<name>_<attempt>/   # 每次尝试独占；run.log / command.txt
-├── predictor_cache/<source_fp>/ # 按源码+环境隔离的预测模型缓存
+├── predictor_cache/            # 跨重跑复用的预测模型缓存
 ├── withdrawn/                  # 待重跑时撤下的旧发布副本
 └── outputs/qwen3_4b/offline_batch/<name>/  # 校验成功后才发布
     ├── system_metrics.json
@@ -176,12 +176,13 @@ python   = Frontier/.venv/bin/python
 源码指纹；如果发现变化，该结果会被拒绝并保持“待重跑”状态，不会混入
 `current_results.csv`。
 
-运行指纹同时包含 Python 版本/路径以及 scikit-learn、numpy、pandas、scipy
-版本；更换 `PYTHON_BIN` 或升级依赖后，旧结果不会被复用。
+源码/环境指纹仍写入 manifest 和 CSV，用于审计；但同一输出目录的续跑不再因
+指纹变化而自动重跑已完成用例。
 
-预测模型缓存通过 `--metrics_config_cache_dir` 放在
-`predictor_cache/<source_fp>/`，同一源码/环境下的实验共享，源码或依赖变化后
-自动切换到新缓存目录，避免复跑读取旧模型。
+预测模型缓存优先使用输出目录下的 `predictor_cache/`；如果其中还没有模型，
+会回退到仓库级共享缓存 `Frontier/cache/`，避免新输出目录再次从头训练。
+同一缓存不再按源码指纹拆分。若修改了预测器训练逻辑或 profiling 数据，需要
+手动删除 `predictor_cache/` / `Frontier/cache/` 中的模型以重新训练。
 
 ## 5. 断点续跑
 
@@ -193,12 +194,14 @@ python   = Frontier/.venv/bin/python
 ./run_experiments.sh --output-dir 20261128_101500_9e4fa41
 ```
 
-`sweep_results.csv` 是追加式历史，每次成功尝试都保留一行。续跑时按配置名
-查找最新一条 `run_fingerprint` 匹配当前源码/环境/参数的行；如果该行对应的
-`attempts/` 不是固定发布目录当前内容，会从 `attempts/` 重新发布并校验
-`publish_metadata.json`。只有指纹完全一致且发布目录可恢复时才复用。
-如果模拟器或参数改过，旧行会自动重跑；`summary.md` 的排名和关键对照只使用
-当前源码+配置指纹匹配的行，“数据来源”表会标记每条结果的状态。
+`sweep_results.csv` 是追加式历史，每次成功尝试都保留一行。续跑规则已简化为：
+
+- 同一个 `--output-dir` 内，只要配置名已有成功记录；
+- 且 `attempts/` 指标完整、可恢复发布目录；
+- 就直接复用，不再比较源码/环境/参数指纹。
+
+`summary.md` 只使用通过发布校验的已完成行。缺少指标文件或无法恢复发布的
+记录会标记为不可复用并重跑；“数据来源”表仍保留源码/环境指纹用于审计。
 
 每次尝试启动前会写 `pending/<name>.json`，成功后才删除。中断或失败留下的
 pending 标记会让下次续跑自动重试，并在汇总里标成“待重跑”，不会把旧行当新结果。

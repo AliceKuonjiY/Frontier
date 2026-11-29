@@ -217,6 +217,24 @@ def test_runtime_dependency_preflight_includes_plotly() -> None:
     assert "ddsketch" in runner.RUNTIME_MODULES
 
 
+def test_predictor_cache_prefers_output_then_shared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    shared = repo / "cache"
+    shared.mkdir(parents=True)
+    (shared / "shared.pkl").write_text("shared")
+    monkeypatch.setattr(runner, "REPO_ROOT", repo)
+
+    out = tmp_path / "run"
+    assert runner.resolve_predictor_cache(out, create=False) == shared
+
+    own = out / "predictor_cache"
+    own.mkdir(parents=True)
+    (own / "own.pkl").write_text("own")
+    assert runner.resolve_predictor_cache(out, create=False) == own
+
+
 def test_environment_identity_includes_venv_prefix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -258,6 +276,43 @@ def test_git_info_marks_missing_repository_unavailable(
     assert source["source_nogit_session"]
 
 
+def test_summary_reuses_valid_rows_regardless_of_fingerprint(
+    tmp_path: Path,
+) -> None:
+    rows = [
+        {
+            "name": "case",
+            "stage": "verify",
+            "run_fingerprint": "old-source",
+            "ttft_mean_ms": "1",
+            "tpot_mean_ms": "1",
+            "e2e_mean_ms": "1",
+            "decode_tokens_per_second": "1",
+            "wall_seconds": "1",
+        }
+    ]
+    manifest = {
+        "current_fingerprints": {"case": "new-source"},
+        "valid_current_names": ["case"],
+        "invalid_current_names": [],
+        "pending": [],
+        "experiments": [],
+        "git": {},
+        "selection_mode": "profile",
+        "profile_requested": "core",
+        "workers": 1,
+        "num_run": 0,
+        "num_cached": 1,
+        "num_cancelled": 0,
+        "num_attempts": 1,
+    }
+    out = tmp_path / "summary.md"
+    runner.write_summary(rows, out, manifest, [])
+    text = out.read_text()
+    assert "| case |" in text
+    assert "可复用" in text
+
+
 def test_summary_handles_na_and_empty_numeric_fields(tmp_path: Path) -> None:
     rows = [
         {
@@ -273,6 +328,8 @@ def test_summary_handles_na_and_empty_numeric_fields(tmp_path: Path) -> None:
     ]
     manifest = {
         "current_fingerprints": {"case": "fp"},
+        "valid_current_names": ["case"],
+        "invalid_current_names": [],
         "pending": [],
         "experiments": [],
         "selection_mode": "profile",
@@ -380,19 +437,6 @@ def test_run_one_terminates_if_cancel_arrives_during_spawn(
 
     assert (name, row, err) == ("g16_p8_d8_tp2", None, "cancelled")
     assert len(terminated) == 1
-
-
-def test_pending_marker_requires_matching_fingerprint(tmp_path: Path) -> None:
-    marker = tmp_path / "case.json"
-    marker.write_text(json.dumps({"run_fingerprint": "fp-a"}))
-    assert runner.pending_marker_active(marker, "fp-a")
-    assert not runner.pending_marker_active(marker, "fp-b")
-    marker.write_text("{broken")
-    assert runner.pending_marker_active(marker, "fp-b")
-    marker.write_text(json.dumps({"run_id": "old"}))
-    assert runner.pending_marker_active(marker, "fp-b")
-    marker.unlink()
-    assert not runner.pending_marker_active(marker, "fp-a")
 
 
 def test_ensure_published_rejects_empty_paths(
