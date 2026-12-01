@@ -58,27 +58,9 @@ KV_LUT_PRICING_MODE="${KV_LUT_PRICING_MODE:-piecewise_linear}"
 KV_EXTRA_LATENCY_MS="${KV_EXTRA_LATENCY_MS:-0.0}"
 KV_ALLOW_INFEASIBLE_PLACEMENT="${KV_ALLOW_INFEASIBLE_PLACEMENT:-0}"
 
-H200_PREFILL_CARDS=$(( PREFILL_REPLICAS * PREFILL_TP ))
-H200_DECODE_CARDS=$(( DECODE_ATTN_REPLICAS * DECODE_ATTN_TP ))
-H200_TOTAL_CARDS=$(( H200_PREFILL_CARDS + H200_DECODE_CARDS ))
-
-if [ "$KV_PD_PLACEMENT" = "same_node" ] && [ "$H200_TOTAL_CARDS" -gt 8 ] && [ "$#" -eq 0 ]; then
-  if [ "$KV_ALLOW_INFEASIBLE_PLACEMENT" != "1" ]; then
-    echo "ERROR: KV_PD_PLACEMENT=same_node is infeasible for ${H200_PREFILL_CARDS}P + ${H200_DECODE_CARDS}D = ${H200_TOTAL_CARDS} H200 GPUs (> 8/node)." >&2
-    echo "       Use KV_PD_PLACEMENT=auto/cross_node for RDMA_IB_400G_Direct, or set KV_ALLOW_INFEASIBLE_PLACEMENT=1 for sensitivity." >&2
-    exit 2
-  fi
-  echo "WARNING: Running infeasible KV_PD_PLACEMENT=same_node on ${H200_TOTAL_CARDS} H200 GPUs with KV_ALLOW_INFEASIBLE_PLACEMENT=1." >&2
-fi
-
-PREFILL_REPLICAS="${PREFILL_REPLICAS:-1}"
-PREFILL_TP="${PREFILL_TP:-8}"
-DECODE_ATTN_REPLICAS="${DECODE_ATTN_REPLICAS:-1}"
-DECODE_ATTN_TP="${DECODE_ATTN_TP:-8}"
-
 # Validate and normalize topology overrides before they reach CLI or Bash
 # arithmetic.  Leading zeros are accepted but converted to base 10.
-for topology_var in PREFILL_REPLICAS PREFILL_TP DECODE_ATTN_REPLICAS DECODE_ATTN_TP; do
+for topology_var in PREFILL_REPLICAS PREFILL_TP DECODE_ATTN_REPLICAS DECODE_ATTN_TP DECODE_FFN_REPLICAS; do
   topology_value="${!topology_var}"
   if [[ ! "$topology_value" =~ ^[0-9]+$ ]]; then
     echo "ERROR: $topology_var must be a positive decimal integer, got '$topology_value'" >&2
@@ -91,6 +73,19 @@ for topology_var in PREFILL_REPLICAS PREFILL_TP DECODE_ATTN_REPLICAS DECODE_ATTN
   fi
   printf -v "$topology_var" '%d' "$topology_normalized"
 done
+
+H200_PREFILL_CARDS=$(( PREFILL_REPLICAS * PREFILL_TP ))
+H200_DECODE_CARDS=$(( DECODE_ATTN_REPLICAS * DECODE_ATTN_TP ))
+H200_TOTAL_CARDS=$(( H200_PREFILL_CARDS + H200_DECODE_CARDS ))
+
+if [ "$KV_PD_PLACEMENT" = "same_node" ] && [ "$H200_TOTAL_CARDS" -gt 8 ] && [ "$#" -eq 0 ]; then
+  if [ "$KV_ALLOW_INFEASIBLE_PLACEMENT" != "1" ]; then
+    echo "ERROR: KV_PD_PLACEMENT=same_node is infeasible for ${H200_PREFILL_CARDS}P + ${H200_DECODE_CARDS}D = ${H200_TOTAL_CARDS} H200 GPUs (> 8/node)." >&2
+    echo "       Use KV_PD_PLACEMENT=auto/cross_node for RDMA_IB_400G_Direct, or set KV_ALLOW_INFEASIBLE_PLACEMENT=1 for sensitivity." >&2
+    exit 2
+  fi
+  echo "WARNING: Running infeasible KV_PD_PLACEMENT=same_node on ${H200_TOTAL_CARDS} H200 GPUs with KV_ALLOW_INFEASIBLE_PLACEMENT=1." >&2
+fi
 
 cd "$REPO_ROOT"
 
