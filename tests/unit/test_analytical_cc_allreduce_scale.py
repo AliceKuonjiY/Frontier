@@ -19,7 +19,7 @@ ALL_REDUCE_LUT = (
     / "hpp2_16rank"
     / "all_reduce.csv"
 )
-RING_BANDWIDTH_GBPS = 2984.0
+RING_BANDWIDTH_GBPS = 2128.0
 
 
 def _lut_row(size: int = 5120) -> dict[str, str]:
