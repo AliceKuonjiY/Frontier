@@ -1335,7 +1335,7 @@ class ClusterConfig(ClusterRoleConfigBuilder, ClusterTopologySummary):
             "help": (
                 "Multiplier on the all-reduce transfer term for decode FFN "
                 "cluster CC backend (analytical mode). 1.0 keeps ring; "
-                "3.5239 emulates the HPP2 local-DDR-copy estimate."
+                "2.5130 emulates the HPP2 local-DDR-copy estimate."
             ),
             "mode_dependency": "pd-af-disaggregation",
         },

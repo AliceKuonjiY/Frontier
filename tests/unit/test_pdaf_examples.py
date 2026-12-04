@@ -437,7 +437,40 @@ def test_qwen3_4b_pdaf_uses_host_bounce_m2n_segment(tmp_path: Path) -> None:
     ) == "host_bounce"
     assert _option_value(
         argv, "--analytical_m2_n_transfer_config_memory_bandwidth_gbps"
-    ) == "366.0"
+    ) == "144.0"
+
+
+def test_qwen3_4b_pdaf_hpp2_allreduce_link_switch(tmp_path: Path) -> None:
+    default_argv = _capture_cli(
+        tmp_path,
+        "offline/qwen3_4b_pd_af.sh",
+        env_overrides={"OUT_DIR": (tmp_path / "out").as_posix()},
+    )
+    assert _option_value(
+        default_argv,
+        "--cluster_config_decode_ffn_cc_backend_config_intra_node_bandwidth_gbps",
+    ) == "2128.0"
+    assert _option_value(
+        default_argv,
+        "--cluster_config_decode_ffn_cc_backend_config_network_bandwidth_gbps",
+    ) == "144.0"
+
+    superlink_argv = _capture_cli(
+        tmp_path,
+        "offline/qwen3_4b_pd_af.sh",
+        env_overrides={
+            "OUT_DIR": (tmp_path / "out").as_posix(),
+            "HPP2_ALLREDUCE_LINK": "superlink",
+        },
+    )
+    assert _option_value(
+        superlink_argv,
+        "--cluster_config_decode_ffn_cc_backend_config_intra_node_bandwidth_gbps",
+    ) == "144.0"
+    assert _option_value(
+        superlink_argv,
+        "--cluster_config_decode_ffn_cc_backend_config_network_bandwidth_gbps",
+    ) == "144.0"
 
 
 def test_qwen3_4b_default_uses_burst_arrivals(tmp_path: Path) -> None:

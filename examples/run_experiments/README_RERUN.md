@@ -241,7 +241,10 @@ cd <path-to-Frontier>
 ```
 
 `compare.py` 会检查 10 个 case 是否齐全、请求数是否完整、拓扑/AF/流式/QPS/seed
-是否匹配，并在全部通过后原子发布对比表。注意它要求：
+以及 M2N / DECODE_FFN AllReduce 带宽是否匹配，并在全部通过后原子发布对比表。
+仓库里的 `calibrated_cases.csv` 记录的是 2026-12-04 迁移前的
+366/2984/292.8 口径；迁移后的 144/2128/144 结果不能直接和它发布在同一张表里，
+需要先用同一套配置重跑新的 baseline。注意它要求：
 
 - `total_requests` 和 `completed_requests` 来自 `system_metrics.json`；
 - `prefill_util` 用 `NA` 或 `[0,1]` 小数；
@@ -295,13 +298,13 @@ uv pip install --python .venv/bin/python -e .
 - **AF2/AF4**：当前仍受 issue #6 影响。`core` 只保留少量 AF 对照点；
   默认配比排名请用 AF1。AF4 的 M2N 总字节已与 AF1 对齐，但 attention
   按微批串行执行，净收益为负。
-- **M2N**：默认 `p2p_protocol=host_bounce`，366 Gbps 只计 IB 段；
-  每层 PCIe 段由 HPP2 CPU-overhead 表计。不要再叠加 122.44 Gbps
-  的单段有效带宽。
+- **M2N**：默认 `p2p_protocol=host_bounce`，144 Gbps 只计 IB 段；
+  每层 PCIe 段由 HPP2 CPU-overhead 表计。不要再叠加 HostBounce
+  单段有效带宽，否则会重复计 PCIe。
 - **AllReduce**：`allreduce_sensitivity` 只改 DECODE_FFN（HPP2 TP16）
   的 all-reduce，attention/prefill 保持基线；ring 点只改固定延迟，
   `local_ddr_copy` 点的倍率在预检时从 `all_reduce.csv` 的
-  local-copy/ring 比值读取（当前约 3.5239×），放大传输项，固定延迟不放大；
+  local-copy/ring 比值读取（当前约 2.5130×），放大传输项，固定延迟不放大；
   实际倍率写入 manifest 和 summary。analytical CC 没有独立的 local-copy
   backend 模式，这是 sensitivity 口径，不是实现切换。
 - **KV**：当前仍按 NVLink 3172.5 Gbps 计，12/16 卡跨节点时偏乐观

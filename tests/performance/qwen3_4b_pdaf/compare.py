@@ -10,6 +10,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 
+BANDWIDTH_FIELDS = (
+    "m2n_bw_gbps",
+    "cc_intra_node_bandwidth_gbps",
+    "cc_network_bandwidth_gbps",
+)
+
 # Prefill replicas, decode-attention replicas, H200 TP, FFN replicas, AF depth, streamed layers.
 CASES = {
     "verify_baseline_stream0": (1, 1, 8, 1, 1, 0), "verify_baseline_stream3": (1, 1, 8, 1, 1, 3),
@@ -37,12 +43,20 @@ def expected_parameters(name):
 def parameters_from_config(cfg):
     c, g = cfg["cluster_config"], cfg["request_generator_config"]
     interval, lengths = g["interval_generator_config"], g["length_generator_config"]
+    m2n, cc = cfg.get("m2n_transfer_config", {}), c.get("cc_backend_config", {})
     return dict(p_rep=c["prefill_cluster_num_replicas"], d_rep=c["decode_attn_cluster_num_replicas"],
                 p_tp=c["prefill_replica_config"]["attn_tensor_parallel_size"],
                 d_tp=c["decode_attn_replica_config"]["attn_tensor_parallel_size"],
                 f_rep=c["decode_ffn_cluster_num_replicas"], f_tp=c["decode_ffn_replica_config"]["moe_tensor_parallel_size"],
                 af_mb=c["decode_attn_af_pipeline_num_micro_batch"], d_batch=c["decode_attn_micro_batch_size"],
                 weight_stream_layers=c["decode_ffn_replica_config"]["streamed_ffn_layers"],
+                # Carry the actual communication profile so a published comparison
+                # cannot silently mix pre/post-migration bandwidths.
+                m2n_bw_gbps=m2n.get("memory_bandwidth_gbps"),
+                cc_intra_node_bandwidth_gbps=(c.get("decode_ffn_cc_backend_config_intra_node_bandwidth_gbps")
+                                              or cc.get("intra_node_bandwidth_gbps")),
+                cc_network_bandwidth_gbps=(c.get("decode_ffn_cc_backend_config_network_bandwidth_gbps")
+                                           or cc.get("network_bandwidth_gbps")),
                 prefill_tokens=lengths["prefill_tokens"], decode_tokens=lengths["decode_tokens"],
                 arrival_pattern="burst" if interval["name"]=="static" else interval["name"],
                 qps=interval.get("qps", 0), seed=interval["seed"])
@@ -70,12 +84,41 @@ def _index(rows, label):
     missing = [name for name in CASES if name not in by_name]
     if missing:
         raise ValueError(f"Missing {label} cases: {', '.join(missing)}")
-    return by_name
+
+    # Every calibration row must declare the communication profile it ran
+    # with, and all ten rows must describe the same profile.
+    profile = {}
+    for field in BANDWIDTH_FIELDS:
+        values = {}
+        missing = []
+        for name in CASES:
+            raw = by_name[name].get(field)
+            if raw in (None, ""):
+                missing.append(name)
+                continue
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                raise ValueError(f"Invalid {field} for {label} case {name}: {raw!r}")
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"Invalid {field} for {label} case {name}: {raw!r}")
+            values[name] = value
+        if missing:
+            raise ValueError(f"Missing {field} in {label} cases: {', '.join(missing)}")
+        if len(set(values.values())) != 1:
+            raise ValueError(f"Mixed {field} in {label} cases: {values}")
+        profile[field] = next(iter(values.values()))
+    return by_name, profile
 
 
 def publish(before_rows, after_rows, output_dir):
-    before = _index(before_rows, "before")
-    after = _index(after_rows, "after")
+    before, before_bw = _index(before_rows, "before")
+    after, after_bw = _index(after_rows, "after")
+    if before_bw != after_bw:
+        raise ValueError(
+            "Mismatched HPP2 bandwidth profile: "
+            f"before={before_bw}, after={after_bw}"
+        )
     pairs = []
     for name in CASES:
         pair = {"name": name}

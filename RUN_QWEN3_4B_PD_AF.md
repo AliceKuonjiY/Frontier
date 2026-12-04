@@ -11,7 +11,7 @@ data/profiling/compute/h200/Qwen3-4B/{linear_op.csv,linear_op_kernel_only.csv,
 data/profiling/cpu_overhead/hpp2_16rank/Qwen3-4B/cpu_overheads_kernel_only.csv
 data/profiling/cpu_overhead/hpp2_16rank/Qwen3-4B/cpu_overheads_kernel_only_stream{1,2,3}.csv
 data/profiling/network/a2f_h200_to_hpp2/m2n_transfer_lut.csv
-data/profiling/network/hpp2_16rank/{all_reduce.csv,weight_stream_lut.csv}
+data/profiling/network/hpp2_16rank/{all_reduce.csv,all_reduce_superlink.csv,weight_stream_lut.csv}
 data/profiling/network/h200_prefill_to_decode_attn/kv_cache_transfer_lut.csv
 ```
 
@@ -94,9 +94,47 @@ outputs/qwen3-4b-pd-af/qwen3_4b/offline_batch/<RUN_ID>/
 
 ## Baseline 结果（8 个请求同时到达，每个输入 512、输出 64 个 token）
 
-> **SRAM 预算口径说明（Issue #7）**：HPP2 单 Die 物理 APC DM 为 `192 MiB`（`201.33 MB`），SCALE 运行时固定保留 `22 MiB` 后可用上限为 **`170 MiB`**（`178.26 MB`），预留 **`10 MiB`**（4×80 KiB Bank0 碎片/规划余量）后有效权重+暂存+激活预算为 **`160 MiB`**（`167.77 MB`）。因此 `WEIGHT_STREAM_LAYERS=0/1` 均不可行（默认 fail fast），最小可行配置为 **`WEIGHT_STREAM_LAYERS=2`**（脚本当前默认值），`WEIGHT_STREAM_LAYERS=3` 亦可行。下方保留的 `stream-0` 数据仅为 Issue #7 修正前的历史理论对照，新版 `stream-2` baseline 与配比结果待后续统一重跑更新。
+> **2026-12-04 HPP2 18 GB/s 数据迁移**：M2N IB 段改为 144 Gbps，HPP2 PCIe/weight stream/CPU overhead 改为 18 GB/s，HPP2 AllReduce 默认 die2die 266 GB/s（2128 Gbps）/ SuperLink 18 GB/s（144 Gbps）。迁移后的 stream-2 / stream-3 baseline 见下；366/23 GB/s 旧结果保留在“历史参考”中。
 
-> **KV 传输节点放置口径说明（Issue #10）**：`qwen3_4b_pd_af.sh` 现已改为默认消费 `kv_cache_transfer_lut.csv` 并按 `KV_PD_PLACEMENT=auto`（`P_cards + D_cards <= 8` 同节点、`> 8` 跨节点）自动选择链路：单节点（≤8 张 H200）走 **`NVLink_IntraNode`**（512 tok 实测中位数 `0.213 ms/req`），跨节点（12/16 卡等）走 **`RDMA_IB_400G_Direct`**（单链路 400 Gbps SOL，512 tok `1.510 ms/req`，差约 `+1.30 ms/req`）。对跨节点拓扑请求 `same_node` 默认 fail fast，需显式开启 `KV_ALLOW_INFEASIBLE_PLACEMENT=1` 方可做 NVLink 敏感性对照。下方保留的历史数值为 Issue #7/#10 修正前的 NVLink/stream-0 对照，新版 RDMA + `stream-2` 结果待后续统一重跑更新。
+> **SRAM 预算口径说明（Issue #7）**：HPP2 单 Die 物理 APC DM 为 `192 MiB`（`201.33 MB`），SCALE 运行时固定保留 `22 MiB` 后可用上限为 **`170 MiB`**（`178.26 MB`），预留 **`10 MiB`**（4×80 KiB Bank0 碎片/规划余量）后有效权重+暂存+激活预算为 **`160 MiB`**（`167.77 MB`）。因此 `WEIGHT_STREAM_LAYERS=0/1` 均不可行（默认 fail fast），最小可行配置为 **`WEIGHT_STREAM_LAYERS=2`**（脚本当前默认值），`WEIGHT_STREAM_LAYERS=3` 亦可行。下方保留的 `stream-0` 数据仅为 Issue #7 修正前的历史理论对照，`stream-2` baseline 已重跑，见下；配比扫描待后续统一重跑。
+
+> **KV 传输节点放置口径说明（Issue #10）**：`qwen3_4b_pd_af.sh` 现已改为默认消费 `kv_cache_transfer_lut.csv` 并按 `KV_PD_PLACEMENT=auto`（`P_cards + D_cards <= 8` 同节点、`> 8` 跨节点）自动选择链路：单节点（≤8 张 H200）走 **`NVLink_IntraNode`**（512 tok 实测中位数 `0.213 ms/req`），跨节点（12/16 卡等）走 **`RDMA_IB_400G_Direct`**（单链路 400 Gbps SOL，512 tok `1.510 ms/req`，差约 `+1.30 ms/req`）。对跨节点拓扑请求 `same_node` 默认 fail fast，需显式开启 `KV_ALLOW_INFEASIBLE_PLACEMENT=1` 方可做 NVLink 敏感性对照。下方保留的历史数值为 Issue #7/#10 修正前的 NVLink/stream-0 对照，新版 RDMA + `stream-2` 结果见下；历史数值仅作对照。
+
+### Phase 1 迁移后：18 GB/s + stream-2 baseline（2026-12-04）
+
+数据：M2N IB 144 Gbps，HPP2 PCIe/weight stream/CPU 18 GB/s，HPP2 AllReduce die2die 266 GB/s（2128 Gbps）。
+配置：`WEIGHT_STREAM_LAYERS=2`（34 层常驻 + 1 层暂存），8 请求同时到达，512/64 token。
+
+```text
+TTFT                 21.300 ms
+TPOT                  2.381 ms
+request E2E         171.326 ms
+输出 tokens/s       2,988.46
+总 tokens/s        26,896.14  （含输入和输出）
+requests/s            46.69  （仿真聚合值）
+DECODE_ATTN E2E      94.08 ms / 63 个后续 decode step
+DECODE_FFN E2E       44.11 ms / 63 个后续 decode step
+KV transfer          12.08 ms 总计（8 次传输，自动跨节点 RDMA）
+M2N transfer         10.32 ms 总计（4536 次传输，144 Gbps IB 段）
+```
+
+同配置下 `WEIGHT_STREAM_LAYERS=3`：
+
+```text
+TTFT                 21.300 ms
+TPOT                  2.641 ms
+request E2E         187.669 ms
+输出 tokens/s       2,728.21
+总 tokens/s        24,553.90
+DECODE_FFN E2E       60.45 ms / 63 个后续 decode step
+```
+
+stream-2 比 stream-3 少流一层，FFN residence 从 60.45 ms 降到 44.11 ms，因此默认仍取 stream-2。
+FFN residence 包含权重流式 + 每层 HostBounce CPU overhead + FFN allreduce，不是纯 FFN 计算；M2N 10.32 ms 是独立的 IB 段。
+
+### 历史参考：366/23 GB/s + stream-0
+
+> 以下数值是 2026-12-04 迁移前的旧口径，仅用于历史对照，不代表当前脚本。
 
 默认 `ARRIVAL_PATTERN=burst` 让所有请求在时刻 0 到达，该模式下 `QPS` 不参与调度。下面两组权重策略沿用 PR #1 的 P→A NVLink 历史参考参数（3172.5 Gbit/s，启动延迟 0.0208 ms）；现行脚本默认按上述节点放置自动查 LUT（16 卡自动切 `RDMA_IB_400G_Direct`）。比较 GPU 与 GPU+LPU 时，两端应使用相同的到达序列和请求长度。
 
@@ -181,9 +219,9 @@ DECODE_FFN E2E    47.830 ms / 63 个后续 decode step
    - `system_metrics.json` 的 `model_weight_memory.DECODE_FFN` 同时输出 nominal（`192 MiB`）与 usable（`170 MiB`）口径下的利用率（含 staging buffer 与 +10 MiB overhead），`memory_utilization_percent` 口径为 `resident_plus_buffer / usable`，并通过 `memory_budget`、`weight_residency` 与 `profiling_sram_contract` 完整记录核算分项。`DECODE_FFN` 初始化日志 `[ACTIVATION_MEMORY_CAPACITY]` 同步打印上述全部分项。
 
 5. **HPP2 M2N / CPU overhead 口径**
-   - M2N 统一按 **HostBounce 分段** 解释：`p2p_protocol=host_bounce`，`memory_bandwidth_gbps=366` 只计 IB 段；每层 FFN 输入/输出的 PCIe 拷贝由 HPP2 CPU-overhead 表的 `prepare_inputs_e2e` / `process_model_outputs` 按层计。
-   - 两段串行，不要再用 122.44 Gbps 的 HostBounce 单段有效带宽，否则会重复计 PCIe。
-   - 如果实测路径是 Direct RDMA，则 CPU 表应清零、M2N 用 366 Gbps；当前脚本默认按 HostBounce。
+   - M2N 统一按 **HostBounce 分段** 解释：`p2p_protocol=host_bounce`，`memory_bandwidth_gbps=144` 只计 IB 段；每层 FFN 输入/输出的 PCIe 拷贝由 HPP2 CPU-overhead 表的 `prepare_inputs_e2e` / `process_model_outputs` 按层计。
+   - 两段串行，不要再用 72 Gbps 的 HostBounce 单段有效带宽，否则会重复计 PCIe。
+   - 如果实测路径是 Direct RDMA，则 CPU 表应清零、M2N 用 144 Gbps；当前脚本默认按 HostBounce。
 
 6. **PD 节点放置与 LUT 驱动 KV 传输计价（Issue #10）**
    - 新增 `frontier/kv_cache_transfer/link_profile.py` 与 `AnalyticalKVCacheTransferConfig` 放置/LUT 字段：`auto` 按 `P + D <= num_devices_per_node` 自动在 `NVLink_IntraNode` 与 `RDMA_IB_400G_Direct` 间切换（默认 `piecewise_linear`，可选 `linear_fit` 与 `extra_latency_ms`）；跨节点请求 `same_node` 默认 fail fast，显式开启 `allow_infeasible_placement_override` 放行并输出 `WARNING`。
@@ -193,13 +231,13 @@ DECODE_FFN E2E    47.830 ms / 63 个后续 decode step
 
 | 路径 | 设置 |
 |---|---|
-| M2N HostBounce（分段） | IB 366 Gbps，0 ms latency，关闭 p2p speedup；每层 HPP2 PCIe 23 GB/s 在 CPU overhead 表 |
+| M2N HostBounce（分段） | IB 144 Gbps，0 ms latency，关闭 p2p speedup；每层 HPP2 PCIe 18 GB/s 在 CPU overhead 表 |
 | KV prefill→decode_attn（同节点 ≤8 H200） | `NVLink_IntraNode`（默认查 `kv_cache_transfer_lut.csv` 分段线性插值；512 tok 中位数 `0.213 ms`，OLS 拟合 3172.5 Gbps / 0.0208 ms） |
 | KV prefill→decode_attn（跨节点 >8 H200） | `RDMA_IB_400G_Direct`（默认查 `kv_cache_transfer_lut.csv`；单链路 400 Gbps SOL，0 ms α，512 tok `1.510 ms`，可用 `KV_EXTRA_LATENCY_MS` 做固定延迟敏感性） |
-| HPP2 ring all-reduce | 2984 Gbps 节点内，0 latency |
-| H200 clusters | 使用同一套 analytical CC 设置；未安装 H200 all-reduce 表 |
+| HPP2 ring all-reduce | 2128 Gbps 节点内（die2die 266 GB/s；SuperLink 144 Gbps），0 latency |
+| H200 clusters | 保持全局 analytical CC 设置（2984 Gbps 节点内 / 292.8 Gbps 节点间，0 latency）；未安装 H200 all-reduce 表 |
 
-> HPP2 M2N 采用 **HostBounce 分段口径**：`analytical_m2_n_transfer_config_memory_bandwidth_gbps=366` 只计 IB 段；每层 FFN 的输入/输出 PCIe 拷贝（23 GB/s）由 HPP2 CPU-overhead 表的 `prepare_inputs_e2e` / `process_model_outputs` 按层计。两段串行，不要再叠加 122.44 Gbps 的 HostBounce 单段有效带宽，否则会重复计 PCIe。
+> HPP2 M2N 采用 **HostBounce 分段口径**：`analytical_m2_n_transfer_config_memory_bandwidth_gbps=144` 只计 IB 段；每层 FFN 的输入/输出 PCIe 拷贝（18 GB/s）由 HPP2 CPU-overhead 表的 `prepare_inputs_e2e` / `process_model_outputs` 按层计。两段串行，不要再叠加 72 Gbps 的 HostBounce 单段有效带宽，否则会重复计 PCIe。
 
 ## 注意事项
 

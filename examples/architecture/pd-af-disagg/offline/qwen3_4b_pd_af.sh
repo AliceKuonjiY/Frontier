@@ -11,15 +11,16 @@
 #   network/h200_prefill_to_decode_attn/kv_cache_transfer_lut.csv
 #
 # The analytical M2N/CC settings and KV LUT contract below match those tables:
-#   M2N HostBounce (segmented): IB 366 Gbps + per-layer HPP2 PCIe 23 GB/s
+#   M2N HostBounce (segmented): IB 144 Gbps + per-layer HPP2 PCIe 18 GB/s
 #     - the IB segment is priced by the analytical M2N bandwidth
 #     - the PCIe segment is priced by the per-layer HPP2 CPU-overhead table
-#     - the two segments are serial; do not also use the 122.44 Gbps
+#     - the two segments are serial; do not also use the 72 Gbps
 #       HostBounce single-segment effective bandwidth
 #   KV Cache Transfer (LUT-driven by PD node placement):
 #     - <=8 H200 total (same_node):  NVLink_IntraNode (measured LUT, ~3172.5 Gbps / 0.0208 ms)
 #     - >8 H200 total (cross_node):  RDMA_IB_400G_Direct (400 Gbps SOL, ~1.51 ms @ 512 tok)
-#   HPP2 ring:  2984 Gbps intra-node (373 GB/s), 0 latency
+#   HPP2 ring:  die2die 266 GB/s (2128 Gbps) default; SuperLink 18 GB/s
+#                (144 Gbps) via HPP2_ALLREDUCE_LINK=superlink
 #
 # Topology overrides:
 #   PREFILL_REPLICAS / PREFILL_TP        default 1 / 8
@@ -49,6 +50,8 @@ DECODE_FFN_REPLICAS="${DECODE_FFN_REPLICAS:-1}"
 WEIGHT_STREAM_LAYERS="${WEIGHT_STREAM_LAYERS:-2}"
 HPP2_USABLE_MEMORY_MB="${HPP2_USABLE_MEMORY_MB:-170}"
 HPP2_PLANNING_OVERHEAD_MB="${HPP2_PLANNING_OVERHEAD_MB:-10}"
+HPP2_M2N_BANDWIDTH_GBPS="${HPP2_M2N_BANDWIDTH_GBPS:-144.0}"
+HPP2_ALLREDUCE_LINK="${HPP2_ALLREDUCE_LINK:-die2die}"
 AF_MICRO_BATCH="${AF_MICRO_BATCH:-1}"
 DECODE_ATTN_MICRO_BATCH_SIZE="${DECODE_ATTN_MICRO_BATCH_SIZE:-8}"
 KV_LUT_PATH="${KV_LUT_PATH-data/profiling/network/h200_prefill_to_decode_attn/kv_cache_transfer_lut.csv}"
@@ -78,6 +81,29 @@ H200_PREFILL_CARDS=$(( PREFILL_REPLICAS * PREFILL_TP ))
 H200_DECODE_CARDS=$(( DECODE_ATTN_REPLICAS * DECODE_ATTN_TP ))
 H200_TOTAL_CARDS=$(( H200_PREFILL_CARDS + H200_DECODE_CARDS ))
 
+if [[ ! "$HPP2_M2N_BANDWIDTH_GBPS" =~ ^[0-9]+([.][0-9]+)?$ ]] || \
+  ! awk -v v="$HPP2_M2N_BANDWIDTH_GBPS" 'BEGIN { exit !(v > 0) }'; then
+  echo "ERROR: HPP2_M2N_BANDWIDTH_GBPS must be a positive number, got '$HPP2_M2N_BANDWIDTH_GBPS'" >&2
+  exit 2
+fi
+
+case "$HPP2_ALLREDUCE_LINK" in
+  die2die)
+    HPP2_INTRA_NODE_BW_GBPS="2128.0"   # 266 GB/s die2die per rank
+    HPP2_NETWORK_BW_GBPS="144.0"       # 18 GB/s cross-node IB
+    HPP2_ALLREDUCE_TABLE="data/profiling/network/hpp2_16rank/all_reduce.csv"
+    ;;
+  superlink)
+    HPP2_INTRA_NODE_BW_GBPS="144.0"    # 18 GB/s SuperLink per rank
+    HPP2_NETWORK_BW_GBPS="144.0"       # 18 GB/s cross-node IB
+    HPP2_ALLREDUCE_TABLE="data/profiling/network/hpp2_16rank/all_reduce_superlink.csv"
+    ;;
+  *)
+    echo "ERROR: HPP2_ALLREDUCE_LINK must be die2die or superlink, got '$HPP2_ALLREDUCE_LINK'" >&2
+    exit 2
+    ;;
+esac
+
 if [ "$KV_PD_PLACEMENT" = "same_node" ] && [ "$H200_TOTAL_CARDS" -gt 8 ] && [ "$#" -eq 0 ]; then
   if [ "$KV_ALLOW_INFEASIBLE_PLACEMENT" != "1" ]; then
     echo "ERROR: KV_PD_PLACEMENT=same_node is infeasible for ${H200_PREFILL_CARDS}P + ${H200_DECODE_CARDS}D = ${H200_TOTAL_CARDS} H200 GPUs (> 8/node)." >&2
@@ -99,7 +125,7 @@ REQUIRED=(
   "data/profiling/compute/h200/Qwen3-4B/attention_kernel_only.csv"
   "data/profiling/cpu_overhead/hpp2_16rank/Qwen3-4B/cpu_overheads_kernel_only.csv"
   "data/profiling/network/a2f_h200_to_hpp2/m2n_transfer_lut.csv"
-  "data/profiling/network/hpp2_16rank/all_reduce.csv"
+  "$HPP2_ALLREDUCE_TABLE"
   "data/profiling/network/hpp2_16rank/weight_stream_lut.csv"
 )
 for path in "${REQUIRED[@]}"; do
@@ -256,18 +282,24 @@ CMD=(
   # Fitted from the filled M2N / all-reduce LUTs; KV transfer is priced directly
   # from kv_cache_transfer_lut.csv according to PD node placement (auto: <=8 H200
   # -> NVLink_IntraNode, >8 H200 -> RDMA_IB_400G_Direct).
-  # M2N HostBounce is segmented: 366 Gbps is the IB segment; the per-layer
-  # PCIe segment is carried by the HPP2 CPU-overhead table (23 GB/s).
+  # M2N HostBounce is segmented: 144 Gbps is the IB segment; the per-layer
+  # PCIe segment is carried by the HPP2 CPU-overhead table (18 GB/s).
   --analytical_m2_n_transfer_config_p2p_protocol host_bounce
-  --analytical_m2_n_transfer_config_memory_bandwidth_gbps 366.0
+  --analytical_m2_n_transfer_config_memory_bandwidth_gbps "$HPP2_M2N_BANDWIDTH_GBPS"
   --analytical_m2_n_transfer_config_network_latency_ms 0.0
   --no-analytical_m2_n_transfer_config_enable_p2p_optimization
   --analytical_kv_cache_transfer_config_pd_placement "$KV_PD_PLACEMENT"
   --analytical_kv_cache_transfer_config_lut_pricing_mode "$KV_LUT_PRICING_MODE"
   --analytical_kv_cache_transfer_config_extra_latency_ms "$KV_EXTRA_LATENCY_MS"
+  # H200 clusters keep the existing NVLink/RDMA analytical CC settings.
   --analytical_cc_backend_config_intra_node_bandwidth_gbps 2984.0
   --analytical_cc_backend_config_network_bandwidth_gbps 292.8
   --analytical_cc_backend_config_network_latency_us 0.0
+  # HPP2 DECODE_FFN uses the 18 GB/s project profile: die2die 266 GB/s
+  # (2128 Gbps) by default, or SuperLink 18 GB/s (144 Gbps) with
+  # HPP2_ALLREDUCE_LINK=superlink.
+  --cluster_config_decode_ffn_cc_backend_config_intra_node_bandwidth_gbps "$HPP2_INTRA_NODE_BW_GBPS"
+  --cluster_config_decode_ffn_cc_backend_config_network_bandwidth_gbps "$HPP2_NETWORK_BW_GBPS"
 
   --replica_config_model_name Qwen3-4B
   --replica_config_moe_routing_distribution_type balanced
@@ -342,6 +374,7 @@ echo " model: Qwen3-4B"
 echo " PREFILL:    ${PREFILL_REPLICAS}x h200 TP${PREFILL_TP} (${H200_PREFILL_CARDS} GPU)"
 echo " DECODE_ATTN:${DECODE_ATTN_REPLICAS}x h200 TP${DECODE_ATTN_TP} (${H200_DECODE_CARDS} GPU)"
 echo " DECODE_FFN: ${DECODE_FFN_REPLICAS}x hpp2 TP16 (${HPP2_USABLE_MEMORY_MB} MiB usable, ${HPP2_PLANNING_OVERHEAD_MB} MiB overhead, 192 MiB nominal)"
+echo " HPP2 link:  M2N IB ${HPP2_M2N_BANDWIDTH_GBPS} Gbps + PCIe 18 GB/s; allreduce=${HPP2_ALLREDUCE_LINK} (${HPP2_INTRA_NODE_BW_GBPS} Gbps intra, ${HPP2_NETWORK_BW_GBPS} Gbps network)"
 echo " KV link:    placement=${KV_PD_PLACEMENT} (${H200_TOTAL_CARDS} H200), lut=${KV_LUT_PATH:-none}, mode=${KV_LUT_PRICING_MODE}, extra_lat=${KV_EXTRA_LATENCY_MS} ms"
 echo " requests:   $NUM_REQUESTS, prefill=$PREFILL_TOKENS, decode=$DECODE_TOKENS; $ARRIVAL_DESCRIPTION"
 echo " weight stream: $WEIGHT_STREAM_LAYERS layer(s)"
