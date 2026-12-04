@@ -125,10 +125,10 @@ def test_parameters_from_config_carries_actual_bandwidths() -> None:
 
     cfg = {
         "cluster_config": {
-            "prefill_cluster_num_replicas": 1,
-            "decode_attn_cluster_num_replicas": 1,
-            "prefill_replica_config": {"attn_tensor_parallel_size": 8},
-            "decode_attn_replica_config": {"attn_tensor_parallel_size": 8},
+            "prefill_cluster_num_replicas": 2,
+            "decode_attn_cluster_num_replicas": 2,
+            "prefill_replica_config": {"attn_tensor_parallel_size": 2},
+            "decode_attn_replica_config": {"attn_tensor_parallel_size": 2},
             "decode_ffn_cluster_num_replicas": 1,
             "decode_ffn_replica_config": {
                 "moe_tensor_parallel_size": 16,
@@ -141,7 +141,7 @@ def test_parameters_from_config_carries_actual_bandwidths() -> None:
         },
         "m2n_transfer_config": {"memory_bandwidth_gbps": 144.0},
         "request_generator_config": {
-            "interval_generator_config": {"name": "static", "seed": 42},
+            "interval_generator_config": {"name": "poisson", "qps": 250, "seed": 42},
             "length_generator_config": {"prefill_tokens": 512, "decode_tokens": 64},
         },
     }
@@ -149,3 +149,14 @@ def test_parameters_from_config_carries_actual_bandwidths() -> None:
     assert params["m2n_bw_gbps"] == 144.0
     assert params["cc_intra_node_bandwidth_gbps"] == 2128.0
     assert params["cc_network_bandwidth_gbps"] == 144.0
+
+
+def test_calibration_cases_are_eight_cards_and_poisson() -> None:
+    assert len(CASES) == 8
+    for name, (p, p_tp, d, d_tp, f, af, stream) in CASES.items():
+        assert p * p_tp + d * d_tp == 8, name
+        assert f * (16 // 2) == 8, name
+        assert expected_requests(name) == 128
+        params = expected_parameters(name)
+        assert params["arrival_pattern"] == "poisson"
+        assert params["qps"] == 250

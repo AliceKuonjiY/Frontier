@@ -30,7 +30,7 @@ sys.modules[_SPEC.name] = runner
 _SPEC.loader.exec_module(runner)
 
 
-def _experiment(name: str = "g16_p8_d8_tp2") -> runner.Experiment:
+def _experiment(name: str = "p4d4_tp2") -> runner.Experiment:
     return next(c for c in runner.build_all_configs() if c.name == name)
 
 
@@ -81,11 +81,11 @@ def test_extract_metrics_converts_request_times_to_ms(
     request_scale: float,
     expected_scale: float,
 ) -> None:
-    exp = _experiment("verify_baseline_stream0")
+    exp = _experiment("p4d4_tp2")
     base = tmp_path / exp.name
     base.mkdir()
     system = {
-        "simulation_metadata": {"total_requests": 8, "completed_requests": 8},
+        "simulation_metadata": {"total_requests": 128, "completed_requests": 128},
         "ttft_statistics": {"mean": 21.3, "p50": 21.3, "p90": 21.3, "p99": 21.3},
         "tpot_statistics": {"mean": 1.7, "p50": 1.7, "p90": 1.7, "p99": 1.7},
         "request_e2e_time_statistics": {
@@ -122,15 +122,15 @@ def test_extract_metrics_converts_request_times_to_ms(
 def test_extract_metrics_rejects_incomplete_requests(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    exp = _experiment("verify_baseline_stream0")
+    exp = _experiment("p4d4_tp2")
     base = tmp_path / exp.name
     base.mkdir()
     (base / "system_metrics.json").write_text(
         json.dumps(
             {
                 "simulation_metadata": {
-                    "total_requests": 8,
-                    "completed_requests": 7,
+                    "total_requests": 128,
+                    "completed_requests": 127,
                 }
             }
         )
@@ -138,22 +138,22 @@ def test_extract_metrics_rejects_incomplete_requests(
     (base / "request_metrics.csv").write_text("Request Id\n")
     monkeypatch.setattr(runner, "METRICS_ROOT", tmp_path)
 
-    with pytest.raises(runner.IncompleteRunError, match="completed 7/8"):
+    with pytest.raises(runner.IncompleteRunError, match="completed 127/128"):
         runner.extract_metrics(exp)
 
 
 def test_extract_metrics_rejects_error_statistics(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    exp = _experiment("verify_baseline_stream0")
+    exp = _experiment("p4d4_tp2")
     base = tmp_path / exp.name
     base.mkdir()
     (base / "system_metrics.json").write_text(
         json.dumps(
             {
                 "simulation_metadata": {
-                    "total_requests": 8,
-                    "completed_requests": 8,
+                    "total_requests": 128,
+                    "completed_requests": 128,
                 },
                 "ttft_statistics": {"error": "no samples"},
             }
@@ -177,7 +177,7 @@ def test_preflight_rejects_missing_streamed_cpu_overhead_table(
         target.write_text("")
 
     monkeypatch.setattr(runner, "REPO_ROOT", tmp_path)
-    exp = _experiment("ws3_g16_p8d8_af1_f1")
+    exp = _experiment("mem_stream3_p4d4_tp2")
     with pytest.raises(SystemExit):
         runner.preflight("core", {exp.stage}, [exp])
 
@@ -286,7 +286,7 @@ def test_summary_reuses_valid_rows_regardless_of_fingerprint(
     rows = [
         {
             "name": "case",
-            "stage": "verify",
+            "stage": "parallelism",
             "run_fingerprint": "old-source",
             "ttft_mean_ms": "1",
             "tpot_mean_ms": "1",
@@ -321,7 +321,7 @@ def test_summary_handles_na_and_empty_numeric_fields(tmp_path: Path) -> None:
     rows = [
         {
             "name": "case",
-            "stage": "verify",
+            "stage": "parallelism",
             "run_fingerprint": "fp",
             "ttft_mean_ms": "NA",
             "tpot_mean_ms": "",
@@ -380,7 +380,7 @@ def test_synthetic_generator_seed_changes_arrivals() -> None:
 
 
 def test_build_command_passes_synthetic_seed() -> None:
-    exp = _experiment("online_g16_p8d8_tp2_qps250_req400_seed3")
+    exp = _experiment("long_p4d4_tp2_qps250_req400_seed3")
     cmd = runner.build_command(exp)
     idx = cmd.index("--synthetic_request_generator_config_seed")
     assert cmd[idx + 1] == "3"
@@ -439,7 +439,7 @@ def test_run_one_terminates_if_cancel_arrives_during_spawn(
         runner.CANCEL_EVENT.clear()
         runner._RUNNING_PROCS.clear()
 
-    assert (name, row, err) == ("g16_p8_d8_tp2", None, "cancelled")
+    assert (name, row, err) == ("p4d4_tp2", None, "cancelled")
     assert len(terminated) == 1
 
 
@@ -559,7 +559,7 @@ def test_run_one_rejects_result_if_source_changes_during_run(
     name, row, err, _ = runner.run_one(
         _experiment(), 1, source, "fingerprint", tmp_path / "out"
     )
-    assert (name, row) == ("g16_p8_d8_tp2", None)
+    assert (name, row) == ("p4d4_tp2", None)
     assert "source changed during run" in (err or "")
 
 
@@ -571,26 +571,27 @@ def test_run_one_honours_cancellation_before_spawn(tmp_path: Path) -> None:
         )
     finally:
         runner.CANCEL_EVENT.clear()
-    assert (name, row, err, elapsed) == ("g16_p8_d8_tp2", None, "cancelled", 0.0)
+    assert (name, row, err, elapsed) == ("p4d4_tp2", None, "cancelled", 0.0)
 
 
-def test_allreduce_sensitivity_covers_latency_sweep_and_local_copy() -> None:
+def test_comm_allreduce_covers_latency_sweep_and_local_copy() -> None:
     cfgs = [
-        c for c in runner.build_all_configs() if c.stage == "allreduce_sensitivity"
+        c for c in runner.build_all_configs() if c.stage == "comm_allreduce"
     ]
     ring_latencies = {c.cc_latency_us for c in cfgs if c.cc_model == "ring"}
     local_latencies = {c.cc_latency_us for c in cfgs if c.cc_model == "local_ddr_copy"}
 
-    assert ring_latencies == {0.0, 1.0, 2.0, 5.0, 10.0, 20.0}
+    assert ring_latencies == {0.0, 5.0, 20.0}
     assert local_latencies == {0.0, 5.0}
+    assert {c.cc_intra_node_bandwidth_gbps for c in cfgs} == {144.0, 2128.0}
     expected_scale = runner.LOCAL_COPY_SCALE
     assert expected_scale == pytest.approx(2.5129900804, rel=1e-9)
     assert runner.allreduce_local_copy_scale() == pytest.approx(
         expected_scale, rel=1e-9
     )
     for cfg in cfgs:
-        assert cfg.num_req == 32
-        assert (cfg.p_rep, cfg.p_tp, cfg.d_rep, cfg.d_tp) == (4, 2, 4, 2)
+        assert cfg.num_req == 128
+        assert (cfg.p_rep, cfg.p_tp, cfg.d_rep, cfg.d_tp) == (2, 2, 2, 2)
         if cfg.cc_model == "local_ddr_copy":
             assert cfg.cc_allreduce_scale == pytest.approx(expected_scale)
         else:
@@ -602,8 +603,8 @@ def test_apply_allreduce_local_copy_scale_uses_resolved_ratio() -> None:
     applied = runner.apply_allreduce_local_copy_scale(cfgs, 3.75)
     by_name = {c.name: c for c in applied}
 
-    local = by_name["ar_g16_p8d8_af1_localcopy_lat0us"]
-    ring = by_name["ar_g16_p8d8_af1_ring_lat0us"]
+    local = by_name["ar_die2die_localcopy_lat0us"]
+    ring = by_name["ar_die2die_ring_lat0us"]
     assert local.cc_allreduce_scale == 3.75
     assert ring.cc_allreduce_scale == 1.0
     assert local.note == "local DDR copy 等效：ring 传输项按 all_reduce.csv 比值放大"
@@ -613,7 +614,7 @@ def test_build_command_passes_allreduce_latency_and_scale() -> None:
     exp = next(
         c
         for c in runner.build_all_configs()
-        if c.name == "ar_g16_p8d8_af1_localcopy_lat5us"
+        if c.name == "ar_die2die_localcopy_lat5us"
     )
     cmd = runner.build_command(exp)
 
@@ -627,12 +628,12 @@ def test_build_command_passes_allreduce_latency_and_scale() -> None:
 
 def test_m2n_defaults_and_sweep_use_hpp2_18gbps_profile() -> None:
     cfgs = runner.build_all_configs()
-    default = next(c for c in cfgs if c.name == "g16_p8_d8_tp2")
+    default = next(c for c in cfgs if c.name == "p4d4_tp2")
     assert default.m2n_bw_gbps == 144.0
     assert default.m2n_protocol == "host_bounce"
     assert default.comm_label == "HostBounce_IB144G"
 
-    sweep = [c for c in cfgs if c.stage == "m2n_sensitivity"]
+    sweep = [c for c in cfgs if c.stage == "comm_m2n"]
     assert {c.m2n_bw_gbps for c in sweep} == {144.0, 100.0, 50.0}
     assert not any(c.m2n_bw_gbps == 366.0 for c in cfgs)
     assert not any("366" in c.name or "366" in c.comm_label for c in cfgs)
@@ -686,3 +687,23 @@ def test_runner_allreduce_profile_reproduces_hpp2_lut_modes() -> None:
     assert backend(runner.LOCAL_COPY_SCALE).predict_allreduce(5120, 16) == pytest.approx(
         float(row["estimate.local_ddr_copy_8sdma_ms"]), rel=1e-9
     )
+
+
+def test_all_experiments_use_eight_cards_and_poisson() -> None:
+    cfgs = runner.build_all_configs()
+    assert cfgs
+    for cfg in cfgs:
+        assert cfg.h200_total_cards == 8, cfg.name
+        assert cfg.hpp2_total_cards == 8, cfg.name
+        assert cfg.arrival_pattern == "poisson", cfg.name
+        assert cfg.qps == 250.0, cfg.name
+        if cfg.stage == "poisson_long":
+            assert cfg.num_req == 400, cfg.name
+        else:
+            assert cfg.num_req == 128, cfg.name
+
+
+def test_calibration8_names_cover_exactly_eight_experiments() -> None:
+    names = {c.name for c in runner.build_all_configs()}
+    assert len(runner.CALIBRATION8_NAMES) == 8
+    assert runner.CALIBRATION8_NAMES <= names

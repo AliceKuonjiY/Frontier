@@ -11,43 +11,47 @@
 
 常用命令
 ========
-    # 默认 core：配比 + 关键在线 + M2N + AllReduce + 权重流式
+    # 默认 core：8 卡并行策略 + M2N/AllReduce 通信敏感性 + HPP2 流式
     ./run_experiments.sh
 
-    # 全量（包含 AF2/AF4 对照，不含 400 请求长跑）
+    # 全量（额外包含 AF2/AF4 对照，不含 400 请求长跑）
     ./run_experiments.sh --profile full --workers 3
 
-    # 只重跑配比
-    ./run_experiments.sh --stage gpu_scale_burst --workers 4
+    # 只重跑并行策略
+    ./run_experiments.sh --stage parallelism --workers 3
 
     # 只跑一个配置
-    ./run_experiments.sh --name g16_p8_d8_tp2
+    ./run_experiments.sh --name p4d4_tp2
 
-    # AllReduce 固定延迟 + local-copy 对照
-    ./run_experiments.sh --stage allreduce_sensitivity
+    # M2N 带宽/延迟/协议敏感性
+    ./run_experiments.sh --stage comm_m2n
 
-    # 多 attention replica 并行（当前可跑）
-    ./run_experiments.sh --stage attn_stage_parallel
+    # DECODE_FFN AllReduce 链路/延迟/local-copy 敏感性
+    ./run_experiments.sh --stage comm_allreduce
 
-    # 单 replica 内 PP>1（需要模拟器先放开 PD-AF 限制）
-    ./run_experiments.sh --stage attn_stage_parallel --include-experimental
+    # 只跑 HPP2 stream2 vs stream3
+    ./run_experiments.sh --stage hpp2_memory
+
+    # 400 请求 × 3 种子长跑（显式指定 stage）
+    ./run_experiments.sh --stage poisson_long --workers 2
 
     # 只打印将执行的命令，不跑仿真
     ./run_experiments.sh --dry-run
 
-    # 400 请求多种子长跑（显式指定 stage）
-    ./run_experiments.sh --stage online_long --workers 2
-
 注意
 ====
+- 所有配置固定为 **8 张 H200（P+D 合计）+ 8 张 HPP2（1 个 FFN
+  replica，TP16 ranks）**，不再扫描 12/16/24/32 卡拓扑。
+- 所有请求固定为 **Poisson QPS 250、128 请求**；长跑阶段用 400 请求 × 3 种子。
 - AF2/AF4 目前仍受 issue #6 影响：attention 按微批串行执行，overlap
-  收益远小于拆分成本。core 里只保留少量 AF 对照点，默认推荐 AF1。
+  收益远小于拆分成本。默认推荐 AF1，AF 只作为 full profile 的对照点。
 - M2N 默认使用 HostBounce 分段口径：``p2p_protocol=host_bounce``，
   144 Gbps 只计 IB 段，PCIe 段由 HPP2 CPU-overhead 表按层计。
-- AllReduce 仍用 analytical CC 的 ring 公式；``allreduce_sensitivity``
+- AllReduce 仍用 analytical CC 的 ring 公式；``comm_allreduce``
   只作用于 DECODE_FFN，``local_ddr_copy`` 用 ``all_reduce.csv`` 的
   local-copy/ring 比值放大传输项。
-- 跨节点 KV 仍按 NVLink 3172.5 Gbps 计（issue #10），报告里需注明。
+- 8 张 H200 的 P+D 总量不超过单节点，KV 固定按 NVLink 3172.5 Gbps 计；
+  跨节点 KV 不在本实验矩阵内。
 """
 
 from __future__ import annotations
@@ -144,6 +148,10 @@ REQUIRED_DATA = [
 # 实验定义
 # ---------------------------------------------------------------------------
 
+# Fixed request policy for the redesigned 8-card matrix.
+POISSON_QPS = 250.0
+POISSON_REQUESTS = 128
+
 
 @dataclass(frozen=True)
 class Experiment:
@@ -159,13 +167,13 @@ class Experiment:
     af_mb: int = 1
     d_batch: int = 8
     max_tokens_in_batch: int = 16384
-    num_req: int = 32
+    num_req: int = POISSON_REQUESTS
     prefill_tokens: int = 512
     decode_tokens: int = 64
-    arrival_pattern: str = "burst"
-    qps: float = 0.0
+    arrival_pattern: str = "poisson"
+    qps: float = POISSON_QPS
     seed: int = 42
-    weight_stream_layers: int = 0
+    weight_stream_layers: int = 2
     m2n_bw_gbps: float = 144.0
     m2n_latency_ms: float = 0.0
     m2n_protocol: str = "host_bounce"
@@ -264,65 +272,71 @@ def apply_allreduce_local_copy_scale(
     ]
 
 
-BURST_SPECS: list[tuple[str, tuple[int, int], tuple[int, int]]] = [
-    # 2 H200
-    ("g2_p1_d1_tp1", (1, 1), (1, 1)),
-    # 4 H200
-    ("g4_p2_d2_tp2", (1, 2), (1, 2)),
-    ("g4_p2_d2_tp1", (2, 1), (2, 1)),
-    ("g4_p1_d3_tp1", (1, 1), (3, 1)),
-    ("g4_p3_d1_tp1", (3, 1), (1, 1)),
-    # 6 H200
-    ("g6_p2_d4_tp2", (1, 2), (2, 2)),
-    ("g6_p4_d2_tp2", (2, 2), (1, 2)),
-    ("g6_p2_d4_tp1", (2, 1), (4, 1)),
-    ("g6_p3_d3_tp1", (3, 1), (3, 1)),
-    # 8 H200
-    ("g8_p4_d4_tp4", (1, 4), (1, 4)),
-    ("g8_p4_d4_tp2", (2, 2), (2, 2)),
-    ("g8_p2_d6_tp2", (1, 2), (3, 2)),
-    ("g8_p6_d2_tp2", (3, 2), (1, 2)),
-    ("g8_p4_d4_tp1", (4, 1), (4, 1)),
-    # 12 H200
-    ("g12_p4_d8_tp2", (2, 2), (4, 2)),
-    ("g12_p6_d6_tp2", (3, 2), (3, 2)),
-    ("g12_p8_d4_tp2", (4, 2), (2, 2)),
-    ("g12_p4_d8_tp4", (1, 4), (2, 4)),
-    ("g12_p8_d4_tp4", (2, 4), (1, 4)),
-    # 16 H200
-    ("g16_p4_d12_tp2", (2, 2), (6, 2)),
-    ("g16_p6_d10_tp2", (3, 2), (5, 2)),
-    ("g16_p8_d8_tp2", (4, 2), (4, 2)),
-    ("g16_p10_d6_tp2", (5, 2), (3, 2)),
-    ("g16_p8_d8_tp4", (2, 4), (2, 4)),
-    ("g16_p8_d8_tp1", (8, 1), (8, 1)),
+# All experiments use exactly 8 H200 cards (P+D) and 8 HPP2 cards
+# (one DECODE_FFN replica, TP16 ranks).  The only varying dimensions are the
+# P/D split, H200 TP-vs-DP layout, HPP2 memory streaming, and communication
+# sensitivity knobs.
+BASE_PREFILL = (2, 2)
+BASE_DECODE = (2, 2)
+
+# name, prefill (replicas, TP), decode (replicas, TP), note
+PARALLEL_SPECS: list[tuple[str, tuple[int, int], tuple[int, int], str]] = [
+    ("p1d7_tp1", (1, 1), (7, 1), "1P:7D，全部 TP1；decode 侧 7 个 replica"),
+    ("p2d6_tp1", (2, 1), (6, 1), "2P:6D，全部 TP1"),
+    ("p2d6_tp2", (1, 2), (3, 2), "2P:6D，P/D 各自 TP2"),
+    ("p3d5_tp1", (3, 1), (5, 1), "3P:5D，全部 TP1"),
+    ("p4d4_tp1", (4, 1), (4, 1), "4P:4D，全部 TP1；DP 优先"),
+    ("p4d4_tp2", (2, 2), (2, 2), "4P:4D，P/D 各自 TP2；基准拓扑"),
+    ("p4d4_tp4", (1, 4), (1, 4), "4P:4D，P/D 各自 TP4；TP 优先"),
+    ("p4d4_ptp4_dtp2", (1, 4), (2, 2), "4P:4D，P TP4 + D 2×TP2"),
+    ("p4d4_ptp2_dtp4", (2, 2), (1, 4), "4P:4D，P 2×TP2 + D TP4"),
+    ("p5d3_tp1", (5, 1), (3, 1), "5P:3D，全部 TP1"),
+    ("p6d2_tp1", (6, 1), (2, 1), "6P:2D，全部 TP1"),
+    ("p6d2_tp2", (3, 2), (1, 2), "6P:2D，P/D 各自 TP2"),
+    ("p7d1_tp1", (7, 1), (1, 1), "7P:1D，全部 TP1；prefill 侧 7 个 replica"),
 ]
 
-AF_PROBE_BASES: list[tuple[str, tuple[int, int], tuple[int, int], str]] = [
-    ("g8_p4_d4_tp2", (2, 2), (2, 2), "full"),
-    ("g12_p4_d8_tp2", (2, 2), (4, 2), "core"),
-    ("g16_p6_d10_tp2", (3, 2), (5, 2), "core"),
-    ("g16_p8_d8_tp2", (4, 2), (4, 2), "core"),
+# name, protocol, IB Gbps, latency ms, skip CPU overhead, label
+M2N_SPECS: list[tuple[str, str, float, float, bool, str]] = [
+    ("m2n_direct_144_lat0us", "rdma", 144.0, 0.0, True, "Direct_IB144G"),
+    ("m2n_hostbounce_144_lat0us", "host_bounce", 144.0, 0.0, False, "HostBounce_IB144G"),
+    ("m2n_hostbounce_100_lat0us", "host_bounce", 100.0, 0.0, False, "HostBounce_100G"),
+    ("m2n_hostbounce_50_lat0us", "host_bounce", 50.0, 0.0, False, "HostBounce_50G"),
+    ("m2n_hostbounce_144_lat20us", "host_bounce", 144.0, 0.020, False, "HostBounce_IB144G"),
+    ("m2n_hostbounce_144_lat50us", "host_bounce", 144.0, 0.050, False, "HostBounce_IB144G"),
+    ("m2n_direct_144_lat20us", "rdma", 144.0, 0.020, True, "Direct_IB144G"),
 ]
 
-POISSON_TOPOS: list[tuple[str, tuple[int, int], tuple[int, int], str]] = [
-    ("g2_tp1", (1, 1), (1, 1), "core"),
-    ("g4_tp1", (2, 1), (2, 1), "core"),
-    ("g8_tp2", (2, 2), (2, 2), "core"),
-    ("g12_p6d6_tp2", (3, 2), (3, 2), "core"),
-    ("g16_p8d8_tp2", (4, 2), (4, 2), "core"),
-    ("g12_p4d8_tp2", (2, 2), (4, 2), "core"),
-    ("g8_p4d4_tp1", (4, 1), (4, 1), "core"),
-    ("g16_p6d10_tp2", (3, 2), (5, 2), "full"),
+# name, intra-node Gbps, model, time scale (None = derive from LUT), latency us
+ALLREDUCE_SPECS: list[tuple[str, float, str, float | None, float]] = [
+    ("ar_die2die_ring_lat0us", 2128.0, "ring", 1.0, 0.0),
+    ("ar_die2die_ring_lat5us", 2128.0, "ring", 1.0, 5.0),
+    ("ar_die2die_ring_lat20us", 2128.0, "ring", 1.0, 20.0),
+    ("ar_superlink_ring_lat0us", 144.0, "ring", 1.0, 0.0),
+    ("ar_superlink_ring_lat5us", 144.0, "ring", 1.0, 5.0),
+    ("ar_superlink_ring_lat20us", 144.0, "ring", 1.0, 20.0),
+    ("ar_die2die_localcopy_lat0us", 2128.0, "local_ddr_copy", None, 0.0),
+    ("ar_die2die_localcopy_lat5us", 2128.0, "local_ddr_copy", None, 5.0),
 ]
 
-ONLINE_SPECS: list[tuple[str, tuple[int, int], tuple[int, int], int, int]] = [
-    # name, P, D, QPS, requests per seed
-    ("g16_p8d8_tp2", (4, 2), (4, 2), 250, 400),
-    ("g16_p6d10_tp2", (3, 2), (5, 2), 250, 400),
-    ("g12_p4d8_tp2", (2, 2), (4, 2), 150, 400),
-    ("g8_p4d4_tp1", (4, 1), (4, 1), 100, 400),
+# name, streamed layers, note
+MEMORY_SPECS: list[tuple[str, int, str]] = [
+    ("mem_stream2_p4d4_tp2", 2, "HPP2 最小可行流式层数；默认"),
+    ("mem_stream3_p4d4_tp2", 3, "多流一层，比较 FFN residence"),
 ]
+
+# Eight fixed 8-card regression cases; all use the default communication
+# profile so before/after publishes have one consistent bandwidth signature.
+CALIBRATION8_NAMES = {
+    "p4d4_tp1",
+    "p4d4_tp2",
+    "p4d4_tp4",
+    "p4d4_ptp4_dtp2",
+    "p2d6_tp1",
+    "p2d6_tp2",
+    "p6d2_tp2",
+    "mem_stream3_p4d4_tp2",
+}
 
 
 def build_all_configs(
@@ -330,428 +344,111 @@ def build_all_configs(
 ) -> list[Experiment]:
     cfgs: list[Experiment] = []
 
-    # 0) 基线校验：8 请求，512:64，对应 RUN_QWEN3_4B_PD_AF.md
-    for stream in (0, 3):
+    # 1) H200 parallelism: P/D split, TP vs DP replicas.
+    for name, prefill, decode, note in PARALLEL_SPECS:
         _add(
             cfgs,
-            f"verify_baseline_stream{stream}",
-            "verify",
-            (1, 8),
-            (1, 8),
-            num_req=8,
-            max_tokens_in_batch=8192,
-            weight_stream_layers=stream,
+            name,
+            "parallelism",
+            prefill,
+            decode,
+            note=note,
             tier="core",
         )
 
-    # 1) 配比主扫描：32 请求 burst，固定 1 个 FFN replica（8 张 HPP2）
-    for name, prefill, decode in BURST_SPECS:
-        _add(
-            cfgs,
-            name,
-            "gpu_scale_burst",
-            prefill,
-            decode,
-            num_req=32,
-            tier="core",
-        )
-
-    # 1b) AF2/AF4 对照：只保留少量点，避免默认 profile 被 AF 长跑拖慢
-    for base_name, prefill, decode, tier in AF_PROBE_BASES:
-        for af in (2, 4):
-            _add(
-                cfgs,
-                f"{base_name}_af{af}",
-                "gpu_scale_burst",
-                prefill,
-                decode,
-                af_mb=af,
-                num_req=32,
-                tier=tier,
-                note=f"AF{af} 对照；当前受 issue #6 影响，仅用于量化回归",
-            )
-
-    # 1c) 多个 attention stage/replica 并行。
-    #     - 先给当前可跑的“多 D replica”配置：保持 H200 总数不变，
-    #       增加 decode-attn 副本数、降低每副本 TP，让更多 attention
-    #       cohort 在不同 replica 上并行。
-    #     - 再给单 replica 内 PP>1 的实验配置（tier=experimental）。
-    #       当前 PD-AF 校验要求 decode_attn num_pipeline_stages=1；
-    #       模拟器放开后可用 --include-experimental 跑。
-    for name, prefill, decode, note in (
-        ("ap_g16_p4d8_tp1_af1", (4, 2), (8, 1), "8:8，8 个 D replica 并行（TP1）"),
-        ("ap_g16_p2d12_tp1_af1", (2, 2), (12, 1), "4:12，12 个 D replica 并行（TP1）"),
-        ("ap_g16_p6d10_tp1_af1", (6, 1), (10, 1), "6:10，10 个 D replica 并行（TP1）"),
-        ("ap_g24_p4d8_tp2_af1", (4, 2), (8, 2), "8:16，8 个 D replica 并行（TP2）"),
-        ("ap_g24_p8d4_tp2_af1", (8, 2), (4, 2), "16:8，4 个 D replica（TP2）"),
-        ("ap_g32_p4d12_tp2_af1", (4, 2), (12, 2), "8:24，12 个 D replica 并行（TP2）"),
-        ("ap_g32_p8d8_tp2_af1", (8, 2), (8, 2), "16:16，8 个 D replica 并行（TP2）"),
-    ):
-        _add(
-            cfgs,
-            name,
-            "attn_stage_parallel",
-            prefill,
-            decode,
-            num_req=32,
-            tier="core",
-            note=note,
-        )
-
-    # 1d) 多 D replica + AF2：验证“更多 attention 并行 + 每副本 2 个 stage”
-    for name, prefill, decode, note in (
-        ("ap_g16_p4d8_tp1_af2", (4, 2), (8, 1), "8:8，8 个 D replica + AF2"),
-        ("ap_g16_p2d12_tp1_af2", (2, 2), (12, 1), "4:12，12 个 D replica + AF2"),
-    ):
-        _add(
-            cfgs,
-            name,
-            "attn_stage_parallel",
-            prefill,
-            decode,
-            af_mb=2,
-            num_req=32,
-            tier="full",
-            note=note,
-        )
-
-    for name, prefill, decode, af, note in (
-        ("ap_g16_p4d8_tp1_af4", (4, 2), (8, 1), 4, "8:8，8 个 D replica + AF4"),
-        ("ap_g16_p2d12_tp1_af4", (2, 2), (12, 1), 4, "4:12，12 个 D replica + AF4"),
-    ):
-        _add(
-            cfgs,
-            name,
-            "attn_stage_parallel",
-            prefill,
-            decode,
-            af_mb=af,
-            num_req=32,
-            tier="full",
-            note=note,
-        )
-
-    for name, prefill, decode, pp, af, total, note in (
-        ("ap_pp_g16_p4d2_tp2_pp2_af1", (4, 2), (2, 2), 2, 1, 16, "8:8，D 侧 PP2，2 个 D replica"),
-        ("ap_pp_g16_p4d1_tp2_pp4_af1", (4, 2), (1, 2), 4, 1, 16, "8:8，D 侧 PP4，1 个 D replica"),
-        ("ap_pp_g16_p4d2_tp2_pp2_af2", (4, 2), (2, 2), 2, 2, 16, "8:8，D 侧 PP2 + AF2"),
-        ("ap_pp_g16_p4d2_tp2_pp2_af4", (4, 2), (2, 2), 2, 4, 16, "8:8，D 侧 PP2 + AF4"),
-        ("ap_pp_g24_p4d4_tp2_pp2_af1", (4, 2), (4, 2), 2, 1, 24, "8:16，D 侧 PP2，4 个 D replica"),
-        ("ap_pp_g24_p4d2_tp2_pp4_af1", (4, 2), (2, 2), 4, 1, 24, "8:16，D 侧 PP4，2 个 D replica"),
-        ("ap_pp_g32_p4d6_tp2_pp2_af1", (4, 2), (6, 2), 2, 1, 32, "8:24，D 侧 PP2，6 个 D replica"),
-    ):
-        _add(
-            cfgs,
-            name,
-            "attn_stage_parallel",
-            prefill,
-            decode,
-            attn_pp=pp,
-            af_mb=af,
-            num_req=32,
-            tier="experimental",
-            note=note + f"；H200={total}；需模拟器支持 PD-AF DECODE_ATTN PP>1",
-        )
-
-    # 2) Poisson 在线扫描：64 请求，QPS 20/50/100/150/250
-    for topo_name, prefill, decode, tier in POISSON_TOPOS:
-        qps_values = (20, 50, 100, 150, 250)
-        if topo_name in ("g12_p4d8_tp2", "g8_p4d4_tp1"):
-            qps_values = (50, 100, 150, 250)
-        for qps in qps_values:
-            _add(
-                cfgs,
-                f"pois_{topo_name}_qps{qps}",
-                "gpu_scale_poisson",
-                prefill,
-                decode,
-                num_req=64,
-                arrival_pattern="poisson",
-                qps=float(qps),
-                tier=tier,
-            )
-
-    # 2b) AF2/AF4 在线对照：只跑 16 卡 8:8，QPS 100/150/250
-    for af in (2, 4):
-        for qps in (100, 150, 250):
-            _add(
-                cfgs,
-                f"pois_g16_p8d8_tp2_af{af}_qps{qps}",
-                "gpu_scale_poisson",
-                (4, 2),
-                (4, 2),
-                af_mb=af,
-                num_req=64,
-                arrival_pattern="poisson",
-                qps=float(qps),
-                tier="full",
-                note=f"AF{af} 在线对照；仅 full profile",
-            )
-
-    # 2c) 官方 10-case 校准集里的 400 请求 AF4 点
-    _add(
-        cfgs,
-        "pois_g16_tp2_af4_qps250_n400",
-        "gpu_scale_poisson",
-        (4, 2),
-        (4, 2),
-        af_mb=4,
-        num_req=400,
-        arrival_pattern="poisson",
-        qps=250.0,
-        tier="calibration",
-        note="官方 10-case 校准集的 400 请求在线点；当前 AF4 仅用于回归对照",
-    )
-
-    # 3) M2N 敏感性：AF1 为默认，Direct vs HostBounce，启动延迟 0/5/10/20/50 us
-    m2n_latencies = (0, 20)  # core
-    full_m2n_latencies = (0, 5, 10, 20, 50)
-
-    for lat_us in full_m2n_latencies:
-        tier = "core" if lat_us in m2n_latencies else "full"
-        for protocol, bw, skip, label in (
-            ("rdma", 144.0, True, "Direct_IB144G"),
-            ("host_bounce", 144.0, False, "HostBounce_IB144G"),
-        ):
-            _add(
-                cfgs,
-                f"m2n_g16_p8d8_af1_{label.lower()}_lat{lat_us}us",
-                "m2n_sensitivity",
-                (4, 2),
-                (4, 2),
-                num_req=32,
-                m2n_bw_gbps=bw,
-                m2n_latency_ms=lat_us / 1000.0,
-                m2n_protocol=protocol,
-                skip_cpu_overhead=skip,
-                comm_label=label,
-                tier=tier,
-            )
-
-    for lat_us in (0, 20):
-        for bw, label in ((100.0, "HostBounce_100G"), (50.0, "HostBounce_50G")):
-            _add(
-                cfgs,
-                f"m2n_g16_p8d8_af1_hb{int(bw)}_lat{lat_us}us",
-                "m2n_sensitivity",
-                (4, 2),
-                (4, 2),
-                num_req=32,
-                m2n_bw_gbps=bw,
-                m2n_latency_ms=lat_us / 1000.0,
-                m2n_protocol="host_bounce",
-                skip_cpu_overhead=False,
-                comm_label=label,
-                tier="full",
-            )
-
-    for lat_us in (0, 20):
-        _add(
-            cfgs,
-            f"m2n_g8_p4d4_af1_hb144_lat{lat_us}us",
-            "m2n_sensitivity",
-            (2, 2),
-            (2, 2),
-            num_req=32,
-            m2n_bw_gbps=144.0,
-            m2n_latency_ms=lat_us / 1000.0,
-            m2n_protocol="host_bounce",
-            skip_cpu_overhead=False,
-            comm_label="HostBounce_IB144G",
-            tier="full",
-        )
-
+    # AF2/AF4 are kept as secondary pipeline-depth comparisons only.
     for af in (2, 4):
         _add(
             cfgs,
-            f"m2n_g16_p8d8_af{af}_hb144_lat20us",
-            "m2n_sensitivity",
-            (4, 2),
-            (4, 2),
+            f"p4d4_tp2_af{af}",
+            "parallelism",
+            BASE_PREFILL,
+            BASE_DECODE,
             af_mb=af,
-            num_req=32,
-            m2n_bw_gbps=144.0,
-            m2n_latency_ms=0.020,
-            m2n_protocol="host_bounce",
-            skip_cpu_overhead=False,
-            comm_label="HostBounce_IB144G",
             tier="full",
-            note=f"AF{af} M2N 对照；当前受 issue #6 影响",
+            note=f"AF{af} 对照；attention 按微批串行，当前不是加速项",
         )
 
-    # 4) AllReduce 敏感性：固定延迟 0/1/2/5/10/20 us + local-DDR-copy 对照
-    #    统一 32 请求、8:8 AF1、HostBounce 144G；all-reduce 走 FFN TP16。
-    #    local-copy 没有独立的 backend 模式，用 CSV 中的
-    #    local_ddr_copy / ring 比值放大 all-reduce 传输项。
-    for lat_us in (0, 1, 2, 5, 10, 20):
+    # 2) M2N communication sensitivity on the base topology.
+    for name, protocol, bandwidth, latency_ms, skip_cpu, label in M2N_SPECS:
         _add(
             cfgs,
-            f"ar_g16_p8d8_af1_ring_lat{lat_us}us",
-            "allreduce_sensitivity",
-            (4, 2),
-            (4, 2),
-            num_req=32,
-            cc_latency_us=float(lat_us),
-            cc_allreduce_scale=1.0,
-            cc_model="ring",
-            tier="core",
-            note="ring all-reduce；仅固定延迟变化",
-        )
-
-    for lat_us in (0, 5):
-        _add(
-            cfgs,
-            f"ar_g16_p8d8_af1_localcopy_lat{lat_us}us",
-            "allreduce_sensitivity",
-            (4, 2),
-            (4, 2),
-            num_req=32,
-            cc_latency_us=float(lat_us),
-            cc_allreduce_scale=local_copy_scale,
-            cc_model="local_ddr_copy",
-            tier="core",
-            note="local DDR copy 等效：ring 传输项按 all_reduce.csv 比值放大",
-        )
-
-    # 5) 权重流式：0/1/2/3 层，AF1 为主；AF2/AF4 只做 full 对照
-    for ws in (0, 1, 2, 3):
-        _add(
-            cfgs,
-            f"ws{ws}_g16_p8d8_af1_f1",
-            "weight_stream",
-            (4, 2),
-            (4, 2),
-            num_req=32,
-            weight_stream_layers=ws,
+            name,
+            "comm_m2n",
+            BASE_PREFILL,
+            BASE_DECODE,
+            m2n_bw_gbps=bandwidth,
+            m2n_latency_ms=latency_ms,
+            m2n_protocol=protocol,
+            skip_cpu_overhead=skip_cpu,
+            comm_label=label,
             tier="core",
         )
-        for af in (2, 4):
-            _add(
-                cfgs,
-                f"ws{ws}_g16_p8d8_af{af}_f1",
-                "weight_stream",
-                (4, 2),
-                (4, 2),
-                af_mb=af,
-                num_req=32,
-                weight_stream_layers=ws,
-                tier="full",
-                note=f"AF{af} 流式对照；当前受 issue #6 影响",
-            )
 
-    for ws in (1, 2, 3):
+    # 3) DECODE_FFN all-reduce sensitivity: die2die vs SuperLink, ring vs local copy.
+    for name, bandwidth, model, scale, latency_us in ALLREDUCE_SPECS:
         _add(
             cfgs,
-            f"ws{ws}_g16_p8d8_af1_f2",
-            "weight_stream",
-            (4, 2),
-            (4, 2),
-            f_rep=2,
-            num_req=32,
-            weight_stream_layers=ws,
+            name,
+            "comm_allreduce",
+            BASE_PREFILL,
+            BASE_DECODE,
+            cc_intra_node_bandwidth_gbps=bandwidth,
+            cc_model=model,
+            cc_allreduce_scale=(
+                local_copy_scale if scale is None else scale
+            ),
+            cc_latency_us=latency_us,
             tier="core",
+            note=(
+                "local DDR copy 等效：ring 传输项按 all_reduce.csv 比值放大"
+                if model == "local_ddr_copy"
+                else f"ring all-reduce；intra-node {bandwidth:g} Gbps"
+            ),
         )
-        for af in (2, 4):
-            _add(
-                cfgs,
-                f"ws{ws}_g16_p8d8_af{af}_f2",
-                "weight_stream",
-                (4, 2),
-                (4, 2),
-                f_rep=2,
-                af_mb=af,
-                num_req=32,
-                weight_stream_layers=ws,
-                tier="full",
-                note=f"AF{af} + 双 FFN 流式对照；当前受 issue #6 影响",
-            )
 
-    for label, prefill, decode in (
-        ("p4d12", (2, 2), (6, 2)),
-        ("p6d10", (3, 2), (5, 2)),
-        ("p10d6", (5, 2), (3, 2)),
-    ):
+    # 4) HPP2 SRAM/weight-streaming strategy at the same topology.
+    for name, streamed, note in MEMORY_SPECS:
         _add(
             cfgs,
-            f"ws3_g16_{label}_af1_f1",
-            "weight_stream",
-            prefill,
-            decode,
-            num_req=32,
-            weight_stream_layers=3,
+            name,
+            "hpp2_memory",
+            BASE_PREFILL,
+            BASE_DECODE,
+            weight_stream_layers=streamed,
             tier="core",
+            note=note,
         )
+
+    # 5) Long Poisson run for final confidence intervals; explicit stage only.
+    for seed in (1, 2, 3):
         _add(
             cfgs,
-            f"ws3_g16_{label}_af4_f1",
-            "weight_stream",
-            prefill,
-            decode,
-            af_mb=4,
-            num_req=32,
-            weight_stream_layers=3,
-            tier="full",
-            note="AF4 流式配比对照；当前受 issue #6 影响",
+            f"long_p4d4_tp2_qps250_req400_seed{seed}",
+            "poisson_long",
+            BASE_PREFILL,
+            BASE_DECODE,
+            num_req=400,
+            seed=seed,
+            tier="long",
+            note="400 请求 × 3 种子；仅 --stage poisson_long 或显式 --name",
         )
-
-    _add(
-        cfgs,
-        "ws3_g8_p4d4_af1_f1",
-        "weight_stream",
-        (2, 2),
-        (2, 2),
-        num_req=32,
-        weight_stream_layers=3,
-        tier="full",
-    )
-
-    # 6) 400 请求多种子长跑：显式 --stage online_long 才跑
-    for base_name, prefill, decode, qps, num_req in ONLINE_SPECS:
-        for seed in (1, 2, 3, 4, 5):
-            _add(
-                cfgs,
-                f"online_{base_name}_qps{qps}_req{num_req}_seed{seed}",
-                "online_long",
-                prefill,
-                decode,
-                num_req=num_req,
-                arrival_pattern="poisson",
-                qps=float(qps),
-                seed=seed,
-                tier="long",
-                note="400 请求 × 5 种子；在线容量/置信区间",
-            )
 
     return cfgs
 
 
 PROFILE_STAGES = {
-    "smoke": {"verify", "gpu_scale_burst"},
-    "core": {"verify", "gpu_scale_burst", "attn_stage_parallel", "gpu_scale_poisson", "m2n_sensitivity", "allreduce_sensitivity", "weight_stream"},
-    "full": {"verify", "gpu_scale_burst", "attn_stage_parallel", "gpu_scale_poisson", "m2n_sensitivity", "allreduce_sensitivity", "weight_stream"},
+    "smoke": {"parallelism", "comm_m2n"},
+    "core": {"parallelism", "comm_m2n", "comm_allreduce", "hpp2_memory"},
+    "full": {"parallelism", "comm_m2n", "comm_allreduce", "hpp2_memory"},
 }
 
 SMOKE_NAMES = {
-    "verify_baseline_stream0",
-    "g16_p8_d8_tp2",
-    "g16_p6_d10_tp2",
-    "g12_p4_d8_tp2",
-    "g16_p8_d8_tp2_af4",
-}
-
-# Frontier 仓库自带的 10-case 校准集（tests/performance/qwen3_4b_pdaf）。
-# 运行后可直接用 compare.py 与 calibrated_cases.csv 对比。
-CALIBRATION10_NAMES = {
-    "verify_baseline_stream0",
-    "verify_baseline_stream3",
-    "g16_p8_d8_tp2",
-    "g16_p8_d8_tp2_af4",
-    "g12_p4_d8_tp2",
-    "g8_p4_d4_tp1",
-    "g8_p4_d4_tp2",
-    "ws3_g16_p8d8_af4_f1",
-    "ws3_g16_p8d8_af4_f2",
-    "pois_g16_tp2_af4_qps250_n400",
+    "p4d4_tp2",
+    "p4d4_tp4",
+    "p2d6_tp1",
+    "m2n_direct_144_lat0us",
+    "m2n_hostbounce_144_lat0us",
 }
 
 
@@ -1889,40 +1586,24 @@ def write_summary(rows: list[dict[str, Any]], path: Path, manifest: dict[str, An
     )
     out.append("")
 
-    verify = [r for r in rows if r.get("stage") == "verify"]
-    if verify:
-        out.append("## 基线校验")
+    parallelism = [r for r in rows if r.get("stage") == "parallelism"]
+    if parallelism:
+        out.append("## 8 卡并行策略（Poisson QPS 250，128 请求）")
         out.append("")
-        out.append(_table(
-            ["配置", "TTFT ms", "TPOT ms", "E2E ms", "输出 tok/s", "wall s"],
-            [
-                [
-                    r["name"],
-                    _fmt(_to_float(r.get("ttft_mean_ms"))),
-                    _fmt(_to_float(r.get("tpot_mean_ms")), 3),
-                    _fmt(_to_float(r.get("e2e_mean_ms"))),
-                    _fmt(_to_float(r.get("decode_tokens_per_second")), 0),
-                    _fmt(_to_float(r.get("wall_seconds"), 0.0), 1),
-                ]
-                for r in sorted(verify, key=lambda x: x["name"])
-            ],
-        ))
-        out.append("")
-
-    burst = [r for r in rows if r.get("stage") == "gpu_scale_burst"]
-    if burst:
-        out.append("## Burst 配比（32 请求，512:64）")
-        out.append("")
-        burst_sorted = sorted(
-            burst,
-            key=lambda x: (_to_int(x.get("h200_total_cards"), 0), -_to_float(x.get("decode_tokens_per_second"), 0.0)),
+        parallel_sorted = sorted(
+            parallelism,
+            key=lambda x: (
+                _to_int(x.get("p_rep"), 0) * _to_int(x.get("p_tp"), 0),
+                _to_int(x.get("d_rep"), 0) * _to_int(x.get("d_tp"), 0),
+                _to_float(x.get("af_mb"), 1.0),
+                x["name"],
+            ),
         )
         out.append(_table(
-            ["配置", "H200", "P", "D", "AF", "TTFT", "TPOT", "E2E", "输出 tok/s", "tok/s/卡"],
+            ["配置", "P", "D", "AF", "TTFT", "TPOT", "E2E", "输出 tok/s", "说明"],
             [
                 [
                     r.get("name", "—"),
-                    r.get("h200_total_cards", "—"),
                     f"{r.get('p_rep', '—')}×TP{r.get('p_tp', '—')}",
                     f"{r.get('d_rep', '—')}×TP{r.get('d_tp', '—')}",
                     r.get("af_mb", "—"),
@@ -1930,76 +1611,19 @@ def write_summary(rows: list[dict[str, Any]], path: Path, manifest: dict[str, An
                     _fmt(_to_float(r.get("tpot_mean_ms")), 3),
                     _fmt(_to_float(r.get("e2e_mean_ms"))),
                     _fmt(_to_float(r.get("decode_tokens_per_second")), 0),
-                    _fmt(_to_float(r.get("decode_tps_per_gpu")), 0),
-                ]
-                for r in burst_sorted
-            ],
-        ))
-        out.append("")
-
-    attn_parallel = [r for r in rows if r.get("stage") == "attn_stage_parallel"]
-    if attn_parallel:
-        out.append("## 多 attention stage/replica 并行")
-        out.append("")
-        out.append(_table(
-            ["配置", "H200", "P", "D（副本×TP×PP）", "AF", "TTFT", "TPOT", "E2E", "输出 tok/s", "说明"],
-            [
-                [
-                    r.get("name", "—"),
-                    r.get("h200_total_cards", "—"),
-                    f"{r.get('p_rep', '—')}×TP{r.get('p_tp', '—')}",
-                    f"{r.get('d_rep', '—')}×TP{r.get('d_tp', '—')}×PP{_to_int(r.get('attn_pp'), 1)}",
-                    r.get("af_mb", "—"),
-                    _fmt(_to_float(r.get("ttft_mean_ms"))),
-                    _fmt(_to_float(r.get("tpot_mean_ms")), 3),
-                    _fmt(_to_float(r.get("e2e_mean_ms"))),
-                    _fmt(_to_float(r.get("decode_tokens_per_second")), 0),
                     r.get("note", ""),
                 ]
-                for r in sorted(
-                    attn_parallel,
-                    key=lambda x: (_to_int(x.get("h200_total_cards"), 0), -_to_float(x.get("decode_tokens_per_second"), 0.0)),
-                )
+                for r in parallel_sorted
             ],
         ))
         out.append("")
 
-    poisson = [r for r in rows if r.get("stage") == "gpu_scale_poisson"]
-    if poisson:
-        out.append("## Poisson 在线")
-        out.append("")
-        poi_sorted = sorted(
-            poisson,
-            key=lambda x: (
-                _to_int(x.get("num_req"), 0),
-                x["name"].split("_qps")[0],
-                _to_float(x.get("qps"), 0.0),
-            ),
-        )
-        out.append(_table(
-            ["配置", "请求数", "QPS", "TTFT", "TPOT", "E2E", "输出 tok/s", "完成请求"],
-            [
-                [
-                    r["name"],
-                    r.get("num_req", "—"),
-                    _fmt(_to_float(r.get("qps")), 0),
-                    _fmt(_to_float(r.get("ttft_mean_ms"))),
-                    _fmt(_to_float(r.get("tpot_mean_ms")), 3),
-                    _fmt(_to_float(r.get("e2e_mean_ms"))),
-                    _fmt(_to_float(r.get("decode_tokens_per_second")), 0),
-                    r.get("completed_requests", "—"),
-                ]
-                for r in poi_sorted
-            ],
-        ))
-        out.append("")
-
-    m2n = [r for r in rows if r.get("stage") == "m2n_sensitivity"]
+    m2n = [r for r in rows if r.get("stage") == "comm_m2n"]
     if m2n:
-        out.append("## M2N 敏感性")
+        out.append("## M2N 通信敏感性（8 H200 + 8 HPP2，Poisson QPS 250）")
         out.append("")
         out.append(_table(
-            ["配置", "协议", "带宽 Gbps", "延迟 us", "M2N IB 累计 ms", "TPOT", "E2E", "输出 tok/s"],
+            ["配置", "协议", "IB Gbps", "延迟 us", "M2N IB 累计 ms", "TPOT", "E2E", "输出 tok/s"],
             [
                 [
                     r.get("name", "—"),
@@ -2017,19 +1641,20 @@ def write_summary(rows: list[dict[str, Any]], path: Path, manifest: dict[str, An
         out.append("")
         out.append(
             "> HostBounce 的 PCIe 拷贝在 FFN CPU-overhead 中计费；"
-            "本列只统计 M2N IB 传输事件。"
+            "本列只统计 M2N IB 传输事件。Direct 点跳过 CPU 表，仅作上限对照。"
         )
         out.append("")
 
-    allreduce = [r for r in rows if r.get("stage") == "allreduce_sensitivity"]
+    allreduce = [r for r in rows if r.get("stage") == "comm_allreduce"]
     if allreduce:
-        out.append("## AllReduce 敏感性")
+        out.append("## DECODE_FFN AllReduce 通信敏感性（8 HPP2 卡，TP16 ranks）")
         out.append("")
         out.append(_table(
-            ["配置", "模型", "倍率", "延迟 us", "FFN active ms", "TPOT", "E2E", "输出 tok/s"],
+            ["配置", "链路 Gbps", "模型", "倍率", "延迟 us", "FFN active ms", "TPOT", "E2E", "输出 tok/s"],
             [
                 [
                     r.get("name", "—"),
+                    _fmt(_to_float(r.get("cc_intra_node_bandwidth_gbps")), 0),
                     r.get("cc_model", "—"),
                     _fmt(_to_float(r.get("cc_allreduce_scale")), 4),
                     _fmt(_to_float(r.get("cc_latency_us")), 0),
@@ -2041,6 +1666,7 @@ def write_summary(rows: list[dict[str, Any]], path: Path, manifest: dict[str, An
                 for r in sorted(
                     allreduce,
                     key=lambda x: (
+                        _to_float(x.get("cc_intra_node_bandwidth_gbps")),
                         0 if x.get("cc_model") == "ring" else 1,
                         _to_float(x.get("cc_latency_us")),
                     ),
@@ -2049,37 +1675,37 @@ def write_summary(rows: list[dict[str, Any]], path: Path, manifest: dict[str, An
         ))
         out.append("")
         out.append(
-            "> 仅改 DECODE_FFN（HPP2 TP16）的 all-reduce；attention/prefill 保持基线。"
-            "`ring` 使用 analytical CC 的 ring 公式；`local_ddr_copy` 的倍率"
-            "在预检时从 `all_reduce.csv` 读取，放大传输项，固定延迟不放大。"
+            "> `die2die` 使用 2128 Gbps（266 GB/s）表；`SuperLink` 使用 144 Gbps"
+            "（18 GB/s）表。`local_ddr_copy` 的倍率在预检时从 `all_reduce.csv`"
+            "读取，只放大传输项，固定延迟不放大。"
         )
         out.append("")
 
-    stream = [r for r in rows if r.get("stage") == "weight_stream"]
-    if stream:
-        out.append("## 权重流式")
+    memory = [r for r in rows if r.get("stage") == "hpp2_memory"]
+    if memory:
+        out.append("## HPP2 权重流式策略（8 卡，1 个 FFN replica）")
         out.append("")
         out.append(_table(
-            ["配置", "流式层数", "FFN 副本", "AF", "TTFT", "TPOT", "E2E", "输出 tok/s"],
+            ["配置", "流式层数", "FFN 副本", "TTFT", "TPOT", "E2E", "输出 tok/s", "说明"],
             [
                 [
                     r.get("name", "—"),
                     r.get("weight_stream_layers", "—"),
                     r.get("f_rep", "—"),
-                    r.get("af_mb", "—"),
                     _fmt(_to_float(r.get("ttft_mean_ms"))),
                     _fmt(_to_float(r.get("tpot_mean_ms")), 3),
                     _fmt(_to_float(r.get("e2e_mean_ms"))),
                     _fmt(_to_float(r.get("decode_tokens_per_second")), 0),
+                    r.get("note", ""),
                 ]
-                for r in sorted(stream, key=lambda x: x["name"])
+                for r in sorted(memory, key=lambda x: x["name"])
             ],
         ))
         out.append("")
 
-    online = [r for r in rows if r.get("stage") == "online_long"]
+    online = [r for r in rows if r.get("stage") == "poisson_long"]
     if online:
-        out.append("## 400 请求多种子")
+        out.append("## 400 请求 × 3 种子（Poisson QPS 250）")
         out.append("")
         out.append(_table(
             ["配置", "QPS", "完成请求", "TTFT", "TPOT", "E2E", "输出 tok/s"],
@@ -2099,20 +1725,15 @@ def write_summary(rows: list[dict[str, Any]], path: Path, manifest: dict[str, An
         out.append("")
 
     key_pairs = [
-        ("16 卡 8:8", "g16_p8_d8_tp2"),
-        ("16 卡 6:10", "g16_p6_d10_tp2"),
-        ("16 卡 4:12", "g16_p4_d12_tp2"),
-        ("12 卡 4:8", "g12_p4_d8_tp2"),
-        ("8 卡 4:4 TP1", "g8_p4_d4_tp1"),
-        ("16 卡 8:8 AF2", "g16_p8_d8_tp2_af2"),
-        ("16 卡 8:8 AF4", "g16_p8_d8_tp2_af4"),
-        ("16 卡 8:8 D8×TP1", "ap_g16_p4d8_tp1_af1"),
-        ("16 卡 4:12 D12×TP1", "ap_g16_p2d12_tp1_af1"),
-        ("24 卡 8:16 D8×TP2", "ap_g24_p4d8_tp2_af1"),
-        ("32 卡 16:16 D8×TP2", "ap_g32_p8d8_tp2_af1"),
-        ("32 卡 8:24 D12×TP2", "ap_g32_p4d12_tp2_af1"),
-        ("16 卡 8:8 D×PP2（实验）", "ap_pp_g16_p4d2_tp2_pp2_af1"),
-        ("16 卡 8:8 D×PP4（实验）", "ap_pp_g16_p4d1_tp2_pp4_af1"),
+        ("P4D4 TP2（基准）", "p4d4_tp2"),
+        ("P4D4 TP1（DP 优先）", "p4d4_tp1"),
+        ("P4D4 TP4（TP 优先）", "p4d4_tp4"),
+        ("P2D6 TP1", "p2d6_tp1"),
+        ("P2D6 TP2", "p2d6_tp2"),
+        ("P6D2 TP2", "p6d2_tp2"),
+        ("P4D4 TP2 + stream3", "mem_stream3_p4d4_tp2"),
+        ("P4D4 TP2 + Direct M2N", "m2n_direct_144_lat0us"),
+        ("P4D4 TP2 + SuperLink AR", "ar_superlink_ring_lat0us"),
     ]
     key_rows = []
     for label, name in key_pairs:
@@ -2421,19 +2042,16 @@ def select_configs(
     if len(by_name) != len(all_cfgs):
         raise RuntimeError("实验名重复，请检查 build_all_configs()")
 
-    if args.suite == "calibration10":
-        selected = [c for c in all_cfgs if c.name in CALIBRATION10_NAMES]
+    if args.suite == "calibration8":
+        selected = [c for c in all_cfgs if c.name in CALIBRATION8_NAMES]
     elif args.stage:
         stage_set = set(args.stage)
         unknown = stage_set - {c.stage for c in all_cfgs}
         if unknown:
             raise SystemExit(f"未知 stage：{sorted(unknown)}；可选：{sorted({c.stage for c in all_cfgs})}")
         selected = [c for c in all_cfgs if c.stage in stage_set]
-        # calibration tier 只在 --suite calibration10 或显式 --name 时跑，
-        # 避免 --stage gpu_scale_poisson 意外带上 400 请求长跑。
-        # experimental tier 同理，需要 --include-experimental 或 --name。
-        if not args.name:
-            selected = [c for c in selected if c.tier != "calibration"]
+        # experimental tier 需要 --include-experimental 或 --name；long tier
+        # 只会在显式 --stage poisson_long / --name 时被选中。
         if not args.name and not args.include_experimental:
             selected = [c for c in selected if c.tier != "experimental"]
     elif args.name:
@@ -2477,8 +2095,8 @@ def main() -> int:
                         help="只跑指定 stage，可重复；指定后忽略 profile 的 stage 过滤，但仍受 --name 过滤")
     parser.add_argument("--name", action="append", default=[],
                         help="只跑指定实验名，可重复")
-    parser.add_argument("--suite", choices=["calibration10"], default=None,
-                        help="跑官方 10-case 校准集；结果可与 tests/performance/qwen3_4b_pdaf/calibrated_cases.csv 对比")
+    parser.add_argument("--suite", choices=["calibration8"], default=None,
+                        help="跑 8 卡回归校准集；结果可与同一 suite 的 before/after 对比")
     parser.add_argument("--output-dir", type=Path, default=None,
                         help="输出目录；默认 outputs/runs/<时间戳>_<commit>，相对路径按 outputs/runs 解析")
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS,

@@ -4,7 +4,7 @@
 # 用法：
 #   ./run_experiments.sh                         # core 实验集
 #   ./run_experiments.sh --profile full          # 全量（含 AF2/AF4 对照）
-#   ./run_experiments.sh --stage gpu_scale_burst # 只跑配比
+#   ./run_experiments.sh --stage parallelism      # 只跑 8 卡并行策略
 #   ./run_experiments.sh --list                  # 只看配置
 #   ./run_experiments.sh --dry-run               # 只打印命令
 #
