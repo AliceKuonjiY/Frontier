@@ -33,14 +33,14 @@ cd Frontier/examples/run_experiments
 ./run_experiments.sh
 ```
 
-默认跑 `core` 实验集（30 个配置），全部固定为 **8 张 H200（P+D 合计）+
+默认跑 `core` 实验集（23 个配置），全部固定为 **8 张 H200（P+D 合计）+
 8 张 HPP2（1 个 FFN replica，TP16 ranks）**，请求固定为 **Poisson QPS 250、
 128 请求、seed 42**：
 
 - 13 个 H200 并行策略点：P/D 切分 + TP/DP 组合
 - 2 个 AF2/AF4 对照点（仅 `full` profile）
-- 7 个 M2N 通信敏感性点：Direct/HostBounce、144/100/50 Gbps、0/20/50 µs
-- 8 个 DECODE_FFN AllReduce 点：die2die 2128 vs SuperLink 144 Gbps、ring/local-copy、0/5/20 µs
+- 5 个 M2N 通信敏感性点：HostBounce、144/100/50 Gbps、0/20/50 µs
+- 3 个 DECODE_FFN AllReduce 点：SuperLink 144 Gbps、固定延迟 0/5/20 µs
 - 2 个 HPP2 流式策略点：stream2 vs stream3
 
 每个配置写到独立目录：
@@ -82,7 +82,7 @@ Frontier/outputs/runs/<YYYYmmdd_HHMMSS>_<commit>/
 # M2N 带宽/延迟/协议敏感性
 ./run_experiments.sh --stage comm_m2n --workers 3
 
-# DECODE_FFN AllReduce 链路/延迟/local-copy 敏感性
+# DECODE_FFN SuperLink AllReduce 固定延迟敏感性
 ./run_experiments.sh --stage comm_allreduce --workers 3
 
 # HPP2 stream2 vs stream3
@@ -106,8 +106,8 @@ Frontier/outputs/runs/<YYYYmmdd_HHMMSS>_<commit>/
 | 名称                     | 内容                                             | 大约配置数 |
 | ------------------------ | ------------------------------------------------ | ---------: |
 | `--profile smoke`        | 3 个并行策略 + 2 个 M2N 对照                     |          5 |
-| `--profile core`（默认） | 并行策略 + M2N + AllReduce + HPP2 流式           |         30 |
-| `--profile full`         | core + AF2/AF4 对照                              |         32 |
+| `--profile core`（默认） | 并行策略 + M2N + AllReduce + HPP2 流式           |         23 |
+| `--profile full`         | core + AF2/AF4 对照                              |         25 |
 | `--suite calibration8`   | 8 卡固定回归矩阵                                 |          8 |
 | `--stage poisson_long`   | 400 请求 × 3 种子（不在任何 profile 里默认跑）   |          3 |
 
@@ -294,14 +294,12 @@ uv pip install --python .venv/bin/python -e .
   `p4d4_tp2_af2/af4` 作为对照；AF4 的 attention 按微批串行执行，净收益为负。
 - **并行策略**：H200 侧变化 P/D 切分和 P/D 的 TP vs replica；HPP2 FFN 的
   TP16 由 160 MiB SRAM 预算决定，不是可自由缩小的维度。
-- **M2N**：默认 `p2p_protocol=host_bounce`，144 Gbps 只计 IB 段；
+- **M2N**：`p2p_protocol=host_bounce`，144 Gbps 只计 IB 段；
   每层 PCIe 段由 HPP2 CPU-overhead 表计。不要再叠加 HostBounce
-  单段有效带宽，否则会重复计 PCIe。Direct 点跳过 CPU 表，仅作上限对照。
+  单段有效带宽，否则会重复计 PCIe。
 - **AllReduce**：`comm_allreduce` 只改 DECODE_FFN（HPP2 TP16）的
-  all-reduce，attention/prefill 保持基线。`die2die` 用 2128 Gbps 表，
-  `SuperLink` 用 144 Gbps 表；`local_ddr_copy` 的倍率在预检时从
-  `all_reduce.csv` 的 local-copy/ring 比值读取（约 2.5130×），只放大传输项，
-  固定延迟不放大。这是 sensitivity 口径，不是实现切换。
+  all-reduce，attention/prefill 保持基线。当前只保留 `SuperLink`
+  144 Gbps（18 GB/s）表，扫描固定延迟 0/5/20 µs。
 - **KV**：8 张 H200 的 P+D 不超过单节点，KV 固定按 NVLink 3172.5 Gbps 计；
   跨节点 KV 不在本矩阵内。
 - **HPP2 SRAM**：按 170 MiB 可用 + 10 MiB planning overhead 规划；
@@ -350,7 +348,7 @@ _add(
 
 - 8 卡并行策略：P/D 拓扑、P/D TP、AF、TTFT/TPOT/E2E、输出 tok/s；
 - M2N 协议/带宽/延迟对比；
-- DECODE_FFN AllReduce 链路/延迟/ring vs local-copy 对比；
+- DECODE_FFN AllReduce SuperLink 固定延迟对比；
 - HPP2 stream2/stream3 的 FFN residence 对比；
 - 400 请求 × 3 种子的长跑统计；
 - 关键对照表。

@@ -26,7 +26,7 @@
     # M2N 带宽/延迟/协议敏感性
     ./run_experiments.sh --stage comm_m2n
 
-    # DECODE_FFN AllReduce 链路/延迟/local-copy 敏感性
+    # DECODE_FFN SuperLink AllReduce 固定延迟敏感性
     ./run_experiments.sh --stage comm_allreduce
 
     # 只跑 HPP2 stream2 vs stream3
@@ -48,8 +48,7 @@
 - M2N 默认使用 HostBounce 分段口径：``p2p_protocol=host_bounce``，
   144 Gbps 只计 IB 段，PCIe 段由 HPP2 CPU-overhead 表按层计。
 - AllReduce 仍用 analytical CC 的 ring 公式；``comm_allreduce``
-  只作用于 DECODE_FFN，``local_ddr_copy`` 用 ``all_reduce.csv`` 的
-  local-copy/ring 比值放大传输项。
+  只作用于 DECODE_FFN，当前只保留 SuperLink 144 Gbps 链路。
 - 8 张 H200 的 P+D 总量不超过单节点，KV 固定按 NVLink 3172.5 Gbps 计；
   跨节点 KV 不在本实验矩阵内。
 """
@@ -229,49 +228,6 @@ def _add(
     )
 
 
-# local_ddr_copy_8sdma_ms / ring time, derived from the 16-rank rows of
-# data/profiling/network/hpp2_16rank/all_reduce.csv.  Kept as a constant so
-# build_all_configs() stays pure and works before data preflight.
-LOCAL_COPY_SCALE = 2.5129900804
-
-
-def allreduce_local_copy_scale() -> float:
-    """Return local-DDR-copy time / ring time for the HPP2 16-rank LUT.
-
-    ``all_reduce.csv`` stores both the ring estimate and
-    ``estimate.local_ddr_copy_8sdma_ms``.  The analytical CC backend has no
-    local-copy mode, so the experiment runner uses this ratio as a multiplier
-    on the all-reduce transfer term.
-    """
-    path = REPO_ROOT / "data/profiling/network/hpp2_16rank/all_reduce.csv"
-    with path.open(encoding="utf-8", newline="") as f:
-        rows = [r for r in csv.DictReader(f) if r.get("num_workers") == "16"]
-    ratios: list[float] = []
-    for row in rows:
-        try:
-            ring_ms = float(row["time_stats.all_reduce.median"])
-            local_ms = float(row["estimate.local_ddr_copy_8sdma_ms"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if ring_ms > 0 and local_ms > 0:
-            ratios.append(local_ms / ring_ms)
-    if not ratios:
-        raise RuntimeError(f"no valid 16-rank all-reduce rows in {path}")
-    # Round to the same precision as LOCAL_COPY_SCALE so the default listing
-    # and a preflight-resolved run produce identical config fingerprints.
-    return round(statistics.median(ratios), 10)
-
-
-def apply_allreduce_local_copy_scale(
-    cfgs: Iterable[Experiment], scale: float
-) -> list[Experiment]:
-    """Return configs with local-copy points pinned to the profiling ratio."""
-    return [
-        replace(c, cc_allreduce_scale=scale) if c.cc_model == "local_ddr_copy" else c
-        for c in cfgs
-    ]
-
-
 # All experiments use exactly 8 H200 cards (P+D) and 8 HPP2 cards
 # (one DECODE_FFN replica, TP16 ranks).  The only varying dimensions are the
 # P/D split, H200 TP-vs-DP layout, HPP2 memory streaming, and communication
@@ -298,25 +254,18 @@ PARALLEL_SPECS: list[tuple[str, tuple[int, int], tuple[int, int], str]] = [
 
 # name, protocol, IB Gbps, latency ms, skip CPU overhead, label
 M2N_SPECS: list[tuple[str, str, float, float, bool, str]] = [
-    ("m2n_direct_144_lat0us", "rdma", 144.0, 0.0, True, "Direct_IB144G"),
     ("m2n_hostbounce_144_lat0us", "host_bounce", 144.0, 0.0, False, "HostBounce_IB144G"),
     ("m2n_hostbounce_100_lat0us", "host_bounce", 100.0, 0.0, False, "HostBounce_100G"),
     ("m2n_hostbounce_50_lat0us", "host_bounce", 50.0, 0.0, False, "HostBounce_50G"),
     ("m2n_hostbounce_144_lat20us", "host_bounce", 144.0, 0.020, False, "HostBounce_IB144G"),
     ("m2n_hostbounce_144_lat50us", "host_bounce", 144.0, 0.050, False, "HostBounce_IB144G"),
-    ("m2n_direct_144_lat20us", "rdma", 144.0, 0.020, True, "Direct_IB144G"),
 ]
 
-# name, intra-node Gbps, model, time scale (None = derive from LUT), latency us
-ALLREDUCE_SPECS: list[tuple[str, float, str, float | None, float]] = [
-    ("ar_die2die_ring_lat0us", 2128.0, "ring", 1.0, 0.0),
-    ("ar_die2die_ring_lat5us", 2128.0, "ring", 1.0, 5.0),
-    ("ar_die2die_ring_lat20us", 2128.0, "ring", 1.0, 20.0),
+# name, intra-node Gbps, model, time scale, latency us
+ALLREDUCE_SPECS: list[tuple[str, float, str, float, float]] = [
     ("ar_superlink_ring_lat0us", 144.0, "ring", 1.0, 0.0),
     ("ar_superlink_ring_lat5us", 144.0, "ring", 1.0, 5.0),
     ("ar_superlink_ring_lat20us", 144.0, "ring", 1.0, 20.0),
-    ("ar_die2die_localcopy_lat0us", 2128.0, "local_ddr_copy", None, 0.0),
-    ("ar_die2die_localcopy_lat5us", 2128.0, "local_ddr_copy", None, 5.0),
 ]
 
 # name, streamed layers, note
@@ -339,9 +288,7 @@ CALIBRATION8_NAMES = {
 }
 
 
-def build_all_configs(
-    local_copy_scale: float = LOCAL_COPY_SCALE,
-) -> list[Experiment]:
+def build_all_configs() -> list[Experiment]:
     cfgs: list[Experiment] = []
 
     # 1) H200 parallelism: P/D split, TP vs DP replicas.
@@ -385,7 +332,7 @@ def build_all_configs(
             tier="core",
         )
 
-    # 3) DECODE_FFN all-reduce sensitivity: die2die vs SuperLink, ring vs local copy.
+    # 3) DECODE_FFN AllReduce sensitivity: SuperLink ring latency only.
     for name, bandwidth, model, scale, latency_us in ALLREDUCE_SPECS:
         _add(
             cfgs,
@@ -395,16 +342,10 @@ def build_all_configs(
             BASE_DECODE,
             cc_intra_node_bandwidth_gbps=bandwidth,
             cc_model=model,
-            cc_allreduce_scale=(
-                local_copy_scale if scale is None else scale
-            ),
+            cc_allreduce_scale=scale,
             cc_latency_us=latency_us,
             tier="core",
-            note=(
-                "local DDR copy 等效：ring 传输项按 all_reduce.csv 比值放大"
-                if model == "local_ddr_copy"
-                else f"ring all-reduce；intra-node {bandwidth:g} Gbps"
-            ),
+            note=f"ring all-reduce；intra-node {bandwidth:g} Gbps",
         )
 
     # 4) HPP2 SRAM/weight-streaming strategy at the same topology.
@@ -447,8 +388,8 @@ SMOKE_NAMES = {
     "p4d4_tp2",
     "p4d4_tp4",
     "p2d6_tp1",
-    "m2n_direct_144_lat0us",
     "m2n_hostbounce_144_lat0us",
+    "m2n_hostbounce_100_lat0us",
 }
 
 
@@ -1641,7 +1582,7 @@ def write_summary(rows: list[dict[str, Any]], path: Path, manifest: dict[str, An
         out.append("")
         out.append(
             "> HostBounce 的 PCIe 拷贝在 FFN CPU-overhead 中计费；"
-            "本列只统计 M2N IB 传输事件。Direct 点跳过 CPU 表，仅作上限对照。"
+            "本列只统计 M2N IB 传输事件。"
         )
         out.append("")
 
@@ -1650,34 +1591,23 @@ def write_summary(rows: list[dict[str, Any]], path: Path, manifest: dict[str, An
         out.append("## DECODE_FFN AllReduce 通信敏感性（8 HPP2 卡，TP16 ranks）")
         out.append("")
         out.append(_table(
-            ["配置", "链路 Gbps", "模型", "倍率", "延迟 us", "FFN active ms", "TPOT", "E2E", "输出 tok/s"],
+            ["配置", "链路 Gbps", "延迟 us", "FFN active ms", "TPOT", "E2E", "输出 tok/s"],
             [
                 [
                     r.get("name", "—"),
                     _fmt(_to_float(r.get("cc_intra_node_bandwidth_gbps")), 0),
-                    r.get("cc_model", "—"),
-                    _fmt(_to_float(r.get("cc_allreduce_scale")), 4),
                     _fmt(_to_float(r.get("cc_latency_us")), 0),
                     _fmt(_to_float(r.get("af_ffn_active_ms"))),
                     _fmt(_to_float(r.get("tpot_mean_ms")), 3),
                     _fmt(_to_float(r.get("e2e_mean_ms"))),
                     _fmt(_to_float(r.get("decode_tokens_per_second")), 0),
                 ]
-                for r in sorted(
-                    allreduce,
-                    key=lambda x: (
-                        _to_float(x.get("cc_intra_node_bandwidth_gbps")),
-                        0 if x.get("cc_model") == "ring" else 1,
-                        _to_float(x.get("cc_latency_us")),
-                    ),
-                )
+                for r in sorted(allreduce, key=lambda x: _to_float(x.get("cc_latency_us")))
             ],
         ))
         out.append("")
         out.append(
-            "> `die2die` 使用 2128 Gbps（266 GB/s）表；`SuperLink` 使用 144 Gbps"
-            "（18 GB/s）表。`local_ddr_copy` 的倍率在预检时从 `all_reduce.csv`"
-            "读取，只放大传输项，固定延迟不放大。"
+            "> `SuperLink` 使用 144 Gbps（18 GB/s）表；只改变固定延迟。"
         )
         out.append("")
 
@@ -1732,7 +1662,6 @@ def write_summary(rows: list[dict[str, Any]], path: Path, manifest: dict[str, An
         ("P2D6 TP2", "p2d6_tp2"),
         ("P6D2 TP2", "p6d2_tp2"),
         ("P4D4 TP2 + stream3", "mem_stream3_p4d4_tp2"),
-        ("P4D4 TP2 + Direct M2N", "m2n_direct_144_lat0us"),
         ("P4D4 TP2 + SuperLink AR", "ar_superlink_ring_lat0us"),
     ]
     key_rows = []
@@ -1936,7 +1865,7 @@ def preflight(
     selection_label: str,
     stages: set[str],
     selected: list[Experiment],
-) -> float | None:
+) -> None:
     errors: list[str] = []
     if not (REPO_ROOT / ".git").exists():
         errors.append(f"Frontier 不是 git 仓库：{REPO_ROOT}")
@@ -1996,25 +1925,6 @@ def preflight(
         )
         raise SystemExit(2)
 
-    local_copy_scale: float | None = None
-    if any(c.cc_model == "local_ddr_copy" for c in selected):
-        try:
-            local_copy_scale = allreduce_local_copy_scale()
-        except Exception as exc:
-            print("预检失败：", file=sys.stderr)
-            print(
-                f"  - 无法从 all_reduce.csv 读取 local-copy 倍率：{exc}",
-                file=sys.stderr,
-            )
-            raise SystemExit(2)
-        if not math.isfinite(local_copy_scale) or local_copy_scale <= 0:
-            print("预检失败：", file=sys.stderr)
-            print(
-                f"  - all_reduce.csv 得到非法 local-copy 倍率：{local_copy_scale!r}",
-                file=sys.stderr,
-            )
-            raise SystemExit(2)
-
     git = git_info()
     print("预检通过")
     print(f"  Frontier : {REPO_ROOT}")
@@ -2025,19 +1935,10 @@ def preflight(
     print(f"  Python   : {sys.executable} ({platform.python_version()})")
     if git["branch"] != "qwen3-4b-pd-af-simulator":
         print(f"  WARNING  : 当前分支不是 qwen3-4b-pd-af-simulator，而是 {git['branch']}")
-    if local_copy_scale is not None:
-        print(
-            "  allreduce local-copy scale: "
-            f"{local_copy_scale:.10f} (all_reduce.csv)"
-        )
-    return local_copy_scale
 
 
-def select_configs(
-    args: argparse.Namespace,
-    local_copy_scale: float = LOCAL_COPY_SCALE,
-) -> list[Experiment]:
-    all_cfgs = build_all_configs(local_copy_scale=local_copy_scale)
+def select_configs(args: argparse.Namespace) -> list[Experiment]:
+    all_cfgs = build_all_configs()
     by_name = {c.name: c for c in all_cfgs}
     if len(by_name) != len(all_cfgs):
         raise RuntimeError("实验名重复，请检查 build_all_configs()")
@@ -2161,9 +2062,7 @@ def main() -> int:
         return 0
 
     stages = {c.stage for c in selected}
-    local_copy_scale = preflight(selection_label, stages, selected)
-    if local_copy_scale is not None:
-        selected = apply_allreduce_local_copy_scale(selected, local_copy_scale)
+    preflight(selection_label, stages, selected)
 
     if args.dry_run:
         preview_dir = resolve_output_dir(args.output_dir, create=False)
@@ -2239,13 +2138,7 @@ def main() -> int:
         source = current_source(git, exclude_paths=[output_dir])
         source_fp = source_fingerprint(source)
         predictor_cache_dir = resolve_predictor_cache(output_dir)
-        all_cfgs = build_all_configs(
-            local_copy_scale=(
-                local_copy_scale
-                if local_copy_scale is not None
-                else LOCAL_COPY_SCALE
-            )
-        )
+        all_cfgs = build_all_configs()
         all_run_fps = {c.name: run_fingerprint(c, source) for c in all_cfgs}
         config_fps = {c.name: config_fingerprint(c) for c in selected}
         run_fps = {c.name: all_run_fps[c.name] for c in selected}
@@ -2308,12 +2201,8 @@ def main() -> int:
             "include_experimental": bool(args.include_experimental),
             "force": bool(args.force),
             "stages": sorted(stages),
-            "allreduce_local_copy_scale": local_copy_scale,
-            "allreduce_local_copy_source": (
-                "data/profiling/network/hpp2_16rank/all_reduce.csv"
-                if local_copy_scale is not None
-                else None
-            ),
+            "allreduce_local_copy_scale": None,
+            "allreduce_local_copy_source": None,
             "workers": args.workers,
             "training_threads": args.training_threads,
             "timeout_s": args.timeout,
