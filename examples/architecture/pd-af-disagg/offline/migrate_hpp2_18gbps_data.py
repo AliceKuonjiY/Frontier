@@ -40,10 +40,12 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 DEST_PROFILES = REPO_ROOT / "data/profiling"
 
 MODEL = "Qwen3-4B"
-DIE2DIE_GBPS = 266.0
-SUPERLINK_GBPS = 18.0
+# Ring-table values are byte-based (GB/s); source link values are bit-based
+# (Gbps), matching the profiling CSV column names.
+DIE2DIE_GB_PER_S = 266.0
+SUPERLINK_GB_PER_S = 18.0
 SOURCE_LINK_GBPS = 144.0
-SOURCE_RING_GBPS = 18.0
+SOURCE_RING_GB_PER_S = 18.0
 LAYERS = 36
 
 OUTPUT_FILES = (
@@ -127,14 +129,14 @@ def validate_m2n(path: Path) -> None:
             f"{path}: missing link types: {', '.join(sorted(required_links - link_types))}"
         )
     for index, row in enumerate(rows, start=2):
-        bandwidth = _positive_float(
+        link_bandwidth_gbps = _positive_float(
             row["roofline.m2n.single_link_gbps"],
             f"{path}:{index} roofline.m2n.single_link_gbps",
         )
-        if not math.isclose(bandwidth, SOURCE_LINK_GBPS, rel_tol=1e-12):
+        if not math.isclose(link_bandwidth_gbps, SOURCE_LINK_GBPS, rel_tol=1e-12):
             raise SystemExit(
                 f"{path}:{index}: expected {SOURCE_LINK_GBPS:g} Gbps IB bandwidth, "
-                f"got {bandwidth:g}"
+                f"got {link_bandwidth_gbps:g}"
             )
         pcie_ms = float(row["roofline.m2n.hpp2_host_pcie_ms"] or 0.0)
         if row["link_type"] == "RDMA_IB_400G_Direct" and pcie_ms != 0.0:
@@ -180,17 +182,17 @@ def validate_weight_stream(path: Path) -> None:
             raise SystemExit(
                 f"{path}: inconsistent TP16 stream-{depth} medians: {sorted(medians)}"
             )
-        bandwidths = {
+        link_bandwidths_gbps = {
             _positive_float(
                 row["effective_bw_gbps"],
                 f"{path}: TP16 stream-{depth} effective bandwidth",
             )
             for row in matches
         }
-        if bandwidths != {SOURCE_LINK_GBPS}:
+        if link_bandwidths_gbps != {SOURCE_LINK_GBPS}:
             raise SystemExit(
                 f"{path}: expected {SOURCE_LINK_GBPS:g} Gbps for TP16 "
-                f"stream-{depth}, got {sorted(bandwidths)}"
+                f"stream-{depth}, got {sorted(link_bandwidths_gbps)}"
             )
 
 
@@ -247,11 +249,13 @@ def validate_all_reduce(path: Path) -> None:
             row["estimate.local_ddr_copy_8sdma_ms"],
             f"{path}:{index} estimate.local_ddr_copy_8sdma_ms",
         )
-        bandwidth = send_bytes / (median_ms * 1e6)
-        if not math.isclose(bandwidth, SOURCE_RING_GBPS, rel_tol=1e-6):
+        ring_bandwidth_gb_per_s = send_bytes / (median_ms * 1e6)
+        if not math.isclose(
+            ring_bandwidth_gb_per_s, SOURCE_RING_GB_PER_S, rel_tol=1e-6
+        ):
             raise SystemExit(
-                f"{path}:{index}: expected a {SOURCE_RING_GBPS:g} GB/s ring "
-                f"table, derived {bandwidth:.6g} GB/s"
+                f"{path}:{index}: expected a {SOURCE_RING_GB_PER_S:g} GB/s ring "
+                f"table, derived {ring_bandwidth_gb_per_s:.6g} GB/s"
             )
 
 
@@ -275,25 +279,25 @@ def migrate_all_reduce(source: Path, dest_dir: Path) -> None:
         if column not in fields:
             fields.append(column)
 
-    def build(link: str, bandwidth_gbps: float, source_label: str) -> list[dict[str, str]]:
+    def build(link: str, bandwidth_gb_per_s: float, source_label: str) -> list[dict[str, str]]:
         result: list[dict[str, str]] = []
         for row in rows:
             out = dict(row)
             send_bytes = float(row["roofline.ring.send_bytes_per_rank"])
-            ms = send_bytes / (bandwidth_gbps * 1e6)
+            ms = send_bytes / (bandwidth_gb_per_s * 1e6)
             out["time_stats.all_reduce.median"] = f"{ms:.12g}"
             out["all_reduce_median_source"] = source_label
             out["roofline.ring.link"] = link
-            out["roofline.ring.die2die_ms"] = f"{send_bytes / (DIE2DIE_GBPS * 1e6):.12g}"
-            out["roofline.ring.superlink_ms"] = f"{send_bytes / (SUPERLINK_GBPS * 1e6):.12g}"
+            out["roofline.ring.die2die_ms"] = f"{send_bytes / (DIE2DIE_GB_PER_S * 1e6):.12g}"
+            out["roofline.ring.superlink_ms"] = f"{send_bytes / (SUPERLINK_GB_PER_S * 1e6):.12g}"
             result.append(out)
         return result
 
     write_csv(dest_dir / "all_reduce.csv", fields, build(
-        "die2die", DIE2DIE_GBPS, "estimated_ring_intranode_bandwidth"
+        "die2die", DIE2DIE_GB_PER_S, "estimated_ring_intranode_bandwidth"
     ))
     write_csv(dest_dir / "all_reduce_superlink.csv", fields, build(
-        "superlink", SUPERLINK_GBPS, "estimated_ring_superlink_direct"
+        "superlink", SUPERLINK_GB_PER_S, "estimated_ring_superlink_direct"
     ))
 
 
