@@ -11,7 +11,7 @@ Frontier checkout).  Outputs are written under ``data/profiling/``.
 
 Usage:
     python examples/architecture/pd-af-disagg/offline/migrate_hpp2_18gbps_data.py \
-        --source /home/yhu/Desktop/scale/HPP2sim
+        --source /path/to/HPP2sim
 
 The script is idempotent.  It writes:
 
