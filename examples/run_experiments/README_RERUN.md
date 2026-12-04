@@ -1,16 +1,16 @@
 # Qwen3-4B PD-AF 一键复跑说明
 
-这个目录里有一键实验脚本，改完 `Frontier` 模拟器后不需要手工拼 100 多条命令。
+这个目录里有一键实验脚本，改完 `Frontier` 模拟器后不需要手工拼几十条命令。
 
 ## 0. 参数说明
 
 | 参数                        | 默认值                 | 作用                          | 注意                                             |
 | --------------------------- | ---------------------- | ----------------------------- | ------------------------------------------------ |
-| --profile {smoke,core,full} | core                   | 选择实验集                    | full 不含 experimental、calibration、online_long |
+| --profile {smoke,core,full} | core                   | 选择实验集                    | full 不含 poisson_long；当前矩阵没有 experimental |
 | --stage STAGE               | 无                     | 只跑指定 stage，可重复        | 指定后忽略 profile 的 stage 过滤                 |
 | --name NAME                 | 无                     | 只跑指定实验名，可重复        | 显式点名时忽略 profile/tier，任何 tier 都能跑    |
-| --suite {calibration10}     | 无                     | 跑官方 10-case 校准集         | 优先于 --stage 和 --profile                      |
-| --include-experimental      | 关闭                   | 加入 tier=experimental 的配置 | 主要是 DECODE_ATTN PP>1，当前模拟器可能仍拒绝    |
+| --suite {calibration8}      | 无                     | 跑 8 卡回归校准集             | 优先于 --stage 和 --profile                      |
+| --include-experimental      | 关闭                   | 加入 tier=experimental 的配置 | 当前矩阵没有 experimental 点，保留给后续 PP>1 等 |
 | --output-dir PATH           | outputs/runs/<时间戳>_<commit> | 指定输出目录                  | 相对路径按 outputs/runs 解析；复用同一目录即断点续跑 |
 | --workers N                 | 3                      | 并行仿真进程数                | 8 GB 内存建议不超过 3                            |
 | --training-threads N        | 1                      | 每个仿真 GridSearchCV 的 n_jobs | 冷缓存首跑建议 1；不要与 workers 一起放大         |
@@ -33,15 +33,15 @@ cd Frontier/examples/run_experiments
 ./run_experiments.sh
 ```
 
-默认跑 `core` 实验集（95 个配置）：
+默认跑 `core` 实验集（23 个配置），全部固定为 **8 张 H200（P+D 合计）+
+8 张 HPP2（1 个 FFN replica，TP16 ranks）**，请求固定为 **Poisson QPS 250、
+128 请求、seed 42**：
 
-- 2 个基线校验（8 请求，stream 0/3）
-- 31 个 Burst 配比（2/4/6/8/12/16 张 H200，含 6 个 AF2/AF4 对照）
-- 7 个多 attention replica 并行点（8:8 / 4:12 / 6:10 / 8:16 / 16:8 / 8:24 / 16:16）
-- 33 个 Poisson 在线点（64 请求，QPS 20/50/100/150/250）
-- 4 个 M2N 敏感性点（AF1，Direct vs HostBounce，0/20 µs）
-- 8 个 AllReduce 敏感性点（AF1，ring 0/1/2/5/10/20 µs，local-copy 0/5 µs）
-- 10 个权重流式点（0/1/2/3 层，AF1，单/双 FFN 副本，流式下的 P:D 配比）
+- 13 个 H200 并行策略点：P/D 切分 + TP/DP 组合
+- 2 个 AF2/AF4 对照点（仅 `full` profile）
+- 5 个 M2N 通信敏感性点：HostBounce、144/100/50 Gbps、0/20/50 µs
+- 3 个 DECODE_FFN AllReduce 点：SuperLink 144 Gbps、固定延迟 0/5/20 µs
+- 2 个 HPP2 流式策略点：stream2 vs stream3
 
 每个配置写到独立目录：
 
@@ -67,36 +67,32 @@ Frontier/outputs/runs/<YYYYmmdd_HHMMSS>_<commit>/
 ## 2. 常用命令
 
 ```bash
-# 改完模拟器后，建议先跑 5 个冒烟点，约 2–5 分钟
-./run_experiments.sh --profile smoke --workers 3
+# 默认 core：8 卡并行策略 + M2N/AllReduce 通信敏感性 + HPP2 流式
+./run_experiments.sh
 
-# 全量实验（含 AF2/AF4 全对照，约 1.5–3 小时，取决于机器）
+# 全量（额外包含 AF2/AF4 对照，不含 400 请求长跑）
 ./run_experiments.sh --profile full --workers 3
 
-# 只重跑配比主表
-./run_experiments.sh --stage gpu_scale_burst --workers 4
+# 只重跑并行策略
+./run_experiments.sh --stage parallelism --workers 3
 
 # 只跑一个配置
-./run_experiments.sh --name g16_p8_d8_tp2
+./run_experiments.sh --name p4d4_tp2
 
-# 只跑 Poisson 在线
-./run_experiments.sh --stage gpu_scale_poisson --workers 3
+# M2N 带宽/延迟/协议敏感性
+./run_experiments.sh --stage comm_m2n --workers 3
 
-# 只跑 AllReduce 固定延迟 + local-copy 对照
-./run_experiments.sh --stage allreduce_sensitivity --workers 3
+# DECODE_FFN SuperLink AllReduce 固定延迟敏感性
+./run_experiments.sh --stage comm_allreduce --workers 3
 
-# 只跑多 attention replica 并行（当前可跑）
-./run_experiments.sh --stage attn_stage_parallel --workers 3
+# HPP2 stream2 vs stream3
+./run_experiments.sh --stage hpp2_memory --workers 3
 
-# 加上单 replica 内 PP>1 的实验配置（需要模拟器先放开 PD-AF 限制）
-./run_experiments.sh --stage attn_stage_parallel --include-experimental --workers 2
+# 400 请求 × 3 种子长跑（显式指定 stage）
+./run_experiments.sh --stage poisson_long --workers 2
 
-# 只跑 400 请求 × 5 种子长跑（很慢，显式指定）
-# 每个 seed 会同时传给 synthetic generator，生成不同到达序列
-./run_experiments.sh --stage online_long --workers 2
-
-# 跑官方 10-case 校准集，结果可直接喂给 compare.py
-./run_experiments.sh --suite calibration10 --workers 3
+# 8 卡回归校准集
+./run_experiments.sh --suite calibration8 --workers 3
 
 # 只看配置，不跑
 ./run_experiments.sh --list
@@ -107,47 +103,40 @@ Frontier/outputs/runs/<YYYYmmdd_HHMMSS>_<commit>/
 
 ## 3. profile / stage / suite 的区别
 
-| 名称                     | 内容                                                 | 大约配置数 |
-| ------------------------ | ---------------------------------------------------- | ---------: |
-| `--profile smoke`        | 基线 + 4 个关键配比（含 AF4 回归）                   |          5 |
-| `--profile core`（默认） | 配比 + 多 attention replica + 在线 + 关键 M2N/AllReduce + 流式 |         95 |
-| `--profile full`         | core + AF2/AF4 全对照 + 全部 M2N/AllReduce/流式      |        144 |
-| `--suite calibration10`  | 官方 `tests/performance/qwen3_4b_pdaf` 10-case       |         10 |
-| `--stage online_long`    | 400 请求 × 5 种子（不在任何 profile 里默认跑）       |         20 |
+| 名称                     | 内容                                             | 大约配置数 |
+| ------------------------ | ------------------------------------------------ | ---------: |
+| `--profile smoke`        | 3 个并行策略 + 2 个 M2N 对照                     |          5 |
+| `--profile core`（默认） | 并行策略 + M2N + AllReduce + HPP2 流式           |         23 |
+| `--profile full`         | core + AF2/AF4 对照                              |         25 |
+| `--suite calibration8`   | 8 卡固定回归矩阵                                 |          8 |
+| `--stage poisson_long`   | 400 请求 × 3 种子（不在任何 profile 里默认跑）   |          3 |
 
 `--stage` 会覆盖 profile 的 stage 过滤；`--name` 再在结果里做交集。  
-例如 `--stage gpu_scale_burst --name g16_p8_d8_tp2` 只跑一个配比点。
+例如 `--stage parallelism --name p4d4_tp2` 只跑一个并行策略点。
 
-### 多 attention stage / replica 并行
+### 并行策略矩阵
 
-`attn_stage_parallel` 分两类：
+所有点都保持 H200 总数 8，HPP2 固定 1 个 FFN replica（TP16 ranks = 8 卡）。
+`TP` 是每个 replica 的 tensor parallel；`replica` 是数据并行副本数。
 
-1. **多 replica 并行（当前可直接跑，tier=core）**
-   保持 H200 总数不变，增加 decode-attn 副本数、降低每副本 TP：
+| 配置                 | P        | D        | 说明                         |
+| -------------------- | -------- | -------- | ---------------------------- |
+| `p1d7_tp1`           | 1×TP1    | 7×TP1    | decode 侧 7 个 replica       |
+| `p2d6_tp1`           | 2×TP1    | 6×TP1    | 偏 decode                    |
+| `p2d6_tp2`           | 1×TP2    | 3×TP2    | 偏 decode + TP2              |
+| `p3d5_tp1`           | 3×TP1    | 5×TP1    | 略偏 decode                  |
+| `p4d4_tp1`           | 4×TP1    | 4×TP1    | 均衡，DP 优先                |
+| `p4d4_tp2`           | 2×TP2    | 2×TP2    | 均衡，基准                   |
+| `p4d4_tp4`           | 1×TP4    | 1×TP4    | 均衡，TP 优先                |
+| `p4d4_ptp4_dtp2`     | 1×TP4    | 2×TP2    | P TP4 + D 2×TP2              |
+| `p4d4_ptp2_dtp4`     | 2×TP2    | 1×TP4    | P 2×TP2 + D TP4              |
+| `p5d3_tp1`           | 5×TP1    | 3×TP1    | 偏 prefill                   |
+| `p6d2_tp1`           | 6×TP1    | 2×TP1    | 更偏 prefill                 |
+| `p6d2_tp2`           | 3×TP2    | 1×TP2    | 偏 prefill + TP2             |
+| `p7d1_tp1`           | 7×TP1    | 1×TP1    | prefill 侧 7 个 replica      |
 
-   | 配置                   | H200 | P     | D      |
-   | ---------------------- | ---: | ----- | ------ |
-   | `ap_g16_p4d8_tp1_af1`  |   16 | 4×TP2 | 8×TP1  |
-   | `ap_g16_p2d12_tp1_af1` |   16 | 2×TP2 | 12×TP1 |
-   | `ap_g16_p6d10_tp1_af1` |   16 | 6×TP1 | 10×TP1 |
-   | `ap_g24_p4d8_tp2_af1`  |   24 | 4×TP2 | 8×TP2  |
-   | `ap_g24_p8d4_tp2_af1`  |   24 | 8×TP2 | 4×TP2  |
-   | `ap_g32_p4d12_tp2_af1` |   32 | 4×TP2 | 12×TP2 |
-   | `ap_g32_p8d8_tp2_af1`  |   32 | 8×TP2 | 8×TP2  |
-
-   `--stage attn_stage_parallel` 默认会跑这 7 个 AF1 点，外加 2 个
-   AF2 变体（`ap_g16_p4d8_tp1_af2`、`ap_g16_p2d12_tp1_af2`）和 2 个
-   AF4 变体（`ap_g16_p4d8_tp1_af4`、`ap_g16_p2d12_tp1_af4`）；
-   `--profile core` 只包含 7 个 AF1 点。
-
-2. **单 replica 内 PP>1（tier=experimental）**
-   例如 `ap_pp_g16_p4d2_tp2_pp2_af1` 表示 D 侧 2 个 replica、
-   每个 replica `TP2 × PP2`。当前 PD-AF 校验要求
-   `decode_attn_replica_config_num_pipeline_stages=1`，所以这些配置
-   只有模拟器放开限制后才能跑；默认不选，需加 `--include-experimental`。
-
-运行后 CSV 会多一列 `attn_pp`；`H200` 列按
-`P_replica×P_TP + D_replica×D_TP×attn_pp` 计算。
+AF2/AF4 只在 `p4d4_tp2` 上做 full profile 对照；当前 issue #6 下不是加速项。
+PP>1 未纳入默认矩阵，因为 PD-AF 仍要求 `decode_attn num_pipeline_stages=1`。
 
 ## 4. 修改模拟器后怎么复跑
 
@@ -221,34 +210,36 @@ pending 标记会让下次续跑自动重试，并在汇总里标成“待重跑
 ./run_experiments.sh --output-dir 20261128_101500_9e4fa41 --force
 ```
 
-## 6. 和官方 10-case 校准集对比
+## 6. 8 卡校准集对比
 
-`Frontier/tests/performance/qwen3_4b_pdaf/` 里有一份固定的 10-case 校准集。
-先跑：
+`Frontier/tests/performance/qwen3_4b_pdaf/` 里有一份固定的 8-case 校准集，
+全部是 8 H200 + 8 HPP2、Poisson QPS 250、128 请求。先跑 before/after：
 
 ```bash
-./run_experiments.sh --suite calibration10 --output-dir calib_after
+./run_experiments.sh --suite calibration8 --output-dir calib_before
+# 修改模拟器后
+./run_experiments.sh --suite calibration8 --output-dir calib_after
 ```
 
-然后：
+然后发布对比：
 
 ```bash
 cd <path-to-Frontier>
 .venv/bin/python -m tests.performance.qwen3_4b_pdaf.compare \
-  tests/performance/qwen3_4b_pdaf/calibrated_cases.csv \
+  outputs/runs/calib_before/current_results.csv \
   outputs/runs/calib_after/current_results.csv \
   /tmp/pdaf_compare
 ```
 
-`compare.py` 会检查 10 个 case 是否齐全、请求数是否完整、拓扑/AF/流式/QPS/seed
-以及 M2N / DECODE_FFN AllReduce 带宽是否匹配，并在全部通过后原子发布对比表。
-仓库里的 `calibrated_cases.csv` 记录的是 2026-12-04 迁移前的
-366/2984/292.8 口径；迁移后的 144/2128/144 结果不能直接和它发布在同一张表里，
-需要先用同一套配置重跑新的 baseline。注意它要求：
+`compare.py` 会检查 8 个 case 是否齐全、请求数是否完整、P/D 拓扑与
+P/D TP/AF/流式/QPS/seed 是否匹配，以及 M2N / DECODE_FFN AllReduce 带宽
+是否一致，并在全部通过后原子发布对比表。注意它要求：
 
-- `total_requests` 和 `completed_requests` 来自 `system_metrics.json`；
+- `total_requests` 和 `completed_requests` 都来自 `system_metrics.json`；
 - `prefill_util` 用 `NA` 或 `[0,1]` 小数；
-- 400 请求 Poisson 用 `pois_g16_tp2_af4_qps250_n400`，不要拿 64 请求点代替。
+- 两侧都必须带 `m2n_bw_gbps`、`cc_intra_node_bandwidth_gbps`、
+  `cc_network_bandwidth_gbps`，且 profile 完全一致；
+- 所有 case 固定 128 请求，不再使用 400 请求点。
 
 `current_results.csv` 只导出与本次源码、环境和配置指纹匹配的最新结果，可直接
 用于 `compare.py`；`sweep_results.csv` 按尝试追加、保留历史行用于审计。缺测的
@@ -295,54 +286,52 @@ uv pip install --python .venv/bin/python -e .
 
 ## 8. 口径与已知限制
 
-- **AF2/AF4**：当前仍受 issue #6 影响。`core` 只保留少量 AF 对照点；
-  默认配比排名请用 AF1。AF4 的 M2N 总字节已与 AF1 对齐，但 attention
-  按微批串行执行，净收益为负。
-- **M2N**：默认 `p2p_protocol=host_bounce`，144 Gbps 只计 IB 段；
+- **固定硬件**：所有配置都是 8 张 H200（P+D 合计）+ 8 张 HPP2（1 个 FFN
+  replica，TP16 ranks）。不要再把 12/16/24/32 卡结果混进当前排名。
+- **固定请求**：所有点都是 Poisson QPS 250、128 请求、seed 42；只有
+  `poisson_long` 用 400 请求 × 3 种子。不同到达模式的结果不可直接比较。
+- **AF2/AF4**：当前仍受 issue #6 影响。`core` 不含 AF 点，`full` 只保留
+  `p4d4_tp2_af2/af4` 作为对照；AF4 的 attention 按微批串行执行，净收益为负。
+- **并行策略**：H200 侧变化 P/D 切分和 P/D 的 TP vs replica；HPP2 FFN 的
+  TP16 由 160 MiB SRAM 预算决定，不是可自由缩小的维度。
+- **M2N**：`p2p_protocol=host_bounce`，144 Gbps 只计 IB 段；
   每层 PCIe 段由 HPP2 CPU-overhead 表计。不要再叠加 HostBounce
   单段有效带宽，否则会重复计 PCIe。
-- **AllReduce**：`allreduce_sensitivity` 只改 DECODE_FFN（HPP2 TP16）
-  的 all-reduce，attention/prefill 保持基线；ring 点只改固定延迟，
-  `local_ddr_copy` 点的倍率在预检时从 `all_reduce.csv` 的
-  local-copy/ring 比值读取（当前约 2.5130×），放大传输项，固定延迟不放大；
-  实际倍率写入 manifest 和 summary。analytical CC 没有独立的 local-copy
-  backend 模式，这是 sensitivity 口径，不是实现切换。
-- **KV**：当前仍按 NVLink 3172.5 Gbps 计，12/16 卡跨节点时偏乐观
-  （issue #10）。
-- **HPP2 SRAM**：仍按 192 MiB 名义容量；170 MB 可用口径尚未落地
-  （issue #7），全常驻结论需保留余量警告。
-- **HPP2 FFN 表**：是 SOL 估算，不是实测；绝对 FFN 时间不可信
-  （issue #9）。
+- **AllReduce**：`comm_allreduce` 只改 DECODE_FFN（HPP2 TP16）的
+  all-reduce，attention/prefill 保持基线。当前只保留 `SuperLink`
+  144 Gbps（18 GB/s）表，扫描固定延迟 0/5/20 µs。
+- **KV**：8 张 H200 的 P+D 不超过单节点，KV 固定按 NVLink 3172.5 Gbps 计；
+  跨节点 KV 不在本矩阵内。
+- **HPP2 SRAM**：按 170 MiB 可用 + 10 MiB planning overhead 规划；
+  stream0/1 不可行，stream2/3 可行。`mem_stream3` 只用于比较 FFN residence。
+- **HPP2 FFN 表**：是 SOL 估算，不是实测；绝对 FFN 时间不可信（issue #9）。
 - **利用率**：当前 `system_metrics.json` 没有 cluster utilization 字段，
   CSV 写 `NA`，不要当 0 用。
-- **AF4 400 请求**：官方 10-case 里的 `pois_g16_tp2_af4_qps250_n400`
-  是回归对照，不代表推荐配置；它的 E2E 会随时间增长，不能声称稳态容量。
 
 ## 9. 新增实验
 
 实验矩阵在 `run_pdaf_experiments.py` 的 `build_all_configs()` 里。  
 新增一个点只要加一条 `_add(...)`，并给它一个唯一的 `name`、`stage` 和
-`tier`：
+`tier`。默认请求参数已经是 Poisson QPS 250 / 128 请求：
 
 ```python
 _add(
     cfgs,
-    "g16_p8_d8_tp2_af1_qps300",
-    "gpu_scale_poisson",
-    (4, 2),
-    (4, 2),
-    num_req=128,
-    arrival_pattern="poisson",
-    qps=300.0,
+    "p4d4_tp2_m2n_200g",
+    "comm_m2n",
+    (2, 2),
+    (2, 2),
+    m2n_bw_gbps=200.0,
+    m2n_protocol="host_bounce",
     tier="core",
+    note="M2N 200 Gbps 对照",
 )
 ```
 
 - `tier="core"`：默认 `core` 会跑；
 - `tier="full"`：只有 `--profile full` 或显式 `--name/--stage` 会跑；
-- `tier="calibration"`：只有 `--suite calibration10` 或显式 `--name` 会跑；
 - `tier="experimental"`：只有 `--include-experimental` 或显式 `--name` 会跑；
-- `tier="long"`：只有 `--stage online_long` 会跑。
+- `tier="long"`：只有 `--stage poisson_long` 或显式 `--name` 会跑。
 
 改完先跑：
 
@@ -357,22 +346,22 @@ _add(
 
 `summary.md` 已经按 stage 分好表，包含：
 
-- 基线 TTFT/TPOT/E2E/输出 tok/s；
-- Burst 配比的 H200 卡数、P/D 拓扑、AF、TTFT、TPOT、E2E、tok/s/卡；
-- Poisson 每个 QPS 点的 TTFT/TPOT/E2E/完成请求数；
+- 8 卡并行策略：P/D 拓扑、P/D TP、AF、TTFT/TPOT/E2E、输出 tok/s；
 - M2N 协议/带宽/延迟对比；
-- AllReduce ring 固定延迟与 local-copy 对照；
-- 权重流式的层数、FFN 副本、AF 对比；
-- 关键对照：16 卡 8:8 / 6:10 / 4:12、12 卡 4:8、8 卡 TP1、AF1/AF2/AF4。
+- DECODE_FFN AllReduce SuperLink 固定延迟对比；
+- HPP2 stream2/stream3 的 FFN residence 对比；
+- 400 请求 × 3 种子的长跑统计；
+- 关键对照表。
 
 写新报告时建议：
 
 1. 先引用 `manifest.json` 的 commit/dirty 状态；
 2. 用 `summary.md` 的数字，不要手工抄旧报告；
-3. 明确 AF4 是“对照/回归”，不是推荐；
-4. 12 卡 4:8 同时给 `vs 16 卡 8:8` 和 `vs 16 卡 4:12` 两个比例；
-5. 在线容量只引用 `online_long` 或官方 400 请求点，不引用 64 请求 QPS 250；
-6. 保留 issue #7/#8/#9/#10 的限制说明。
+3. 明确所有点都是 8 H200 + 8 HPP2、Poisson QPS 250 / 128 请求；
+4. 并行策略排名同时给出“P/D 切分”和“TP vs replica”两个维度；
+5. 通信敏感性只比较同一拓扑（默认 `p4d4_tp2`）下的 M2N / AllReduce 变化；
+6. 在线容量只引用 `poisson_long` 的 400 请求 × 3 种子，不引用 128 请求短跑；
+7. 保留 issue #6/#9 的限制说明，不要把 HPP2 SOL 估算当实测。
 
 ## 11. 目录中的历史结果
 

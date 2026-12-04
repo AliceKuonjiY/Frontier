@@ -1,7 +1,7 @@
-"""Publish the two calibrated sweep tables only after all ten pairs validate.
+"""Publish the two calibrated sweep tables only after all eight pairs validate.
 
 CLI inputs are CSVs from the baseline and candidate runs, not output files.
-The baseline may be a larger sweep, but must include the 400-request case.
+Every case is an 8-H200 + 8-HPP2 Poisson run at QPS 250 with 128 requests.
 """
 import argparse
 import csv
@@ -16,28 +16,43 @@ BANDWIDTH_FIELDS = (
     "cc_network_bandwidth_gbps",
 )
 
-# Prefill replicas, decode-attention replicas, H200 TP, FFN replicas, AF depth, streamed layers.
+# Eight fixed 8-card cases.  Tuple: P replicas, P TP, D replicas, D TP,
+# FFN replicas, AF depth, streamed layers.  HPP2 is always one FFN replica
+# with TP16 ranks (8 cards); H200 P+D always totals eight cards.
 CASES = {
-    "verify_baseline_stream0": (1, 1, 8, 1, 1, 0), "verify_baseline_stream3": (1, 1, 8, 1, 1, 3),
-    "g16_p8_d8_tp2": (4, 4, 2, 1, 1, 0), "g16_p8_d8_tp2_af4": (4, 4, 2, 1, 4, 0),
-    "g12_p4_d8_tp2": (2, 4, 2, 1, 1, 0), "g8_p4_d4_tp1": (4, 4, 1, 1, 1, 0),
-    "g8_p4_d4_tp2": (2, 2, 2, 1, 1, 0), "ws3_g16_p8d8_af4_f1": (4, 4, 2, 1, 4, 3),
-    "ws3_g16_p8d8_af4_f2": (4, 4, 2, 2, 4, 3), "pois_g16_tp2_af4_qps250_n400": (4, 4, 2, 1, 4, 0),
+    "p4d4_tp1": (4, 1, 4, 1, 1, 1, 2),
+    "p4d4_tp2": (2, 2, 2, 2, 1, 1, 2),
+    "p4d4_tp4": (1, 4, 1, 4, 1, 1, 2),
+    "p4d4_ptp4_dtp2": (1, 4, 2, 2, 1, 1, 2),
+    "p2d6_tp1": (2, 1, 6, 1, 1, 1, 2),
+    "p2d6_tp2": (1, 2, 3, 2, 1, 1, 2),
+    "p6d2_tp2": (3, 2, 1, 2, 1, 1, 2),
+    "mem_stream3_p4d4_tp2": (2, 2, 2, 2, 1, 1, 3),
 }
 
 
 def expected_requests(name):
-    if name.startswith("verify_baseline_"):
-        return 8
-    return 400 if name == "pois_g16_tp2_af4_qps250_n400" else 32
+    return 128
 
 
 def expected_parameters(name):
-    p, d, tp, f, af, stream = CASES[name]
-    poisson = name.startswith("pois_")
-    return dict(p_rep=p, d_rep=d, p_tp=tp, d_tp=tp, f_tp=16, f_rep=f, af_mb=af,
-                weight_stream_layers=stream, arrival_pattern="poisson" if poisson else "burst",
-                qps=250 if poisson else 0, seed=42, prefill_tokens=512, decode_tokens=64, d_batch=8)
+    p, p_tp, d, d_tp, f, af, stream = CASES[name]
+    return dict(
+        p_rep=p,
+        p_tp=p_tp,
+        d_rep=d,
+        d_tp=d_tp,
+        f_tp=16,
+        f_rep=f,
+        af_mb=af,
+        weight_stream_layers=stream,
+        arrival_pattern="poisson",
+        qps=250,
+        seed=42,
+        prefill_tokens=512,
+        decode_tokens=64,
+        d_batch=8,
+    )
 
 
 def parameters_from_config(cfg):
@@ -86,7 +101,7 @@ def _index(rows, label):
         raise ValueError(f"Missing {label} cases: {', '.join(missing)}")
 
     # Every calibration row must declare the communication profile it ran
-    # with, and all ten rows must describe the same profile.
+    # with, and all eight rows must describe the same profile.
     profile = {}
     for field in BANDWIDTH_FIELDS:
         values = {}
