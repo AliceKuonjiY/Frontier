@@ -65,7 +65,7 @@ def test_local_copy_scale_reproduces_lut_estimate() -> None:
 
 
 def test_fixed_latency_is_not_scaled() -> None:
-    scale = 3.5238545109
+    scale = 2.5129900804
     scaled_transfer = _backend(scale=scale).predict_allreduce(5120, 16)
     with_latency = _backend(scale=scale, latency_us=5.0).predict_allreduce(5120, 16)
     assert with_latency - scaled_transfer == pytest.approx(0.005, abs=1e-12)

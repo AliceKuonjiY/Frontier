@@ -43,7 +43,7 @@
 - AF2/AF4 目前仍受 issue #6 影响：attention 按微批串行执行，overlap
   收益远小于拆分成本。core 里只保留少量 AF 对照点，默认推荐 AF1。
 - M2N 默认使用 HostBounce 分段口径：``p2p_protocol=host_bounce``，
-  366 Gbps 只计 IB 段，PCIe 段由 HPP2 CPU-overhead 表按层计。
+  144 Gbps 只计 IB 段，PCIe 段由 HPP2 CPU-overhead 表按层计。
 - AllReduce 仍用 analytical CC 的 ring 公式；``allreduce_sensitivity``
   只作用于 DECODE_FFN，``local_ddr_copy`` 用 ``all_reduce.csv`` 的
   local-copy/ring 比值放大传输项。
@@ -166,13 +166,15 @@ class Experiment:
     qps: float = 0.0
     seed: int = 42
     weight_stream_layers: int = 0
-    m2n_bw_gbps: float = 366.0
+    m2n_bw_gbps: float = 144.0
     m2n_latency_ms: float = 0.0
     m2n_protocol: str = "host_bounce"
     skip_cpu_overhead: bool = False
-    comm_label: str = "HostBounce_IB366G"
+    comm_label: str = "HostBounce_IB144G"
     cc_latency_us: float = 0.0
     cc_allreduce_scale: float = 1.0
+    cc_intra_node_bandwidth_gbps: float = 2128.0
+    cc_network_bandwidth_gbps: float = 144.0
     cc_model: str = "ring"
     tier: str = "core"
     note: str = ""
@@ -222,7 +224,7 @@ def _add(
 # local_ddr_copy_8sdma_ms / ring time, derived from the 16-rank rows of
 # data/profiling/network/hpp2_16rank/all_reduce.csv.  Kept as a constant so
 # build_all_configs() stays pure and works before data preflight.
-LOCAL_COPY_SCALE = 3.5238545109
+LOCAL_COPY_SCALE = 2.5129900804
 
 
 def allreduce_local_copy_scale() -> float:
@@ -508,8 +510,8 @@ def build_all_configs(
     for lat_us in full_m2n_latencies:
         tier = "core" if lat_us in m2n_latencies else "full"
         for protocol, bw, skip, label in (
-            ("rdma", 366.0, True, "Direct_IB366G"),
-            ("host_bounce", 366.0, False, "HostBounce_IB366G"),
+            ("rdma", 144.0, True, "Direct_IB144G"),
+            ("host_bounce", 144.0, False, "HostBounce_IB144G"),
         ):
             _add(
                 cfgs,
@@ -546,39 +548,39 @@ def build_all_configs(
     for lat_us in (0, 20):
         _add(
             cfgs,
-            f"m2n_g8_p4d4_af1_hb366_lat{lat_us}us",
+            f"m2n_g8_p4d4_af1_hb144_lat{lat_us}us",
             "m2n_sensitivity",
             (2, 2),
             (2, 2),
             num_req=32,
-            m2n_bw_gbps=366.0,
+            m2n_bw_gbps=144.0,
             m2n_latency_ms=lat_us / 1000.0,
             m2n_protocol="host_bounce",
             skip_cpu_overhead=False,
-            comm_label="HostBounce_IB366G",
+            comm_label="HostBounce_IB144G",
             tier="full",
         )
 
     for af in (2, 4):
         _add(
             cfgs,
-            f"m2n_g16_p8d8_af{af}_hb366_lat20us",
+            f"m2n_g16_p8d8_af{af}_hb144_lat20us",
             "m2n_sensitivity",
             (4, 2),
             (4, 2),
             af_mb=af,
             num_req=32,
-            m2n_bw_gbps=366.0,
+            m2n_bw_gbps=144.0,
             m2n_latency_ms=0.020,
             m2n_protocol="host_bounce",
             skip_cpu_overhead=False,
-            comm_label="HostBounce_IB366G",
+            comm_label="HostBounce_IB144G",
             tier="full",
             note=f"AF{af} M2N 对照；当前受 issue #6 影响",
         )
 
     # 4) AllReduce 敏感性：固定延迟 0/1/2/5/10/20 us + local-DDR-copy 对照
-    #    统一 32 请求、8:8 AF1、HostBounce 366G；all-reduce 走 FFN TP16。
+    #    统一 32 请求、8:8 AF1、HostBounce 144G；all-reduce 走 FFN TP16。
     #    local-copy 没有独立的 backend 模式，用 CSV 中的
     #    local_ddr_copy / ring 比值放大 all-reduce 传输项。
     for lat_us in (0, 1, 2, 5, 10, 20):
@@ -873,6 +875,13 @@ def build_command(
         "0.0",
         "--analytical_cc_backend_config_all_reduce_time_scale",
         "1.0",
+        # DECODE_FFN uses the 18 GB/s HPP2 profile.  The global 2984 Gbps
+        # remains the H200 cluster setting; the FFN-specific override must
+        # match the all_reduce.csv ring table (die2die 266 GB/s = 2128 Gbps).
+        "--cluster_config_decode_ffn_cc_backend_config_intra_node_bandwidth_gbps",
+        str(exp.cc_intra_node_bandwidth_gbps),
+        "--cluster_config_decode_ffn_cc_backend_config_network_bandwidth_gbps",
+        str(exp.cc_network_bandwidth_gbps),
         # AllReduce sensitivity is HPP2 FFN-specific: keep attention/prefill
         # all-reduce at the ring/zero-latency baseline.
         "--cluster_config_decode_ffn_cc_backend_config_network_latency_us",

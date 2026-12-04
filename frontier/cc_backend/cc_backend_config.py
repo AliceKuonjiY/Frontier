@@ -133,7 +133,7 @@ class AnalyticalCCBackendConfig(BaseCCBackendConfig):
             "help": (
                 "Multiplier applied to the predictive all-reduce transfer term "
                 "(not the fixed latency). 1.0 keeps the ring model; HPP2's "
-                "local-DDR-copy estimate is about 3.5239x the ring estimate."
+                "local-DDR-copy estimate is about 2.5130x the 2128 Gbps ring estimate."
             )
         },
     )

@@ -7,9 +7,16 @@ import pytest
 from tests.performance.qwen3_4b_pdaf.compare import CASES, expected_parameters, expected_requests, publish
 
 
+BANDWIDTH = dict(
+    m2n_bw_gbps=144.0,
+    cc_intra_node_bandwidth_gbps=2128.0,
+    cc_network_bandwidth_gbps=144.0,
+)
+
+
 def _rows():
     return [dict(name=name, total_requests=expected_requests(name), completed_requests=expected_requests(name), ttft_mean_ms=3, tpot_mean_ms=2, decode_tokens_per_second=5,
-                 prefill_e2e_mean_ms=3, prefill_util="NA", **expected_parameters(name)) for name in CASES]
+                 prefill_e2e_mean_ms=3, prefill_util="NA", **BANDWIDTH, **expected_parameters(name)) for name in CASES]
 
 
 @pytest.mark.parametrize("bad_side", ["before", "after", "duplicate", "invalid"])
@@ -89,3 +96,56 @@ def test_rejects_invalid_case_parameters_and_utilization(tmp_path, field, value)
     with pytest.raises(ValueError):
         publish(_rows(), after, tmp_path / "batch")
     assert not (tmp_path / "batch").exists()
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("m2n_bw_gbps", 366.0, "Mismatched HPP2 bandwidth profile"),
+        ("cc_intra_node_bandwidth_gbps", 2984.0, "Mismatched HPP2 bandwidth profile"),
+        ("m2n_bw_gbps", "", "Missing m2n_bw_gbps"),
+    ],
+)
+def test_rejects_mixed_or_partial_bandwidth_profiles(
+    tmp_path, field, value, message
+) -> None:
+    after = _rows()
+    if value == "":
+        after[-1][field] = value
+    else:
+        for row in after:
+            row[field] = value
+    with pytest.raises(ValueError, match=message):
+        publish(_rows(), after, tmp_path / "batch")
+    assert not (tmp_path / "batch").exists()
+
+
+def test_parameters_from_config_carries_actual_bandwidths() -> None:
+    from tests.performance.qwen3_4b_pdaf.compare import parameters_from_config
+
+    cfg = {
+        "cluster_config": {
+            "prefill_cluster_num_replicas": 1,
+            "decode_attn_cluster_num_replicas": 1,
+            "prefill_replica_config": {"attn_tensor_parallel_size": 8},
+            "decode_attn_replica_config": {"attn_tensor_parallel_size": 8},
+            "decode_ffn_cluster_num_replicas": 1,
+            "decode_ffn_replica_config": {
+                "moe_tensor_parallel_size": 16,
+                "streamed_ffn_layers": 2,
+            },
+            "decode_attn_af_pipeline_num_micro_batch": 1,
+            "decode_attn_micro_batch_size": 8,
+            "decode_ffn_cc_backend_config_intra_node_bandwidth_gbps": 2128.0,
+            "decode_ffn_cc_backend_config_network_bandwidth_gbps": 144.0,
+        },
+        "m2n_transfer_config": {"memory_bandwidth_gbps": 144.0},
+        "request_generator_config": {
+            "interval_generator_config": {"name": "static", "seed": 42},
+            "length_generator_config": {"prefill_tokens": 512, "decode_tokens": 64},
+        },
+    }
+    params = parameters_from_config(cfg)
+    assert params["m2n_bw_gbps"] == 144.0
+    assert params["cc_intra_node_bandwidth_gbps"] == 2128.0
+    assert params["cc_network_bandwidth_gbps"] == 144.0

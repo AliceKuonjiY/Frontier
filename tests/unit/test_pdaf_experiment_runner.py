@@ -13,6 +13,10 @@ from pathlib import Path
 
 import pytest
 
+from frontier.cc_backend.backends.analytical_cc_backend import AnalyticalCCBackend
+from frontier.cc_backend.cc_backend_config import AnalyticalCCBackendConfig
+from frontier.types import ClusterType
+
 RUNNER_PATH = (
     Path(__file__).resolve().parents[2]
     / "examples"
@@ -580,7 +584,7 @@ def test_allreduce_sensitivity_covers_latency_sweep_and_local_copy() -> None:
     assert ring_latencies == {0.0, 1.0, 2.0, 5.0, 10.0, 20.0}
     assert local_latencies == {0.0, 5.0}
     expected_scale = runner.LOCAL_COPY_SCALE
-    assert expected_scale == pytest.approx(3.5238545, rel=1e-6)
+    assert expected_scale == pytest.approx(2.5129900804, rel=1e-9)
     assert runner.allreduce_local_copy_scale() == pytest.approx(
         expected_scale, rel=1e-9
     )
@@ -619,3 +623,66 @@ def test_build_command_passes_allreduce_latency_and_scale() -> None:
     assert cmd[cmd.index(scale_flag) + 1] == str(exp.cc_allreduce_scale)
     assert cmd[cmd.index("--analytical_cc_backend_config_network_latency_us") + 1] == "0.0"
     assert cmd[cmd.index("--analytical_cc_backend_config_all_reduce_time_scale") + 1] == "1.0"
+
+
+def test_m2n_defaults_and_sweep_use_hpp2_18gbps_profile() -> None:
+    cfgs = runner.build_all_configs()
+    default = next(c for c in cfgs if c.name == "g16_p8_d8_tp2")
+    assert default.m2n_bw_gbps == 144.0
+    assert default.m2n_protocol == "host_bounce"
+    assert default.comm_label == "HostBounce_IB144G"
+
+    sweep = [c for c in cfgs if c.stage == "m2n_sensitivity"]
+    assert {c.m2n_bw_gbps for c in sweep} == {144.0, 100.0, 50.0}
+    assert not any(c.m2n_bw_gbps == 366.0 for c in cfgs)
+    assert not any("366" in c.name or "366" in c.comm_label for c in cfgs)
+
+
+def test_build_command_pins_decode_ffn_cc_bandwidth_to_hpp2_lut() -> None:
+    cmd = runner.build_command(_experiment())
+    intra = "--cluster_config_decode_ffn_cc_backend_config_intra_node_bandwidth_gbps"
+    network = "--cluster_config_decode_ffn_cc_backend_config_network_bandwidth_gbps"
+    global_intra = "--analytical_cc_backend_config_intra_node_bandwidth_gbps"
+
+    assert cmd[cmd.index(intra) + 1] == "2128.0"
+    assert cmd[cmd.index(network) + 1] == "144.0"
+    # H200 prefill/decode-attention keep the existing cluster-wide setting.
+    assert cmd[cmd.index(global_intra) + 1] == "2984.0"
+
+
+def test_local_copy_scale_matches_migrated_allreduce_lut() -> None:
+    assert runner.LOCAL_COPY_SCALE == pytest.approx(
+        runner.allreduce_local_copy_scale(), rel=1e-9
+    )
+
+
+def test_runner_allreduce_profile_reproduces_hpp2_lut_modes() -> None:
+    exp = _experiment()
+    path = runner.REPO_ROOT / "data/profiling/network/hpp2_16rank/all_reduce.csv"
+    with path.open(encoding="utf-8", newline="") as handle:
+        row = next(
+            row
+            for row in csv.DictReader(handle)
+            if row["num_workers"] == "16" and row["size"] == "5120"
+        )
+
+    def backend(scale: float) -> AnalyticalCCBackend:
+        return AnalyticalCCBackend(
+            AnalyticalCCBackendConfig(
+                network_bandwidth_gbps=exp.cc_network_bandwidth_gbps,
+                network_latency_us=exp.cc_latency_us,
+                intra_node_bandwidth_gbps=exp.cc_intra_node_bandwidth_gbps,
+                all_reduce_time_scale=scale,
+            ),
+            ClusterType.DECODE_FFN,
+            "hpp2",
+            "hpp2_16rank",
+            16,
+        )
+
+    assert backend(exp.cc_allreduce_scale).predict_allreduce(5120, 16) == pytest.approx(
+        float(row["time_stats.all_reduce.median"]), rel=1e-9
+    )
+    assert backend(runner.LOCAL_COPY_SCALE).predict_allreduce(5120, 16) == pytest.approx(
+        float(row["estimate.local_ddr_copy_8sdma_ms"]), rel=1e-9
+    )
