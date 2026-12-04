@@ -235,7 +235,7 @@ DECODE_FFN E2E    47.830 ms / 63 个后续 decode step
 | KV prefill→decode_attn（同节点 ≤8 H200） | `NVLink_IntraNode`（默认查 `kv_cache_transfer_lut.csv` 分段线性插值；512 tok 中位数 `0.213 ms`，OLS 拟合 3172.5 Gbps / 0.0208 ms） |
 | KV prefill→decode_attn（跨节点 >8 H200） | `RDMA_IB_400G_Direct`（默认查 `kv_cache_transfer_lut.csv`；单链路 400 Gbps SOL，0 ms α，512 tok `1.510 ms`，可用 `KV_EXTRA_LATENCY_MS` 做固定延迟敏感性） |
 | HPP2 ring all-reduce | 2128 Gbps 节点内（die2die 266 GB/s；SuperLink 144 Gbps），0 latency |
-| H200 clusters | 使用同一套 analytical CC 设置；未安装 H200 all-reduce 表 |
+| H200 clusters | 保持全局 analytical CC 设置（2984 Gbps 节点内 / 292.8 Gbps 节点间，0 latency）；未安装 H200 all-reduce 表 |
 
 > HPP2 M2N 采用 **HostBounce 分段口径**：`analytical_m2_n_transfer_config_memory_bandwidth_gbps=144` 只计 IB 段；每层 FFN 的输入/输出 PCIe 拷贝（18 GB/s）由 HPP2 CPU-overhead 表的 `prepare_inputs_e2e` / `process_model_outputs` 按层计。两段串行，不要再叠加 72 Gbps 的 HostBounce 单段有效带宽，否则会重复计 PCIe。
 
