@@ -48,6 +48,12 @@ DECODE_ATTN_REPLICAS="${DECODE_ATTN_REPLICAS:-1}"
 DECODE_ATTN_TP="${DECODE_ATTN_TP:-8}"
 DECODE_FFN_REPLICAS="${DECODE_FFN_REPLICAS:-1}"
 WEIGHT_STREAM_LAYERS="${WEIGHT_STREAM_LAYERS:-2}"
+WEIGHT_STREAM_BANDWIDTH_MODE="${WEIGHT_STREAM_BANDWIDTH_MODE:-per_rank}"
+WEIGHT_STREAM_OVERLAP_MODE="${WEIGHT_STREAM_OVERLAP_MODE:-none}"
+WEIGHT_STREAM_AGGREGATE_BW_GBPS="${WEIGHT_STREAM_AGGREGATE_BW_GBPS:-}"
+WEIGHT_STREAM_PER_CARD_BW_GBPS="${WEIGHT_STREAM_PER_CARD_BW_GBPS:-}"
+FFN_ACTIVATION_BYTES_PER_TOKEN="${FFN_ACTIVATION_BYTES_PER_TOKEN:-}"
+FFN_WORKSPACE_BYTES="${FFN_WORKSPACE_BYTES:-}"
 HPP2_USABLE_MEMORY_MB="${HPP2_USABLE_MEMORY_MB:-170}"
 HPP2_PLANNING_OVERHEAD_MB="${HPP2_PLANNING_OVERHEAD_MB:-10}"
 HPP2_M2N_BANDWIDTH_GBPS="${HPP2_M2N_BANDWIDTH_GBPS:-144.0}"
@@ -143,6 +149,22 @@ if ! grep -qi "hostbounce" "$HPP2_CPU_OVERHEAD_TABLE"; then
   echo "         per-layer prepare/process may no longer be the HostBounce PCIe segment." >&2
 fi
 
+case "$WEIGHT_STREAM_BANDWIDTH_MODE" in
+  per_rank|aggregate_limited) ;;
+  *)
+    echo "ERROR: WEIGHT_STREAM_BANDWIDTH_MODE must be per_rank or aggregate_limited, got '$WEIGHT_STREAM_BANDWIDTH_MODE'" >&2
+    exit 2
+    ;;
+esac
+
+case "$WEIGHT_STREAM_OVERLAP_MODE" in
+  none|prefetch|double_buffer) ;;
+  *)
+    echo "ERROR: WEIGHT_STREAM_OVERLAP_MODE must be none, prefetch, or double_buffer, got '$WEIGHT_STREAM_OVERLAP_MODE'" >&2
+    exit 2
+    ;;
+esac
+
 case "$WEIGHT_STREAM_LAYERS" in
   0) CPU_OVERHEAD_TEMPLATE="" ;;
   1|2|3)
@@ -170,6 +192,7 @@ for arg in "$@"; do
       ;;
     --cluster_config_decode_ffn_replica_config_usable_memory_mb|--cluster_config_decode_ffn_replica_config_usable_memory_mb=*|\
     --cluster_config_decode_ffn_replica_config_planning_overhead_mb|--cluster_config_decode_ffn_replica_config_planning_overhead_mb=*|\
+    --cluster_config_decode_ffn_replica_config_weight_stream_overlap_mode|--cluster_config_decode_ffn_replica_config_weight_stream_overlap_mode=*|\
     --cluster_config_decode_ffn_replica_config_moe_tensor_parallel_size|--cluster_config_decode_ffn_replica_config_moe_tensor_parallel_size=*)
       CLI_OVERRIDES_FFN_BUDGET=1
       ;;
@@ -184,18 +207,33 @@ if ! awk -v u="$HPP2_USABLE_MEMORY_MB" -v o="$HPP2_PLANNING_OVERHEAD_MB" \
 fi
 
 # Strict binary MiB HPP2 SRAM guard: 170 MiB usable - 10 MiB overhead = 160 MiB.
-# At TP16, stream 0/1 needs 36 * 4,669,440 B = 160.3125 MiB on-chip; fail fast
-# unless the numeric net budget (usable - overhead) is explicitly relaxed above 160.3125 MiB
-# or trailing CLI flags override decode-FFN budget/TP for MemoryPlanner to validate.
-if [ "$WEIGHT_STREAM_LAYERS" = "0" ] || [ "$WEIGHT_STREAM_LAYERS" = "1" ]; then
+# At TP16, one layer is 4,669,440 B = 4.453125 MiB. Single-buffer modes (none/prefetch)
+# reserve 1 staging buffer (stream 0/1 -> 36 layers = 160.3125 MiB -> infeasible);
+# double_buffer reserves 2 staging buffers (stream 0/1/2 -> >=36 layers -> infeasible,
+# requiring WEIGHT_STREAM_LAYERS=3 -> 35 layers = 155.859375 MiB).
+if [ "$WEIGHT_STREAM_LAYERS" = "0" ]; then
+  STAGING_BUFFERS=0
+elif [ "$WEIGHT_STREAM_OVERLAP_MODE" = "double_buffer" ]; then
+  STAGING_BUFFERS=2
+else
+  STAGING_BUFFERS=1
+fi
+ON_CHIP_LAYERS=$(( 36 - WEIGHT_STREAM_LAYERS + STAGING_BUFFERS ))
+if (( ON_CHIP_LAYERS >= 36 )); then
+  REQUIRED_ON_CHIP_MIB="$(awk -v n="$ON_CHIP_LAYERS" 'BEGIN { printf "%.6f", n * 4669440 / 1048576 }')"
+  REQUIRED_ON_CHIP_MIB_FMT="$(awk -v n="$ON_CHIP_LAYERS" 'BEGIN { printf "%.2f", n * 4669440 / 1048576 }')"
   if [ "$CLI_OVERRIDES_FFN_BUDGET" = "1" ]; then
-    echo "WARNING: Deferring WEIGHT_STREAM_LAYERS=$WEIGHT_STREAM_LAYERS HPP2 SRAM check to MemoryPlanner due to trailing CLI decode-FFN budget/TP override." >&2
-  elif awk -v u="$HPP2_USABLE_MEMORY_MB" -v o="$HPP2_PLANNING_OVERHEAD_MB" \
-    'BEGIN { exit !((u - o) > 160.3125) }'; then
-    echo "WARNING: Running WEIGHT_STREAM_LAYERS=$WEIGHT_STREAM_LAYERS with relaxed HPP2 SRAM budget (usable=${HPP2_USABLE_MEMORY_MB} MiB, overhead=${HPP2_PLANNING_OVERHEAD_MB} MiB; default 170/10 MiB is infeasible)." >&2
+    echo "WARNING: Deferring WEIGHT_STREAM_LAYERS=$WEIGHT_STREAM_LAYERS (overlap=$WEIGHT_STREAM_OVERLAP_MODE) HPP2 SRAM check to MemoryPlanner due to trailing CLI decode-FFN budget/TP override." >&2
+  elif awk -v u="$HPP2_USABLE_MEMORY_MB" -v o="$HPP2_PLANNING_OVERHEAD_MB" -v req="$REQUIRED_ON_CHIP_MIB" \
+    'BEGIN { exit !((u - o) > req) }'; then
+    echo "WARNING: Running WEIGHT_STREAM_LAYERS=$WEIGHT_STREAM_LAYERS (overlap=$WEIGHT_STREAM_OVERLAP_MODE, ${ON_CHIP_LAYERS} on-chip layers = ${REQUIRED_ON_CHIP_MIB_FMT} MiB) with relaxed HPP2 SRAM budget (usable=${HPP2_USABLE_MEMORY_MB} MiB, overhead=${HPP2_PLANNING_OVERHEAD_MB} MiB; default 170/10 MiB is infeasible)." >&2
   else
-    echo "ERROR: WEIGHT_STREAM_LAYERS=$WEIGHT_STREAM_LAYERS requires 160.31 MiB + ${HPP2_PLANNING_OVERHEAD_MB} MiB > ${HPP2_USABLE_MEMORY_MB} MiB usable SRAM (default 170.00 MiB usable / 10.00 MiB overhead, nominal 192 MiB)." >&2
-    echo "       Use WEIGHT_STREAM_LAYERS=2 (155.86 + 10.00 = 165.86 MiB) or 3 (151.41 + 10.00 = 161.41 MiB), or override HPP2_USABLE_MEMORY_MB / HPP2_PLANNING_OVERHEAD_MB for diagnostics." >&2
+    echo "ERROR: WEIGHT_STREAM_LAYERS=$WEIGHT_STREAM_LAYERS with WEIGHT_STREAM_OVERLAP_MODE=$WEIGHT_STREAM_OVERLAP_MODE (${STAGING_BUFFERS} staging buffer(s)) requires ${REQUIRED_ON_CHIP_MIB_FMT} MiB + ${HPP2_PLANNING_OVERHEAD_MB} MiB > ${HPP2_USABLE_MEMORY_MB} MiB usable SRAM (default 170.00 MiB usable / 10.00 MiB overhead, nominal 192 MiB)." >&2
+    if [ "$WEIGHT_STREAM_OVERLAP_MODE" = "double_buffer" ]; then
+      echo "       Use WEIGHT_STREAM_LAYERS=3 with double_buffer (33 resident + 2 staging = 155.86 + 10.00 = 165.86 MiB), or switch WEIGHT_STREAM_OVERLAP_MODE=none/prefetch with WEIGHT_STREAM_LAYERS=2." >&2
+    else
+      echo "       Use WEIGHT_STREAM_LAYERS=2 (155.86 + 10.00 = 165.86 MiB) or 3 (151.41 + 10.00 = 161.41 MiB), or override HPP2_USABLE_MEMORY_MB / HPP2_PLANNING_OVERHEAD_MB for diagnostics." >&2
+    fi
     exit 2
   fi
 fi
@@ -266,6 +304,8 @@ CMD=(
   --cluster_config_decode_ffn_replica_config_router_topk 1
   --cluster_config_decode_ffn_replica_config_device hpp2
   --cluster_config_decode_ffn_replica_config_streamed_ffn_layers "$WEIGHT_STREAM_LAYERS"
+  --cluster_config_decode_ffn_replica_config_weight_stream_bandwidth_mode "$WEIGHT_STREAM_BANDWIDTH_MODE"
+  --cluster_config_decode_ffn_replica_config_weight_stream_overlap_mode "$WEIGHT_STREAM_OVERLAP_MODE"
   --cluster_config_decode_ffn_replica_config_usable_memory_mb "$HPP2_USABLE_MEMORY_MB"
   --cluster_config_decode_ffn_replica_config_planning_overhead_mb "$HPP2_PLANNING_OVERHEAD_MB"
   --cluster_config_decode_ffn_replica_config_network_device hpp2_16rank
@@ -357,6 +397,18 @@ if [ "$KV_ALLOW_INFEASIBLE_PLACEMENT" = "1" ]; then
   )
 fi
 
+for pair in \
+  "WEIGHT_STREAM_AGGREGATE_BW_GBPS:--cluster_config_decode_ffn_replica_config_weight_stream_aggregate_bandwidth_gbps" \
+  "WEIGHT_STREAM_PER_CARD_BW_GBPS:--cluster_config_decode_ffn_replica_config_weight_stream_per_card_bandwidth_gbps" \
+  "FFN_ACTIVATION_BYTES_PER_TOKEN:--cluster_config_decode_ffn_replica_config_ffn_activation_bytes_per_token" \
+  "FFN_WORKSPACE_BYTES:--cluster_config_decode_ffn_replica_config_ffn_workspace_bytes"; do
+  env_name="${pair%%:*}"
+  cli_flag="${pair#*:}"
+  if [ -n "${!env_name}" ]; then
+    CMD+=("$cli_flag" "${!env_name}")
+  fi
+done
+
 if [ -n "$CPU_OVERHEAD_TEMPLATE" ]; then
   CMD+=(
     --random_forrest_execution_time_predictor_config_cpu_overhead_kernel_only_input_file
@@ -377,7 +429,7 @@ echo " DECODE_FFN: ${DECODE_FFN_REPLICAS}x hpp2 TP16 (${HPP2_USABLE_MEMORY_MB} M
 echo " HPP2 link:  M2N IB ${HPP2_M2N_BANDWIDTH_GBPS} Gbps + PCIe 18 GB/s; allreduce=${HPP2_ALLREDUCE_LINK} (${HPP2_INTRA_NODE_BW_GBPS} Gbps intra, ${HPP2_NETWORK_BW_GBPS} Gbps network)"
 echo " KV link:    placement=${KV_PD_PLACEMENT} (${H200_TOTAL_CARDS} H200), lut=${KV_LUT_PATH:-none}, mode=${KV_LUT_PRICING_MODE}, extra_lat=${KV_EXTRA_LATENCY_MS} ms"
 echo " requests:   $NUM_REQUESTS, prefill=$PREFILL_TOKENS, decode=$DECODE_TOKENS; $ARRIVAL_DESCRIPTION"
-echo " weight stream: $WEIGHT_STREAM_LAYERS layer(s)"
+echo " weight stream: $WEIGHT_STREAM_LAYERS layer(s) (bw_mode=$WEIGHT_STREAM_BANDWIDTH_MODE, overlap=$WEIGHT_STREAM_OVERLAP_MODE, staging_buffers=$STAGING_BUFFERS)"
 echo " metrics:    $OUT_DIR/$RUN_ID"
 echo "========================================================="
 exec "${CMD[@]}"

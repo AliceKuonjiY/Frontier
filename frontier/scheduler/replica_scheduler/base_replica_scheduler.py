@@ -339,16 +339,20 @@ class BaseReplicaScheduler(ABC):
                 gpu_memory_utilization=planner_gpu_utilization,
                 non_kv_cache_overhead_bytes=planner_overhead_for_memory_estimation,
             )
-            memory_planner.validate_decode_ffn_sram_budget(decode_ffn_budget)
+            decode_ffn_activation_budget = (
+                memory_planner.validate_decode_ffn_activation_budget(decode_ffn_budget)
+            )
             self._activation_memory_capacity_bytes = max(
-                0, decode_ffn_budget.available_memory_bytes
+                0, decode_ffn_activation_budget.remaining_for_tokens_bytes
             )
             logger = get_cluster_logger(
                 __name__, self._cluster_type.name if self._cluster_type else None
             )
             logger.info(
                 format_decode_ffn_budget_log(
-                    decode_ffn_budget, sram_profile_contract
+                    decode_ffn_budget,
+                    sram_profile_contract,
+                    activation_budget=decode_ffn_activation_budget,
                 )
             )
 
