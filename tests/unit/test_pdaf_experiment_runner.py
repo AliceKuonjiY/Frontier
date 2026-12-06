@@ -646,12 +646,19 @@ def test_all_experiments_use_eight_cards_and_poisson() -> None:
     cfgs = runner.build_all_configs()
     assert cfgs
     for cfg in cfgs:
-        assert cfg.h200_total_cards == 8, cfg.name
-        assert cfg.hpp2_total_cards == 8, cfg.name
         assert cfg.arrival_pattern == "poisson", cfg.name
         assert cfg.qps == 250.0, cfg.name
+        if cfg.sys_arch == "pd-af-disaggregation":
+            assert cfg.h200_total_cards == 8, cfg.name
+            assert cfg.hpp2_total_cards == 8, cfg.name
+        else:
+            assert cfg.sys_arch == "co-location", cfg.name
+            assert cfg.hpp2_total_cards == 0, cfg.name
+            assert cfg.h200_total_cards in {8, 16}, cfg.name
         if cfg.stage == "poisson_long":
             assert cfg.num_req == 400, cfg.name
+        elif cfg.stage == "online_capacity":
+            assert cfg.num_req >= 2000, cfg.name
         else:
             assert cfg.num_req == 128, cfg.name
 
