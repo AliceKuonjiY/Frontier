@@ -5,7 +5,7 @@ import numpy as np
 from sklearn.base import BaseEstimator
 from sklearn.metrics import make_scorer
 
-from frontier.config import MetricsConfig, ClusterConfig, global_vars
+from frontier.config import MetricsConfig, ClusterConfig, get_quantization_manager, global_vars
 from frontier.types import ClusterType, CCBackendType, MeasurementType
 from frontier.execution_time_predictor.measurement_input_paths import (
     substitute_input_path,
@@ -59,6 +59,8 @@ class ExecutionTimePredictionModelManager(
         self._metrics_config = metrics_config
         self._cache_dir = metrics_config.cache_dir
         os.makedirs(self._cache_dir, exist_ok=True)
+        # Clear any stale timing provenance left over from an earlier run in the same process.
+        get_quantization_manager().clear_timing_sources()
         self._attention_tp_warning_cache: Set[str] = set()
         self._gdn_predictors: Dict[ClusterType, Any] = {}
 
@@ -89,11 +91,11 @@ class ExecutionTimePredictionModelManager(
         self._models_by_precision_device_event_by_contract = {}
         self._models_by_precision_kernel_only_by_contract = {}
         self._cpu_overhead_models = {}
-        # Role-local models that must not participate in the bare
-        # family:model_name merge (currently the DECODE_ATTN norm).
+        # Role-local / cluster-scoped models that must not leak across clusters.
         self._cluster_scoped_models: Dict[
             Tuple[str, ClusterType, str], BaseEstimator
         ] = {}
+        self._trained_models_by_signature: Dict[str, Dict[str, BaseEstimator]] = {}
 
         if self._all_dummy_mode:
             logger.info("ExecutionTimePredictionModelManager running in DUMMY mode")
@@ -395,11 +397,18 @@ class ExecutionTimePredictionModelManager(
             self._kernel_gap_input_file = self.get_training_file_paths(cluster_type)[
                 "kernel_gap_input_file"
             ]
+            override_gap_us = getattr(execution_time_predictor_config, "kernel_gap_us", None)
+            self._kernel_gap_source_desc = (
+                f"kernel_gap_us={override_gap_us}"
+                if override_gap_us is not None
+                else self._kernel_gap_input_file
+            )
             self._kernel_gap_ms = load_kernel_gap_ms(
                 execution_time_predictor_config,
                 self._kernel_gap_input_file,
                 replica_config,
                 sys_arch=global_vars.get_sys_arch(),
+                cluster_type=cluster_type,
             )
 
             for measurement_type in self._get_measurement_types_for_cluster(
@@ -427,6 +436,7 @@ class ExecutionTimePredictionModelManager(
                 logger.info(f"  - CPU Overhead: {cpu_overhead_file} {'OK' if os.path.exists(cpu_overhead_file) else 'MISSING'}")
 
                 family_models: Dict[str, BaseEstimator] = {}
+                cluster_scoped_family_models: Dict[str, BaseEstimator] = {}
 
                 if (
                     cluster_type
@@ -447,6 +457,7 @@ class ExecutionTimePredictionModelManager(
                         trained_model_signatures=trained_model_signatures,
                     )
                     family_models.update(attention_models)
+                    cluster_scoped_family_models.update(attention_models)
 
                 if cluster_type == ClusterType.DECODE_ATTN:
                     # DECODE_ATTN owns the post-attention norm but not the FFN
@@ -471,6 +482,7 @@ class ExecutionTimePredictionModelManager(
                         trained_model_signatures=trained_model_signatures,
                     )
                     family_models.update(ffn_models)
+                    cluster_scoped_family_models.update(ffn_models)
 
                 residual_models = self._train_residual_models_for_cluster(
                     cluster_type,
@@ -480,6 +492,12 @@ class ExecutionTimePredictionModelManager(
                     trained_model_signatures=trained_model_signatures,
                 )
                 family_models.update(residual_models)
+                cluster_scoped_family_models.update(residual_models)
+
+                for scoped_name, scoped_model in cluster_scoped_family_models.items():
+                    self._cluster_scoped_models[
+                        (family_name, cluster_type, scoped_name)
+                    ] = scoped_model
 
                 should_train_comm_models = self._should_train_communication_models(cluster_config)
                 if should_train_comm_models:

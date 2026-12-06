@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Tuple
 
 from frontier.config.execution_time_predictor_config import (
     BaseExecutionTimePredictorConfig,
+    normalize_sol_timing_bound,
+    validate_kernel_gap_us,
 )
 from frontier.config.replica_config import ReplicaConfig
 from frontier.types import ClusterType
@@ -286,6 +288,15 @@ class ClusterRoleConfigBuilder:
                     f"ClusterConfig.{override_field} must be > 0, got={override_value!r}"
                 )
             override_values[calibration_field] = override_value
+
+        for name, validator in (
+            ("kernel_gap_us", validate_kernel_gap_us),
+            ("sol_timing_bound", normalize_sol_timing_bound),
+        ):
+            override_field = f"{cluster_prefix}_execution_time_predictor_config_{name}"
+            value = getattr(self, override_field, None)
+            if value is not None:
+                override_values[name] = validator(value, field_name=f"ClusterConfig.{override_field}")
 
         if not override_values:
             return base_config

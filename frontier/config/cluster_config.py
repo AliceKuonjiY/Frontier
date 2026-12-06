@@ -1299,6 +1299,10 @@ class ClusterConfig(ClusterRoleConfigBuilder, ClusterTopologySummary):
             "mode_dependency": "pd-af-disaggregation",
         },
     )
+    decode_attn_execution_time_predictor_config_kernel_gap_us: Optional[float] = field(
+        default=None,
+        metadata={"help": "Override per-kernel device gap (us) for the decode attention cluster predictor.", "mode_dependency": "pd-af-disaggregation"},
+    )
 
     # DECODE_FFN cluster CC backend configuration (for pd-af-disaggregation mode)
     decode_ffn_cc_backend_config_type: Optional[str] = field(
@@ -1458,6 +1462,14 @@ class ClusterConfig(ClusterRoleConfigBuilder, ClusterTopologySummary):
             "help": "P2P destination participant index for decode FFN cluster CC backend (astra_sim_analytical mode).",
             "mode_dependency": "pd-af-disaggregation",
         },
+    )
+    decode_ffn_execution_time_predictor_config_kernel_gap_us: Optional[float] = field(
+        default=None,
+        metadata={"help": "Override per-kernel device gap (us) for the decode FFN cluster predictor.", "mode_dependency": "pd-af-disaggregation"},
+    )
+    decode_ffn_execution_time_predictor_config_sol_timing_bound: Optional[str] = field(
+        default=None,
+        metadata={"help": "Override SOL timing bound ('default', 'roofline', 'serial') for the decode FFN cluster predictor.", "mode_dependency": "pd-af-disaggregation"},
     )
 
     def __post_init__(self):

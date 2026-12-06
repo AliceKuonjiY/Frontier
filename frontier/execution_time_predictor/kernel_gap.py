@@ -19,23 +19,35 @@ from typing import Any, Callable, Iterator, Sequence
 
 import pandas as pd
 
+from frontier.config import global_vars
+from frontier.config.execution_time_predictor_config import validate_kernel_gap_us
 from frontier.profiling.kernel_gap.schema import (
     EXECUTION_MODE_COLUMN,
     EXECUTION_MODES,
     KERNEL_GAP_US_COLUMN,
     TENSOR_PARALLEL_COLUMN,
 )
-from frontier.types import MeasurementType
+from frontier.types import ClusterType, MeasurementType
 
 KERNEL_COUNT_STAT = "kernel_count"
 
 
+def kernel_gap_tensor_parallel_size(replica_config: Any, cluster_type: ClusterType | None = None) -> int:
+    if cluster_type == ClusterType.DECODE_FFN or getattr(replica_config, "cluster_prefix", None) == "decode_ffn":
+        return int(getattr(replica_config, "moe_tensor_parallel_size", getattr(replica_config, "attn_tensor_parallel_size", 1)))
+    return int(getattr(replica_config, "attn_tensor_parallel_size", 1))
+
+
 def kernel_count_column(target_column: str) -> str | None:
-    """The kernel-count column of an operator time column ``time_stats.<op>.<stat>``."""
+    """The kernel-count column paired with a time_stats.<op>.* or roofline.<op>.* target."""
     parts = target_column.split(".")
-    if len(parts) != 3 or parts[0] != "time_stats" or parts[2] == KERNEL_COUNT_STAT:
+    if len(parts) != 3 or not parts[1]:
         return None
-    return f"time_stats.{parts[1]}.{KERNEL_COUNT_STAT}"
+    if parts[0] == "time_stats" and parts[2] != KERNEL_COUNT_STAT:
+        return f"time_stats.{parts[1]}.{KERNEL_COUNT_STAT}"
+    if parts[0] == "roofline":
+        return f"time_stats.{parts[1]}.{KERNEL_COUNT_STAT}"
+    return None
 
 
 def read_kernel_gap_ms(path: str, tensor_parallel_size: int) -> dict[str, float]:
@@ -56,25 +68,99 @@ def read_kernel_gap_ms(path: str, tensor_parallel_size: int) -> dict[str, float]
     return gaps_ms
 
 
-def load_kernel_gap_ms(
-    config: Any, kernel_gap_input_file: str, replica_config: Any, *, sys_arch: str,
-) -> dict[str, float] | None:
-    """The kernel gap that prices kernel-only steps, or None when kernel_gap.csv is absent."""
-    if config.enable_dummy_mode or not os.path.exists(kernel_gap_input_file):
-        return None
-    # These paths price layers outside the per-layer kernel counting.
-    if sys_arch == "pd-af-disaggregation":
-        unsupported = "PD-AF"
-    elif replica_config.model_config.get_num_gdn_layers() > 0:
+def _check_kernel_gap_supported(
+    replica_config: Any, *, source_description: str,
+) -> None:
+    """Reject architectures whose layers run outside per-layer kernel counting."""
+    if replica_config.model_config.get_num_gdn_layers() > 0:
         unsupported = "GDN layers"
     elif replica_config.speculative_decoding_config.enabled:
         unsupported = "speculative decoding"
     else:
-        return read_kernel_gap_ms(kernel_gap_input_file, replica_config.attn_tensor_parallel_size)
+        return
     raise ValueError(
-        f"{kernel_gap_input_file} prices the gap before every kernel of a kernel-only step, "
-        f"which {unsupported} does not support; remove the file to price steps without it."
+        f"{source_description} prices the gap before every kernel of a kernel-only step, "
+        f"which {unsupported} does not support; remove the file or unset kernel_gap_us to price steps without it."
     )
+
+
+def load_kernel_gap_ms(
+    config: Any,
+    kernel_gap_input_file: str,
+    replica_config: Any,
+    *,
+    sys_arch: str,
+    cluster_type: ClusterType | None = None,
+) -> dict[str, float] | None:
+    """The kernel gap that prices kernel-only steps, or None when inactive."""
+    if config.enable_dummy_mode:
+        return None
+    # PD-AF PREFILL runs event tables only, never kernel-only steps.
+    if sys_arch == "pd-af-disaggregation" and cluster_type == ClusterType.PREFILL:
+        return None
+    override_us = getattr(config, "kernel_gap_us", None)
+    if override_us is not None:
+        gap_us = validate_kernel_gap_us(override_us)
+        _check_kernel_gap_supported(replica_config, source_description=f"kernel_gap_us={gap_us}")
+        return {mode: gap_us * 1e-3 for mode in EXECUTION_MODES}
+    if not kernel_gap_input_file or not os.path.exists(kernel_gap_input_file):
+        return None
+    _check_kernel_gap_supported(replica_config, source_description=kernel_gap_input_file)
+    return read_kernel_gap_ms(kernel_gap_input_file, kernel_gap_tensor_parallel_size(replica_config, cluster_type=cluster_type))
+
+
+def describe_kernel_gap_config(
+    config: Any,
+    replica_config: Any,
+    *,
+    sys_arch: str,
+    cluster_type: ClusterType | None = None,
+    kernel_gap_input_file: str = "",
+) -> dict[str, Any]:
+    """Summarize the active kernel-gap config for one cluster (for system_metrics.json)."""
+    tp_size = kernel_gap_tensor_parallel_size(replica_config, cluster_type=cluster_type)
+    pdaf_mode = (
+        ("cuda_graph" if global_vars.get_use_cuda_graph() else "eager")
+        if sys_arch == "pd-af-disaggregation"
+        and cluster_type in (ClusterType.DECODE_ATTN, ClusterType.DECODE_FFN)
+        else None
+    )
+    summary: dict[str, Any] = {
+        "enabled": False,
+        "source": "disabled",
+        "eager_us": None,
+        "cuda_graph_us": None,
+        "tensor_parallel_size": tp_size,
+        "input_file": None,
+        "active_execution_mode": None,
+    }
+    if getattr(config, "enable_dummy_mode", False):
+        return {**summary, "source": "dummy_ignored"}
+    if sys_arch == "pd-af-disaggregation" and cluster_type == ClusterType.PREFILL:
+        return summary
+    override_us = getattr(config, "kernel_gap_us", None)
+    if override_us is not None:
+        gap_us = validate_kernel_gap_us(override_us)
+        return {
+            **summary,
+            "enabled": True,
+            "source": "override_us",
+            "eager_us": gap_us,
+            "cuda_graph_us": gap_us,
+            "active_execution_mode": pdaf_mode,
+        }
+    if kernel_gap_input_file and os.path.exists(kernel_gap_input_file):
+        gaps_ms = read_kernel_gap_ms(kernel_gap_input_file, tp_size)
+        return {
+            **summary,
+            "enabled": True,
+            "source": "csv",
+            "eager_us": gaps_ms["eager"] * 1e3,
+            "cuda_graph_us": gaps_ms["cuda_graph"] * 1e3,
+            "input_file": kernel_gap_input_file,
+            "active_execution_mode": pdaf_mode,
+        }
+    return summary
 
 
 @dataclass
@@ -114,8 +200,13 @@ class KernelCountTraining:
             return model
         measured = rows.dropna(subset=[*feature_columns, target_column])
         if count_column not in measured or measured[count_column].isna().any():
+            source_desc = (
+                getattr(self, "_kernel_gap_source_desc", None)
+                or self._kernel_gap_input_file
+                or "kernel_gap_us override"
+            )
             raise ValueError(
-                f"{self._kernel_gap_input_file} prices the gap before every kernel of a "
+                f"{source_desc} prices the gap before every kernel of a "
                 f"kernel-only step, so every kernel-only row that trains {model_name} needs "
                 f"{count_column}."
             )
@@ -182,6 +273,17 @@ class KernelGapPricing:
         if self._kernel_count_scopes:
             self._kernel_count_scopes[-1].attention = kernel_count
 
+    def _kernel_gap_execution_mode(self) -> str:
+        """Select eager vs cuda_graph kernel-gap mode for the active kernel-only step."""
+        if global_vars.get_sys_arch() == "pd-af-disaggregation":
+            return "cuda_graph" if global_vars.get_use_cuda_graph() else "eager"
+        # An eager step's device stream runs eager launches; a graph step replays a CUDA graph.
+        return (
+            "eager"
+            if self._is_event_measurement_type(self._step_measurement_type)
+            else "cuda_graph"
+        )
+
     def _predict_layer_with_kernel_gap(self, predict_layer: Callable[..., Any], *args, **kwargs) -> Any:
         """Predict one layer; on a kernel-only step, add the gap before each of its kernels."""
         if self._kernel_gap_ms is None:
@@ -189,9 +291,6 @@ class KernelGapPricing:
         with self._counting_kernels() as counts:
             layer = predict_layer(*args, **kwargs)
         if self._active_measurement_type is MeasurementType.KERNEL_ONLY:
-            # An eager step's device stream runs eager launches; a graph step replays a CUDA graph.
-            execution_mode = (
-                "eager" if self._is_event_measurement_type(self._step_measurement_type) else "cuda_graph"
-            )
+            execution_mode = self._kernel_gap_execution_mode()
             layer.add_kernel_gap(self._kernel_gap_ms[execution_mode], counts.attention, counts.operators)
         return layer

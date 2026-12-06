@@ -2262,6 +2262,17 @@ class MetricsStore:
             "custom_operation_count": quant_manager.get_custom_operation_count(),
             "config_hash": quant_manager.get_config_hash(),
         }
+        from frontier.execution_time_predictor.timing_source import (
+            build_system_metrics_timing_provenance,
+        )
+
+        system_metrics.update(
+            build_system_metrics_timing_provenance(
+                self._cluster_configs,
+                quant_manager,
+                sys_arch=self._simulation_config.sys_arch,
+            )
+        )
 
         # 2. TTFT statistics (Time To First Token)
         ttft_data = self._request_metrics_time_distributions.get(
