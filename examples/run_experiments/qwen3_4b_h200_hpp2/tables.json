@@ -39,6 +39,14 @@
     "rows": 15,
     "sha256": "c4356ebc7231478934c8c5b6f2b248287084f24c72b6da6f3e4de04bd2eee904"
   },
+  "reference/pcie_rounds.csv": {
+    "rows": 5,
+    "sha256": "f3efdfacca7ee3d21c9fb86523ec18e0aa4b270bd572d424a8cf0977a848d75f"
+  },
+  "reference/pcie_sweep.csv": {
+    "rows": 4,
+    "sha256": "369b45df691a450d218cd009793dbf9fb639e5948e03e1e2bb9c298ea1ebf75e"
+  },
   "reference/pd_grouped.csv": {
     "rows": 3,
     "sha256": "41485192cf916a81dddbbbc4d59399790cf7ead2f33ba0bb8c89f9042939b2fe"
@@ -46,9 +54,5 @@
   "reference/pd_rounds.csv": {
     "rows": 15,
     "sha256": "f9c4d91f385b82c377faa399dee4ac8dcd995b5f2339b450fbd740b83b0dafb8"
-  },
-  "reference/sweep.csv": {
-    "rows": 3,
-    "sha256": "f01d54dc3304e545e5b2cdb20d00699de1d5db02092d8dcc6c4eb79d685ffff1"
   }
 }

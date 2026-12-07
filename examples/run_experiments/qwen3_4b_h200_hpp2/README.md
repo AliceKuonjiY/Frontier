@@ -1,13 +1,13 @@
 # Qwen3-4B 在 H200 与 HPP2 上的四项复现实验
 
-四项实验使用同一版 Qwen3-4B，评估纯 H200 服务的预测误差、用 HPP2 替换 Decode FFN 的收益，以及 DA↔DF 带宽对收益的影响。服务请求各含 512 个输入 token 和 64 个输出 token。引擎基线为 `fix/pdaf-kernel-gap-and-timing-source` 的 `a1afa39dabdf998c350cbf9119fdef9fafd493c1`。回放可在 CPU 上运行，输入和参考结果均在本目录。
+四项实验使用同一版 Qwen3-4B，评估纯 H200 服务的预测误差、用 HPP2 替换 Decode FFN 的收益，以及主机与 HPP2 之间的 PCIe 带宽对整机吞吐的影响。服务请求各含 512 个输入 token 和 64 个输出 token。引擎基线为 `fix/pdaf-kernel-gap-and-timing-source` 的 `a1afa39dabdf998c350cbf9119fdef9fafd493c1`。回放可在 CPU 上运行，输入和参考结果均在本目录。
 
 | 实验 | 对照与方法 | 可以得出的结论 |
 |---|---|---|
 | 1 · 8 卡 H200，PD 吞吐准确度 | 4 张做 Prefill，4 张做 Decode，两端各 2 个 TP2 副本。对 AI Lab 同一轮回放相对到达时间和实际 P/D 副本，使用 Frontier 的原生调度队列、算子预测与事件计时。 | B16、B32、B64 的五轮实测中位数为 2955.03、4652.24、6807.32 输出 token/s，预测为 2006.03、3382.06、4803.91。绝对相对误差分别为 32.11%、27.30%、29.43%。两个留出档均超过 5%。 |
 | 2 · 独立 Decode FFN | 8 张 H200 比较四种布局，各档取五轮中位数最高者。8 张双 die HPP2 作为 16 个 rank 做 TP16，用上游的算子、归约及权重搬运表计算同一工作量的耗时。 | T32 的 HPP2 预测吞吐高 93.58%，T256 高 15.88%。H200 一侧有真机确认轮，HPP2 一侧是估算。 |
 | 3 · 16 卡整机更换 FFN | 两种部署均保留 4 张 H200 做 Prefill、4 张 H200 做 Decode Attention（DA）。Decode FFN（DF）分别用 8 张 H200（2×TP4）或 8 张 HPP2（1×TP16）。逐轮输入相同，两边自行调度。 | 相对全 H200 部署，异构方案的五轮中位吞吐在 B16、B32、B64 分别变化 +0.58%、−1.59%、+2.05%。两边都是整机预测。 |
-| 4 · 通信带宽敏感性 | 固定实验 3 的 B32 第 1 轮，分别让两种部署使用每方向 9、18、36 GB/s。每档比较双边同带宽，另算 H200 固定在 18 GB/s 的对照。 | 当 HPP2 侧为 36 GB/s，相对 18 GB/s 的 H200 基线高 1.89%；若两边都用 36 GB/s，异构侧低 1.66%。这个结果描述单条轨迹及指定拓扑。 |
+| 4 · HPP2 端点 PCIe 带宽 | 回放实验 3 的 B32 第 1 轮。两套部署的 DA↔DF 跨机网络均固定为每方向 18 GB/s，只改变主机与 HPP2 之间的 PCIe 有效带宽。全 H200 运行一次作为共同对照。 | HPP2 的 PCIe 为 9、18、24、36 GB/s 时，异构整机相对全 H200 的预测吞吐分别为 −16.54%、−1.60%、+2.80%、+7.78%。24 GB/s 是这条轨迹的四个测试档位中首个高于对照的档位。 |
 
 ### 如何理解这些数
 
@@ -17,11 +17,17 @@ B16、B32、B64 是一次突发有 16、32、64 个服务请求。T32 是一次�
 
 实验 2 的工作量为全局 token 数 × 36 层 × 20 次权重循环，单位为 token-layer/s。HPP2 的计算按表中的 SOL 估算，TP16 归约采用 266 GB/s 的 die-to-die 场景，串行权重流式带宽为 18 GB/s。在设定的每 die 160 MiB 可用空间及单缓冲下，T8 至 T128 每次 36 层循环流入 2 层，T256 流入 3 层。代码先计算 36 层算子与归约总时间再加该循环的权重传输时间。20 次同样循环的倍率在吞吐的分子与分母中相消。
 
-实验 3、4 复用上游 `examples/run_experiments/run_pdaf_experiments.py` 生成命令。原生 PD-AF 在 P 交接时登记首 token，其余 63 个经过 DA/DF。两边有相同的 DA↔DF 有效带宽和零固定链路延迟（实验 3 为每方向 18 GB/s），累加的设备端时间则随部署而变。H200 DF 使用 RDMA 配置；HPP2 DF 的 HostBounce 配置还计入 HPP2 端点的双向 PCIe 搬运和权重流式加载。服务还包含 Prefill、Attention、等待与排队。这解释了独立 FFN 的加速为何不会按相同比例反映在整机吞吐上。HPP2 尚缺对应的整机真机对照。
+实验 3、4 复用上游 `examples/run_experiments/run_pdaf_experiments.py` 生成命令。原生 PD-AF 在 P 交接时登记首 token，其余 63 个经过 DA/DF。两套部署的 DA↔DF 跨机有效带宽均为每方向 18 GB/s，固定链路延迟为零。H200 DF 使用 RDMA 配置。HPP2 DF 的 HostBounce 配置还计入端点激活的 PCIe 往返和权重流式加载。实验 4 按每档 PCIe 带宽重算这两项耗时，再由 Frontier 重新调度整轮请求。36 GB/s 超过模型所设 PCIe Gen5 ×8 单链路约 31.5 GB/s 的单向理论上限，代表链路升级情景。HPP2 各档整机收益均待真机验证。
 
 ## 在仓库根目录运行
 
-从包含本目录的分支或提交克隆 Frontier。复现实验时，可用 `git rev-parse HEAD` 记录包含引擎和示例的完整版本号。以下命令均从 Frontier 仓库根目录运行。
+首次复现时可直接克隆实验分支。若收到的是固定提交的 GitHub 链接，可在克隆后运行 `git switch --detach <链接中的提交号>`，锁定同一份引擎、示例和数据。后续命令均从 Frontier 仓库根目录运行。
+
+```sh
+git clone --branch fix/pdaf-kernel-gap-and-timing-source https://github.com/AliceKuonjiY/Frontier.git
+cd Frontier
+git rev-parse HEAD
+```
 
 先准备与历史运行匹配的 Python 与数值库。Windows 和 Linux 均可使用下面的 Conda 命令。
 
@@ -34,7 +40,7 @@ python -m pip install -e .
 
 ### 先验证数据和独立 FFN
 
-以下 PowerShell 命令先校验 13 张输入及参考表的 SHA-256 与行数，然后计算独立 FFN 的 6 档结果。这一步只用 Python 标准库和仓库中的 profiling 表。Linux / macOS 的 Bash 首行改为 `e=examples/run_experiments/qwen3_4b_h200_hpp2`，其余命令相同。
+以下 PowerShell 命令先校验 14 张输入及参考表的 SHA-256 与行数，然后计算独立 FFN 的 6 档结果。这一步只用 Python 标准库和仓库中的 profiling 表。Linux / macOS 的 Bash 首行改为 `e=examples/run_experiments/qwen3_4b_h200_hpp2`，其余命令相同。
 
 ```powershell
 $e = "examples/run_experiments/qwen3_4b_h200_hpp2"
@@ -73,13 +79,15 @@ python "$e/verify.py" pair --partial --output "$e/runs/pair-one"
 | 实验 1 的 CLI、实测路由与分组 | [原生 PD 配置](pd/config.json)、[PD 回放](pd/run_pd.py)、[逐轮结果](reference/pd_rounds.csv)、[分组结果](reference/pd_grouped.csv) |
 | 实验 2 的硬件假设、算子求和与六档收益 | [FFN 计算](ffn/run.py)、[六档结果](reference/ffn.csv) |
 | 实验 3 的 DF 硬件、TP、流式加载与链路 | [两种部署的配置](pdaf/config.py)、[实验入口](pdaf/run.py)、[逐轮配对](reference/pair_rounds.csv)、[五轮中位数](reference/pair_grouped.csv) |
-| 实验 4 的链路带宽和比较分母 | [带宽实验入口](pdaf/run.py)、[两套对照](reference/sweep.csv) |
+| 实验 4 的 PCIe 带宽和全 H200 对照 | [运行与计时说明](pdaf/README.md)、[四档预测吞吐](reference/pcie_sweep.csv)、[五次运行明细](reference/pcie_rounds.csv) |
 | 在另一份源码目录执行 | 各实验入口的 `--repo <Frontier根目录>`、`--data <输入目录>`、`--output <新目录>` |
 
 复现校验读取 `reference/` 中的历史输出并按实验键对齐轮次或负载，默认要求完整覆盖，数值用相对和绝对容差 `1e-6` 验证。表中“预测准确度”的 5% 是模型相对真机的验收线，与复现校验的浮点容差用途不同。实验 1 取五轮预测中位数与五轮实测中位数，绝对相对误差为两者差值的绝对值除以实测中位数。实验 3 的变化百分比用两边各自的五轮中位数计算。改动硬件、带宽、轨迹或依赖后，请将结果保存到新目录并保留有效配置，便于和这份基线对照。
 
-### 在 `a1afa39` 上的复核
+### 参考结果与复核
 
 - 纯 H200 PD 从空缓存开始，首轮用算子表训练 45 个模型。全部 15 轮的预测吞吐与参考值一致。560 个请求的到达时间、P/D 副本、D 首 token 及各 64 个输出均通过核验。
 - 从本目录的 120 条 H200 实测和基线提交中的 HPP2 表独立重算 FFN，六档结果与参考表一致。
-- 16 卡整机从空缓存启动，两种部署各完成 15 轮。带宽实验沿用本次训练的模型，将 B32-R01 在两种部署、三个带宽档位各运行一次。两种部署在 18 GB/s 下得到 7033.224、6920.661 输出 token/s，异构侧在 36 GB/s 下得到 7166.441 输出 token/s。分组表和逐轮表由这些运行记录生成。
+- 16 卡整机从空缓存启动，两种部署各完成 15 轮。分组表与逐轮表来自这些运行记录。
+- PCIe 扫描的参考数据来自引擎 `9c7c089` 上的五次回放。每次均完成 32 个请求、输出 2048 个 token，DA↔DF 每方向传输 371589120 字节。在 18 GB/s 基线下，全 H200 为 7033.22 输出 token/s，异构为 6920.66 输出 token/s，与实验 3 同一轮一致。
+- 在本分支的 `a1afa39` 引擎基线上，从空预测缓存执行 `pdaf/run.py sweep` 后，四档汇总和五条运行明细的 CSV 均与上述参考文件逐字节一致。
