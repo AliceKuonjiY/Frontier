@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import os
 import sys
 from pathlib import Path
@@ -17,12 +18,15 @@ from examples.run_experiments.event_dag_sweep import (
     REPO_ROOT,
     _apply_reference_args,
     _case_reference_args,
+    _combined_fingerprint,
     _compressed_is_stale,
     _reference_command,
     _run_reference_record,
     _select_reference_cases,
     _fingerprint_matches,
     _format_error_ms,
+    _load_cases,
+    _safe_name,
     _within_tolerance,
     _write_sweep_html_if_available,
     compare_case_to_reference,
@@ -517,6 +521,7 @@ def test_run_reference_record_writes_command_log(tmp_path, monkeypatch) -> None:
         ["--simulation_mode", "offline"],
         dag_path,
         log_path,
+        "abc123",
     )
 
     assert returncode == 0
@@ -526,7 +531,12 @@ def test_run_reference_record_writes_command_log(tmp_path, monkeypatch) -> None:
         "frontier.analysis.event_dag",
         "record",
     ]
-    assert captured["command"][4:6] == ["--graph", str(dag_path)]
+    assert captured["command"][4:8] == [
+        "--graph",
+        str(dag_path),
+        "--fingerprint",
+        "abc123",
+    ]
     assert captured["command"][-3:] == [
         "--",
         "--simulation_mode",
@@ -599,3 +609,54 @@ def test_within_tolerance_rejects_missing_completion_error() -> None:
     }
 
     assert _within_tolerance(comparison, 1e-3) is False
+
+
+def test_safe_name_cannot_escape_the_reference_directory() -> None:
+    assert _safe_name("..") == "case"
+    assert _safe_name("../x") == "x"
+    assert _safe_name("a/b") == "a_b"
+    assert _safe_name("m2n+20us") == "m2n_20us"
+
+
+def test_reference_case_name_collisions_are_rejected() -> None:
+    args = _reference_frontier_args()
+    cases = [
+        {
+            "name": "m2n+20us",
+            "add_edge_ms": {M2N_EDGE: 0.02},
+        },
+        {
+            "name": "m2n 20us",
+            "add_edge_ms": {M2N_EDGE: 0.02},
+        },
+    ]
+
+    with pytest.raises(SystemExit, match="collide"):
+        _select_reference_cases(cases, None, args)
+
+
+def test_duplicate_sweep_case_names_are_rejected(tmp_path) -> None:
+    path = tmp_path / "cases.json"
+    path.write_text(
+        json.dumps(
+            {
+                "cases": [
+                    {"name": "same", "scale_all": 1.0},
+                    {"name": "same", "scale_all": 1.01},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(SystemExit, match="duplicate case names"):
+        _load_cases(path)
+
+
+def test_combined_fingerprint_tracks_args_source_and_data() -> None:
+    base = _combined_fingerprint("args", "source", "data")
+
+    assert base == _combined_fingerprint("args", "source", "data")
+    assert base != _combined_fingerprint("args2", "source", "data")
+    assert base != _combined_fingerprint("args", "source2", "data")
+    assert base != _combined_fingerprint("args", "source", "data2")

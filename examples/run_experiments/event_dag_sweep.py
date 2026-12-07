@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import subprocess
@@ -50,8 +51,11 @@ from frontier.analysis.event_dag import (  # noqa: E402
     write_sweep_pareto_html,
 )
 from examples.run_experiments.run_pdaf_experiments import (  # noqa: E402
+    REQUIRED_DATA,
     build_all_configs,
     build_command,
+    current_source,
+    source_fingerprint,
 )
 
 
@@ -116,8 +120,10 @@ def _safe_name(name: str) -> str:
     cleaned = "".join(
         character if character.isalnum() or character in "._-" else "_"
         for character in str(name)
-    )
-    return cleaned or "case"
+    ).strip("._-")
+    if not cleaned or cleaned in {".", ".."}:
+        return "case"
+    return cleaned
 
 
 def _compressed_is_stale(
@@ -140,6 +146,43 @@ def _fingerprint_matches(
     expected: str,
 ) -> bool:
     return metadata.get("simulation_fingerprint") == expected
+
+
+def _profiling_data_fingerprint(root: Path) -> str:
+    digest = hashlib.sha256()
+    for relative in sorted(REQUIRED_DATA):
+        path = root / relative
+        digest.update(relative.encode("utf-8"))
+        digest.update(b"\0")
+        if not path.exists():
+            digest.update(b"missing")
+            continue
+        digest.update(str(path.stat().st_size).encode("ascii"))
+        digest.update(b"\0")
+        with path.open("rb") as handle:
+            while True:
+                chunk = handle.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _combined_fingerprint(
+    args_fingerprint: str,
+    source_identity: str,
+    data_identity: str,
+) -> str:
+    payload = json.dumps(
+        {
+            "args": args_fingerprint,
+            "source": source_identity,
+            "data": data_identity,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _option_value(args: Sequence[str], flag: str) -> str | None:
@@ -281,6 +324,20 @@ def _case_reference_args(
     return None
 
 
+def _ensure_unique_reference_dirs(
+    selected: Sequence[tuple[str, Mapping[str, Any]]],
+) -> None:
+    seen: dict[str, str] = {}
+    for name, _case in selected:
+        safe = _safe_name(name)
+        if safe in seen:
+            raise SystemExit(
+                "reference case names collide after path sanitization: "
+                f"{seen[safe]!r} and {name!r} -> {safe!r}"
+            )
+        seen[safe] = name
+
+
 def _select_reference_cases(
     cases: Sequence[Mapping[str, Any]],
     requested_names: str | None,
@@ -316,6 +373,7 @@ def _select_reference_cases(
                 f"{unsupported}. Add a non-empty 'reference_args' list to the "
                 "case so a full simulation can be rerun."
             )
+        _ensure_unique_reference_dirs(selected)
         return selected, []
 
     selected = []
@@ -325,6 +383,7 @@ def _select_reference_cases(
             skipped.append(name)
         else:
             selected.append((name, case))
+    _ensure_unique_reference_dirs(selected)
     return selected, skipped
 
 
@@ -348,6 +407,7 @@ def _run_reference_record(
     frontier_args: Sequence[str],
     dag_path: Path,
     log_path: Path,
+    fingerprint: str,
 ) -> int:
     command = [
         sys.executable,
@@ -356,6 +416,8 @@ def _run_reference_record(
         "record",
         "--graph",
         str(dag_path),
+        "--fingerprint",
+        fingerprint,
         "--",
         *frontier_args,
     ]
@@ -441,6 +503,8 @@ def _within_tolerance(
         and request_ok
         and completion_ok
         and end_ok
+        and not comparison.get("replay_resource_order_conflict")
+        and not comparison.get("replay_truncation_invalid")
     )
 
 
@@ -495,6 +559,15 @@ def reference_validation_row(result: Mapping[str, Any]) -> dict[str, Any]:
         ),
         "simulation_end_error_ms": comparison.get("simulation_end_error_ms"),
         "order_changed": comparison.get("order_changed"),
+        "replay_resource_order_conflict": comparison.get(
+            "replay_resource_order_conflict"
+        ),
+        "replay_truncation_invalid": comparison.get(
+            "replay_truncation_invalid"
+        ),
+        "replay_truncation_reason": comparison.get(
+            "replay_truncation_reason"
+        ),
         "reference_graph": result.get("reference_graph"),
         "error": result.get("error"),
     }
@@ -533,6 +606,9 @@ def write_reference_validation_csv(
         "requests_extra_in_reference_count",
         "simulation_end_error_ms",
         "order_changed",
+        "replay_resource_order_conflict",
+        "replay_truncation_invalid",
+        "replay_truncation_reason",
         "reference_graph",
         "error",
     ]
@@ -566,7 +642,14 @@ def _load_cases(path: Path | None) -> list[dict[str, Any]]:
         payload = payload.get("cases")
     if not isinstance(payload, list) or not payload:
         raise SystemExit("--cases-file must contain a non-empty list or {'cases': [...]}")
-    return [dict(case) for case in payload]
+    cases = [dict(case) for case in payload]
+    names = [_case_name(case, index) for index, case in enumerate(cases)]
+    if len(set(names)) != len(names):
+        duplicates = sorted(
+            name for name in set(names) if names.count(name) > 1
+        )
+        raise SystemExit(f"duplicate case names in --cases-file: {duplicates}")
+    return cases
 
 
 def main() -> int:
@@ -657,7 +740,15 @@ def main() -> int:
                 str(args.dummy_execution_time_ms),
             ]
         )
-    baseline_fingerprint = simulation_fingerprint(frontier_args)
+    source_identity = source_fingerprint(
+        current_source(exclude_paths=[output_dir])
+    )
+    data_identity = _profiling_data_fingerprint(REPO_ROOT)
+    baseline_fingerprint = _combined_fingerprint(
+        simulation_fingerprint(frontier_args),
+        source_identity,
+        data_identity,
+    )
     cases = _load_cases(args.cases_file)
 
     reference_cases: list[tuple[str, Mapping[str, Any]]] = []
@@ -854,8 +945,10 @@ def main() -> int:
                     reference_dir,
                     f"{experiment.name}__ref__{_safe_name(name)}",
                 )
-                expected_reference_fingerprint = simulation_fingerprint(
-                    reference_command_args
+                expected_reference_fingerprint = _combined_fingerprint(
+                    simulation_fingerprint(reference_command_args),
+                    source_identity,
+                    data_identity,
                 )
                 reference = None
                 if args.reuse_reference and reference_dag_path.exists():
@@ -884,6 +977,7 @@ def main() -> int:
                         reference_command_args,
                         reference_dag_path,
                         log_path,
+                        expected_reference_fingerprint,
                     )
                     if returncode != 0:
                         raise RuntimeError(

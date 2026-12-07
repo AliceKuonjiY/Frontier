@@ -233,6 +233,7 @@ python -m frontier.analysis.event_dag record \
 | --------------------- | ---- | ---------------------------------- |
 | `--graph PATH`        | 是   | 输出 EventDAG JSON                 |
 | `--no-resource-edges` | 否   | 禁用资源边，只保留因果边           |
+| `--fingerprint VALUE` | 否   | 写入复用指纹；Qwen harness 使用    |
 | `--`                  | 建议 | 分隔 recorder 参数和 Frontier 参数 |
 
 ### 4.3 如何得到 Frontier 参数
@@ -322,7 +323,8 @@ python -m frontier.analysis.event_dag record \
   "request_arrivals": {"0": 0.0},
   "request_completions": {"0": 1.2},
   "request_completion_events": {"0": 14},
-  "unhandled_event_ids": []
+  "unhandled_event_ids": [],
+  "dispatch_order": [1, 2, 3, 4]
 }
 ```
 
@@ -339,6 +341,7 @@ python -m frontier.analysis.event_dag record \
 | `request_completions`       | 每个请求的完成时间；未完成可能为 `null`      |
 | `request_completion_events` | 请求 -> 实际应用完成状态的事件 id            |
 | `unhandled_event_ids`       | 已入队但未处理的事件 id；不计入 replay 结束时间 |
+| `dispatch_order`            | 实际处理事件的顺序；用于精确检测换序         |
 
 `request_completion_events` 用于 vLLM DP sync：
 
@@ -668,10 +671,9 @@ ValueError: EventDAG baseline replay mismatch ...
 
 replay 会比较 baseline 和 replay 的节点顺序：
 
-```python
-before = sorted(nodes, key=(round(time, 9), id))
-after  = sorted(nodes, key=(round(time, 9), id))
-```
+- baseline 使用录制时实际出队顺序 `dispatch_order`；
+- replay 使用精确的 `(event_time, id)`，不再按纳秒取整；
+- 因此亚纳秒级的换序也能被发现。
 
 如果不同：
 
@@ -704,6 +706,8 @@ after  = sorted(nodes, key=(round(time, 9), id))
   "first_order_change": null,
   "resource_order_conflict": false,
   "first_resource_order_change": null,
+  "truncation_invalid": false,
+  "truncation_reason": null,
   "baseline_valid": true,
   "request_completions": {"0": 1.1},
   "request_e2e": {"0": 1.1},
@@ -721,6 +725,8 @@ after  = sorted(nodes, key=(round(time, 9), id))
 | `first_order_change`          | 完整重放顺序的第一个变化                  |
 | `resource_order_conflict`     | 因果就绪顺序是否与资源顺序冲突            |
 | `first_resource_order_change` | 资源顺序冲突的第一个位置                  |
+| `truncation_invalid`          | 重放是否跨越录制时的 time limit           |
+| `truncation_reason`           | 截断失效原因                              |
 | `baseline_valid`              | 是否执行并通过 baseline 自检              |
 
 `baseline_valid` 只在真正执行了 baseline 自检时为 true；使用
@@ -839,6 +845,9 @@ python -m frontier.analysis.event_dag compare \
 | `reference_simulation_end_time`           | reference 的结束时间                        |
 | `simulation_end_error_ms`                 | replay - reference，单位 ms                 |
 | `order_changed`                           | replay 中事件顺序是否变化                   |
+| `replay_resource_order_conflict`          | replay 是否检测到资源序冲突                 |
+| `replay_truncation_invalid`               | replay 是否跨越录制时的 time limit          |
+| `replay_truncation_reason`                | 截断失效原因                                |
 
 ### 7.5 如何解读
 
@@ -858,6 +867,10 @@ simulation_end_error_ms ≈ 0
 如果 `resource_order_conflict=true`，说明忽略 resource 边后的因果顺序已经与原
 资源顺序不同。即使完整的 resource 约束把子事件推迟、最终 id 排序看起来没变，
 也应该用完整仿真复核。
+
+如果 `truncation_invalid=true`，说明重放后事件跨越了录制时的 `time_limit`，
+或者原本在队列中的事件会在新时长下被处理。此时完成时间可能被置空，结果需要
+完整仿真验证。
 
 #### 情况 B：id 不对齐，但类型计数一致，请求/结束误差很小
 
@@ -1035,7 +1048,11 @@ python -m frontier.analysis.event_dag sweep \
       "request_completions": {"0": 1.1},
       "request_e2e": {"0": 1.1},
       "order_changed": false,
-      "first_order_change": null
+      "first_order_change": null,
+      "resource_order_conflict": false,
+      "first_resource_order_change": null,
+      "truncation_invalid": false,
+      "truncation_reason": null
     }
   ],
   "table": [
@@ -1046,6 +1063,9 @@ python -m frontier.analysis.event_dag sweep \
       "mean_request_e2e": 1.1,
       "max_request_e2e": 1.1,
       "order_changed": false,
+      "resource_order_conflict": false,
+      "truncation_invalid": false,
+      "truncation_reason": null,
       "error": null
     }
   ]
@@ -1067,14 +1087,18 @@ python -m frontier.analysis.event_dag sweep \
 列：
 
 ```text
-name,status,simulation_end_time,mean_request_e2e,max_request_e2e,order_changed,error
+name,status,simulation_end_time,mean_request_e2e,max_request_e2e,
+order_changed,resource_order_conflict,truncation_invalid,truncation_reason,error
 ```
 
 说明：
 
-- `simulation_end_time`：最大事件时间；
+- `simulation_end_time`：已处理事件的最大时间；
 - `mean_request_e2e`：所有已完成请求 E2E 的均值；
 - `max_request_e2e`：最大请求 E2E；
+- `order_changed`：是否检测到完整顺序或资源顺序变化；
+- `resource_order_conflict`：是否检测到资源边掩盖换序；
+- `truncation_invalid`：是否跨越录制时的 time limit；
 - 失败 case 的这些数值为空。
 
 ### 8.6 Pareto HTML
@@ -1084,6 +1108,8 @@ name,status,simulation_end_time,mean_request_e2e,max_request_e2e,order_changed,e
 - x 轴：`simulation_end_time`，越低越好；
 - y 轴：`mean_request_e2e`，越低越好；
 - 非支配点会连成 Pareto frontier；
+- `order_changed=true`、`resource_order_conflict=true` 或
+  `truncation_invalid=true` 的 case 不参与 frontier 计算，会用叉号标出；
 - 失败 case 不参与绘图。
 
 要求：
@@ -1183,6 +1209,8 @@ python -m examples.run_experiments.event_dag_sweep \
 
 - baseline DAG 的 `metadata.simulation_fingerprint` 必须与当前 Frontier 参数一致；
 - reference DAG 的指纹还必须包含最终应用的 `reference_args`；
+- 指纹同时包含源码身份（commit / dirty diff / untracked hash）和
+  `REQUIRED_DATA` 中 profiling 输入的内容哈希；
 - 指纹不一致或旧文件没有指纹时，harness 会重新录制，而不是复用旧负载；
 - 输出路径、run id、log level 不参与指纹。
 
@@ -1417,7 +1445,8 @@ common_request_count,common_completed_request_count,baseline_request_count,
 reference_request_count,baseline_completed_request_count,
 reference_completed_request_count,request_completion_status_mismatch_count,
 requests_missing_in_reference_count,requests_extra_in_reference_count,
-simulation_end_error_ms,order_changed,reference_graph,error
+simulation_end_error_ms,order_changed,replay_resource_order_conflict,
+replay_truncation_invalid,replay_truncation_reason,reference_graph,error
 ```
 
 `within_tolerance` 判定：
@@ -1440,7 +1469,9 @@ simulation_end_error_ms,order_changed,reference_graph,error
    `request_ids_extra_in_reference` 必须为空；
 5. `request_completion_status_mismatch_count == 0`；
 6. `max_request_completion_error_ms` 必须存在且 `<= tolerance`；
-7. `|simulation_end_error_ms| <= tolerance`。
+7. `|simulation_end_error_ms| <= tolerance`；
+8. `replay_resource_order_conflict` 必须为 false；
+9. `replay_truncation_invalid` 必须为 false。
 
 只要 reference 只完成了一部分请求，上述条件就会失败，不会因为少数公共请求
 误差很小而误判通过。
@@ -1762,7 +1793,8 @@ overrides = duration_overrides_from_case({
   "request_arrivals": {"0": 0.0},
   "request_completions": {"0": 1.2},
   "request_completion_events": {"0": 1},
-  "unhandled_event_ids": []
+  "unhandled_event_ids": [],
+  "dispatch_order": [1]
 }
 ```
 
@@ -1806,6 +1838,7 @@ overrides = duration_overrides_from_case({
   "request_completions": {"0": 1.2},
   "request_completion_events": {"0": 10},
   "unhandled_event_ids": [],
+  "dispatch_order": [10, 11],
   "original_node_count": 2,
   "original_edge_count": 1
 }
@@ -1822,6 +1855,8 @@ overrides = duration_overrides_from_case({
   "first_order_change": null,
   "resource_order_conflict": false,
   "first_resource_order_change": null,
+  "truncation_invalid": false,
+  "truncation_reason": null,
   "baseline_valid": true,
   "request_completions": {"0": 1.1},
   "request_e2e": {"0": 1.1},
@@ -1853,7 +1888,8 @@ common_request_count,common_completed_request_count,baseline_request_count,
 reference_request_count,baseline_completed_request_count,
 reference_completed_request_count,request_completion_status_mismatch_count,
 requests_missing_in_reference_count,requests_extra_in_reference_count,
-simulation_end_error_ms,order_changed,reference_graph,error
+simulation_end_error_ms,order_changed,replay_resource_order_conflict,
+replay_truncation_invalid,replay_truncation_reason,reference_graph,error
 ```
 
 ---
@@ -2238,13 +2274,21 @@ pip install plotly
 ### Q18: 修改 `--dummy-execution-time-ms` 后还能 `--reuse-graph` 吗？
 
 不能继续复用旧图。harness 会在 DAG 的 `metadata.simulation_fingerprint` 中
-保存仿真参数指纹；参数变化后指纹不一致，会自动重新录制 baseline/reference。
-旧版本录制的 DAG 没有指纹，也会被重新录制。
+保存仿真参数、源码状态和 profiling 数据指纹；参数、代码或 profiling 输入
+变化后指纹不一致，会自动重新录制 baseline/reference。旧版本录制的 DAG 没有
+指纹，也会被重新录制。
 
 ### Q19: `baseline_valid=false` 是什么意思？
 
 表示本次 replay 没有执行 baseline 自检（使用了 `--no-validate-baseline`），
 而不是“自检失败”。如果自检失败，命令会直接抛出 `baseline replay mismatch`。
+
+### Q20: case 名称重复或包含特殊字符怎么办？
+
+- 原始 case 名称重复会被拒绝；
+- reference 目录名会经过 sanitize，`.`、`..`、路径分隔符不会造成路径穿越；
+- 两个不同名称如果 sanitize 后相同（例如 `m2n+20us` 和 `m2n 20us`），
+  reference 验证会报冲突并拒绝执行。
 
 ---
 

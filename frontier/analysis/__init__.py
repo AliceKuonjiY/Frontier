@@ -17,6 +17,7 @@ __all__ = [
     "ReplayResult",
     "compress_event_dag",
     "duration_overrides_from_case",
+    "pareto_eligible_rows",
     "pareto_frontier",
     "record_simulation",
     "replay_compressed_event_dag",

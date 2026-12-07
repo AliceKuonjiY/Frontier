@@ -239,6 +239,7 @@ class EventDAG:
     request_completions: Dict[int, Optional[float]] = field(default_factory=dict)
     request_completion_events: Dict[int, int] = field(default_factory=dict)
     unhandled_event_ids: List[int] = field(default_factory=list)
+    dispatch_order: List[int] = field(default_factory=list)
     schema_version: int = SCHEMA_VERSION
 
     def validate(self) -> None:
@@ -262,7 +263,7 @@ class EventDAG:
                 raise ValueError(
                     f"EventDAG edge {edge.parent}->{edge.child} has non-finite delay"
                 )
-            if edge.kind not in {"causal", "resource"}:
+            if edge.kind not in {"causal", "resource", "anchor"}:
                 raise ValueError(
                     f"EventDAG edge {edge.parent}->{edge.child} has unknown kind "
                     f"{edge.kind!r}"
@@ -270,6 +271,20 @@ class EventDAG:
         for root in self.roots:
             if root not in self.nodes:
                 raise ValueError(f"EventDAG root references a missing node: {root}")
+        dispatched = set()
+        for raw_node_id in self.dispatch_order:
+            node_id = int(raw_node_id)
+            if node_id not in self.nodes:
+                raise ValueError(
+                    "EventDAG dispatch_order references a missing node: "
+                    f"{node_id}"
+                )
+            if node_id in dispatched:
+                raise ValueError(
+                    "EventDAG dispatch_order contains duplicate node "
+                    f"{node_id}"
+                )
+            dispatched.add(node_id)
         unhandled = set()
         for raw_node_id in self.unhandled_event_ids:
             node_id = int(raw_node_id)
@@ -281,6 +296,11 @@ class EventDAG:
             if node_id in unhandled:
                 raise ValueError(
                     f"EventDAG unhandled_event_ids contains duplicate node {node_id}"
+                )
+            if node_id in dispatched:
+                raise ValueError(
+                    "EventDAG node appears in both dispatch_order and "
+                    f"unhandled_event_ids: {node_id}"
                 )
             unhandled.add(node_id)
         for request_id, raw_event_id in self.request_completion_events.items():
@@ -356,6 +376,7 @@ class EventDAG:
                 for key, value in sorted(self.request_completion_events.items())
             },
             "unhandled_event_ids": sorted(int(value) for value in self.unhandled_event_ids),
+            "dispatch_order": [int(value) for value in self.dispatch_order],
         }
 
     def save(self, path: str | Path) -> None:
@@ -369,7 +390,11 @@ class EventDAG:
     @classmethod
     def load(cls, path: str | Path) -> "EventDAG":
         payload = json.loads(Path(path).read_text(encoding="utf-8"))
-        if not isinstance(payload, dict):
+        return cls.from_dict(payload)
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> "EventDAG":
+        if not isinstance(payload, Mapping):
             raise ValueError("EventDAG file must contain a JSON object")
         if payload.get("format") == "frontier.event_dag.compressed":
             from frontier.analysis.event_dag_motifs import CompressedEventDAG
@@ -419,6 +444,9 @@ class EventDAG:
             unhandled_event_ids=[
                 int(value) for value in payload.get("unhandled_event_ids", [])
             ],
+            dispatch_order=[
+                int(value) for value in payload.get("dispatch_order", [])
+            ],
             schema_version=int(payload.get("schema_version", SCHEMA_VERSION)),
         )
         dag.validate()
@@ -442,7 +470,7 @@ class EventDAGRecorder:
         self._record_resource_edges = bool(record_resource_edges)
         self._last_event_by_resource: Dict[Tuple[Any, ...], int] = {}
         self._completion_events: Dict[int, int] = {}
-        self._unhandled_event_ids: set[int] = set()
+        self._dispatch_order: List[int] = []
         self._simulator: Any = None
         self._current_event_id: Optional[int] = None
         self.metadata: Dict[str, Any] = dict(metadata or {})
@@ -505,23 +533,17 @@ class EventDAGRecorder:
         for _priority, event in event_queue:
             self._record_node(event)
             event_id = int(event.id)
-            self._unhandled_event_ids.add(event_id)
             if event_id not in self._roots:
                 self._roots.append(event_id)
 
     def record_event(self, event: Any, children: Optional[Sequence[Any]]) -> None:
         event_id = int(event.id)
         details = self._record_node(event, refresh_details=True)
-        self._unhandled_event_ids.discard(event_id)
+        self._dispatch_order.append(event_id)
         self._record_resource_edge(event, details=details)
         for child in children or ():
             self._record_node(child)
             child_id = int(child.id)
-            # Every event returned by a handler is queued, not handled yet.
-            # A time-limit or checkpoint stop can leave it in the queue; keep
-            # it out of replay's handled order and end time until record_event
-            # sees the actual handler dispatch.
-            self._unhandled_event_ids.add(child_id)
             key = (event_id, child_id)
             if key in self._edge_keys:
                 continue
@@ -556,7 +578,6 @@ class EventDAGRecorder:
         for child in promoted_events:
             self._record_node(child)
             child_id = int(child.id)
-            self._unhandled_event_ids.add(child_id)
             if parent_id is None:
                 if child_id not in self._roots:
                     self._roots.append(child_id)
@@ -572,9 +593,10 @@ class EventDAGRecorder:
                     child=child_id,
                     delay=edge_delay,
                     # The promotion anchor is a queue-drain trigger, not a
-                    # physical duration.  Resource kind keeps duration
-                    # overrides from injecting a fake wait here.
-                    kind="resource",
+                    # physical duration.  Anchor kind keeps duration overrides
+                    # from injecting a fake wait while still contributing to
+                    # causal-order checks.
+                    kind="anchor",
                 )
             )
 
@@ -612,6 +634,9 @@ class EventDAGRecorder:
         metadata.setdefault("edge_count", len(self._edges))
         if simulator is not None:
             metadata.setdefault("simulation_time", float(simulator._time))
+            time_limit = getattr(simulator, "_time_limit", None)
+            if time_limit is not None and math.isfinite(float(time_limit)):
+                metadata.setdefault("time_limit", float(time_limit))
             metadata.setdefault(
                 "sys_arch",
                 getattr(simulator._config, "sys_arch", None),
@@ -648,7 +673,10 @@ class EventDAGRecorder:
             request_arrivals=arrivals,
             request_completions=completions,
             request_completion_events=completion_events,
-            unhandled_event_ids=sorted(self._unhandled_event_ids),
+            unhandled_event_ids=sorted(
+                set(self._nodes) - set(self._dispatch_order)
+            ),
+            dispatch_order=list(self._dispatch_order),
         )
 
 
@@ -706,6 +734,8 @@ class ReplayResult:
     baseline_valid: bool
     resource_order_conflict: bool = False
     first_resource_order_change: Optional[Tuple[int, int]] = None
+    truncation_invalid: bool = False
+    truncation_reason: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -722,6 +752,8 @@ class ReplayResult:
                 if self.first_resource_order_change is None
                 else list(self.first_resource_order_change)
             ),
+            "truncation_invalid": self.truncation_invalid,
+            "truncation_reason": self.truncation_reason,
             "baseline_valid": self.baseline_valid,
             "request_completions": {
                 str(key): value
@@ -786,7 +818,7 @@ def _replay_edge_delay(
     fake wait between two events that occupy the same execution scope.
     """
 
-    if kind == "resource":
+    if kind != "causal":
         return float(base_delay)
     delay = float(
         overrides.edge_delay(parent_type, child_type, base_delay)
@@ -850,6 +882,57 @@ def _request_completion_times(
             if current is None or completion_time > current:
                 completions[request_id] = completion_time
     return completions
+
+
+def _recorded_time_limit(metadata: Mapping[str, Any]) -> Optional[float]:
+    raw = metadata.get("time_limit")
+    if raw is None:
+        return None
+    value = float(raw)
+    return value if math.isfinite(value) else None
+
+
+def _apply_truncation_guard(
+    time_limit: Optional[float],
+    event_times: Mapping[int, float],
+    handled_ids: set[int],
+    unhandled_ids: set[int],
+    completions: Dict[int, Optional[float]],
+) -> tuple[Dict[int, Optional[float]], bool, Optional[str]]:
+    """Detect whether replay moved events across the recorded time limit."""
+
+    if time_limit is None:
+        return completions, False, None
+    limit = float(time_limit)
+    reasons = []
+    late_handled = sorted(
+        node_id
+        for node_id in handled_ids
+        if event_times[node_id] > limit + _EVENT_TIME_EPS
+    )
+    if late_handled:
+        reasons.append(
+            "handled events exceed recorded time limit "
+            f"{limit}: {late_handled[:8]}"
+        )
+    early_unhandled = sorted(
+        node_id
+        for node_id in unhandled_ids
+        if event_times[node_id] <= limit + _EVENT_TIME_EPS
+    )
+    if early_unhandled:
+        reasons.append(
+            "queued events would be processed within recorded time limit "
+            f"{limit}: {early_unhandled[:8]}"
+        )
+    if not reasons:
+        return completions, False, None
+
+    guarded = dict(completions)
+    for request_id, completion in list(guarded.items()):
+        if completion is not None and float(completion) > limit + _EVENT_TIME_EPS:
+            guarded[request_id] = None
+    return guarded, True, "; ".join(reasons)
 
 
 def replay_event_dag(
@@ -963,13 +1046,33 @@ def replay_event_dag(
     # time/id order, not the order in which child nodes happened to be created.
     # Queued-but-unhandled events (for example after a time-limit cutoff) do not
     # participate in the handled-event order or the simulation end time.
-    original_order = sorted(
-        handled_ids,
-        key=lambda node_id: (round(dag.nodes[node_id].time, 9), node_id),
-    )
+    if dag.dispatch_order:
+        ordered = [
+            int(value)
+            for value in dag.dispatch_order
+            if int(value) in handled_ids
+        ]
+        if set(ordered) == handled_ids:
+            original_order = ordered
+        else:
+            original_order = sorted(
+                handled_ids,
+                key=lambda node_id: (
+                    dag.nodes[node_id].time,
+                    node_id,
+                ),
+            )
+    else:
+        original_order = sorted(
+            handled_ids,
+            key=lambda node_id: (
+                dag.nodes[node_id].time,
+                node_id,
+            ),
+        )
     replayed_order = sorted(
         handled_ids,
-        key=lambda node_id: (round(event_times[node_id], 9), node_id),
+        key=lambda node_id: (event_times[node_id], node_id),
     )
     first_order_change = None
     if original_order != replayed_order:
@@ -985,7 +1088,7 @@ def replay_event_dag(
     causal_times, _ = compute_times(overrides, include_resource=False)
     causal_order = sorted(
         handled_ids,
-        key=lambda node_id: (round(causal_times[node_id], 9), node_id),
+        key=lambda node_id: (causal_times[node_id], node_id),
     )
     first_resource_order_change = None
     if original_order != causal_order:
@@ -994,7 +1097,18 @@ def replay_event_dag(
                 first_resource_order_change = (original_id, replayed_id)
                 break
 
+    unhandled_ids = set(dag.unhandled_event_ids)
     completions = _request_completion_times(dag, event_times, handled_ids)
+    time_limit = _recorded_time_limit(dag.metadata)
+    completions, truncation_invalid, truncation_reason = (
+        _apply_truncation_guard(
+            time_limit,
+            event_times,
+            handled_ids,
+            unhandled_ids,
+            completions,
+        )
+    )
     e2e: Dict[int, Optional[float]] = {}
     for request_id, arrival in dag.request_arrivals.items():
         completion = completions.get(request_id)
@@ -1006,9 +1120,19 @@ def replay_event_dag(
         event_times=event_times,
         request_completions=completions,
         request_e2e=e2e,
-        simulation_end_time=max(
-            (event_times[node_id] for node_id in handled_ids),
-            default=0.0,
+        simulation_end_time=(
+            min(
+                max(
+                    (event_times[node_id] for node_id in handled_ids),
+                    default=0.0,
+                ),
+                time_limit,
+            )
+            if time_limit is not None
+            else max(
+                (event_times[node_id] for node_id in handled_ids),
+                default=0.0,
+            )
         ),
         order_changed=(
             first_order_change is not None
@@ -1017,6 +1141,8 @@ def replay_event_dag(
         first_order_change=first_order_change,
         resource_order_conflict=first_resource_order_change is not None,
         first_resource_order_change=first_resource_order_change,
+        truncation_invalid=truncation_invalid,
+        truncation_reason=truncation_reason,
         baseline_valid=bool(validate_baseline),
     )
 
@@ -1030,7 +1156,9 @@ def record_simulation(
     """Run one sequential simulation and return its event DAG."""
 
     from frontier.simulator import Simulator
+    from frontier.utils.random import set_seeds
 
+    set_seeds(config.seed)
     simulator = Simulator(config)
     recorder = EventDAGRecorder(
         metadata=metadata,
@@ -1286,6 +1414,9 @@ def compare_replay_to_reference(
         )
         * 1e3,
         "order_changed": replay.order_changed,
+        "replay_resource_order_conflict": replay.resource_order_conflict,
+        "replay_truncation_invalid": replay.truncation_invalid,
+        "replay_truncation_reason": replay.truncation_reason,
     }
 
 
@@ -1410,6 +1541,12 @@ def sweep_event_dag(
                     "request_e2e": replay.request_e2e,
                     "order_changed": replay.order_changed,
                     "first_order_change": replay.first_order_change,
+                    "resource_order_conflict": replay.resource_order_conflict,
+                    "first_resource_order_change": (
+                        replay.first_resource_order_change
+                    ),
+                    "truncation_invalid": replay.truncation_invalid,
+                    "truncation_reason": replay.truncation_reason,
                 }
             )
         except Exception as exc:
@@ -1482,7 +1619,7 @@ def _load_event_graph(path: str | Path) -> EventDAG | CompressedEventDAG:
         from frontier.analysis.event_dag_motifs import CompressedEventDAG
 
         return CompressedEventDAG.from_dict(payload)
-    return EventDAG.load(path)
+    return EventDAG.from_dict(payload)
 
 
 def _record_cli(args: argparse.Namespace) -> int:
@@ -1506,7 +1643,10 @@ def _record_cli(args: argparse.Namespace) -> int:
             "sys_arch": getattr(config, "sys_arch", None),
             "simulation_mode": getattr(config, "simulation_mode", None),
             "model_name": getattr(replica_config, "model_name", None),
-            "simulation_fingerprint": simulation_fingerprint(frontier_args),
+            "simulation_fingerprint": (
+                args.fingerprint
+                or simulation_fingerprint(frontier_args)
+            ),
         },
         record_resource_edges=not args.no_resource_edges,
     )
@@ -1665,6 +1805,9 @@ def summarize_sweep_results(
                     "mean_request_e2e": None,
                     "max_request_e2e": None,
                     "order_changed": None,
+                    "resource_order_conflict": None,
+                    "truncation_invalid": None,
+                    "truncation_reason": None,
                     "error": case.get("error"),
                 }
             )
@@ -1684,6 +1827,13 @@ def summarize_sweep_results(
                 ),
                 "max_request_e2e": max(e2e_values) if e2e_values else None,
                 "order_changed": bool(case.get("order_changed", False)),
+                "resource_order_conflict": bool(
+                    case.get("resource_order_conflict", False)
+                ),
+                "truncation_invalid": bool(
+                    case.get("truncation_invalid", False)
+                ),
+                "truncation_reason": case.get("truncation_reason"),
                 "error": None,
             }
         )
@@ -1701,6 +1851,9 @@ def write_sweep_csv(results: Sequence[Mapping[str, Any]], path: str | Path) -> N
         "mean_request_e2e",
         "max_request_e2e",
         "order_changed",
+        "resource_order_conflict",
+        "truncation_invalid",
+        "truncation_reason",
         "error",
     ]
     with output_path.open("w", encoding="utf-8", newline="") as handle:
@@ -1738,6 +1891,19 @@ def pareto_frontier(
     return sorted(frontier, key=lambda item: (item[1], item[2], item[0]))
 
 
+def pareto_eligible_rows(
+    rows: Sequence[Mapping[str, Any]],
+) -> List[Mapping[str, Any]]:
+    """Return rows that may participate in the Pareto frontier."""
+
+    return [
+        row
+        for row in rows
+        if not row.get("order_changed")
+        and not row.get("truncation_invalid")
+    ]
+
+
 def write_sweep_pareto_html(
     results: Sequence[Mapping[str, Any]],
     path: str | Path,
@@ -1756,35 +1922,59 @@ def write_sweep_pareto_html(
     ]
     if not rows:
         raise ValueError("no successful sweep cases to plot")
-    points = [
+    eligible = pareto_eligible_rows(rows)
+    eligible_names = {str(row["name"]) for row in eligible}
+    valid_points = [
+        (
+            str(row["name"]),
+            float(row["simulation_end_time"]),
+            float(row["mean_request_e2e"]),
+        )
+        for row in eligible
+    ]
+    invalid_points = [
         (
             str(row["name"]),
             float(row["simulation_end_time"]),
             float(row["mean_request_e2e"]),
         )
         for row in rows
+        if str(row["name"]) not in eligible_names
     ]
-    frontier = pareto_frontier(points)
+    frontier = pareto_frontier(valid_points)
     fig = go.Figure()
     fig.add_trace(
         go.Scatter(
-            x=[point[1] for point in points],
-            y=[point[2] for point in points],
+            x=[point[1] for point in valid_points],
+            y=[point[2] for point in valid_points],
             mode="markers+text",
-            text=[point[0] for point in points],
+            text=[point[0] for point in valid_points],
             textposition="top center",
             name="sweep cases",
         )
     )
-    fig.add_trace(
-        go.Scatter(
-            x=[point[1] for point in frontier],
-            y=[point[2] for point in frontier],
-            mode="lines+markers",
-            text=[point[0] for point in frontier],
-            name="Pareto frontier",
+    if invalid_points:
+        fig.add_trace(
+            go.Scatter(
+                x=[point[1] for point in invalid_points],
+                y=[point[2] for point in invalid_points],
+                mode="markers+text",
+                text=[point[0] for point in invalid_points],
+                textposition="top center",
+                marker={"symbol": "x-open", "size": 10},
+                name="needs full simulation (order/truncation)",
+            )
         )
-    )
+    if frontier:
+        fig.add_trace(
+            go.Scatter(
+                x=[point[1] for point in frontier],
+                y=[point[2] for point in frontier],
+                mode="lines+markers",
+                text=[point[0] for point in frontier],
+                name="Pareto frontier",
+            )
+        )
     fig.update_layout(
         title="Event-DAG duration sweep",
         xaxis_title="simulation end time (s, lower is better)",
@@ -1827,6 +2017,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--no-resource-edges",
         action="store_true",
         help="record only causal edges, not execution-scope resource edges",
+    )
+    record.add_argument(
+        "--fingerprint",
+        help="opaque reuse fingerprint to store in DAG metadata",
     )
     record.add_argument(
         "frontier_args",

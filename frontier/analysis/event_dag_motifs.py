@@ -21,7 +21,9 @@ from frontier.analysis.event_dag import (
     ReplayResult,
     SCHEMA_VERSION,
     _EVENT_TIME_EPS,
+    _apply_truncation_guard,
     _jsonable,
+    _recorded_time_limit,
     _replay_edge_delay,
 )
 
@@ -161,6 +163,7 @@ class CompressedEventDAG:
     request_completions: Dict[int, Optional[float]] = field(default_factory=dict)
     request_completion_events: Dict[int, int] = field(default_factory=dict)
     unhandled_event_ids: List[int] = field(default_factory=list)
+    dispatch_order: List[int] = field(default_factory=list)
     original_node_count: int = 0
     original_edge_count: int = 0
     schema_version: int = SCHEMA_VERSION
@@ -220,7 +223,7 @@ class CompressedEventDAG:
                     raise ValueError(
                         f"Motif {motif_index} internal edge has non-finite delay"
                     )
-                if edge.kind not in {"causal", "resource"}:
+                if edge.kind not in {"causal", "resource", "anchor"}:
                     raise ValueError(
                         f"Motif {motif_index} internal edge has unknown kind "
                         f"{edge.kind!r}"
@@ -273,7 +276,7 @@ class CompressedEventDAG:
                     "Compressed EventDAG loose edge has non-finite delay: "
                     f"{edge.parent} -> {edge.child}"
                 )
-            if edge.kind not in {"causal", "resource"}:
+            if edge.kind not in {"causal", "resource", "anchor"}:
                 raise ValueError(
                     "Compressed EventDAG loose edge has unknown kind "
                     f"{edge.kind!r}"
@@ -283,6 +286,20 @@ class CompressedEventDAG:
                 raise ValueError(
                     f"Compressed EventDAG root references a missing node: {root}"
                 )
+        dispatched = set()
+        for raw_node_id in self.dispatch_order:
+            node_id = int(raw_node_id)
+            if node_id not in node_ids:
+                raise ValueError(
+                    "Compressed EventDAG dispatch_order references a missing "
+                    f"node: {node_id}"
+                )
+            if node_id in dispatched:
+                raise ValueError(
+                    "Compressed EventDAG dispatch_order contains duplicate "
+                    f"node {node_id}"
+                )
+            dispatched.add(node_id)
         unhandled = set()
         for raw_node_id in self.unhandled_event_ids:
             node_id = int(raw_node_id)
@@ -295,6 +312,11 @@ class CompressedEventDAG:
                 raise ValueError(
                     "Compressed EventDAG unhandled_event_ids contains duplicate "
                     f"node {node_id}"
+                )
+            if node_id in dispatched:
+                raise ValueError(
+                    "Compressed EventDAG node appears in both dispatch_order "
+                    f"and unhandled_event_ids: {node_id}"
                 )
             unhandled.add(node_id)
         for request_id, raw_event_id in self.request_completion_events.items():
@@ -374,6 +396,7 @@ class CompressedEventDAG:
             request_completions=dict(self.request_completions),
             request_completion_events=dict(self.request_completion_events),
             unhandled_event_ids=list(self.unhandled_event_ids),
+            dispatch_order=list(self.dispatch_order),
             schema_version=self.schema_version,
         )
         dag.validate()
@@ -471,6 +494,7 @@ class CompressedEventDAG:
             "unhandled_event_ids": sorted(
                 int(value) for value in self.unhandled_event_ids
             ),
+            "dispatch_order": [int(value) for value in self.dispatch_order],
             "original_node_count": int(self.original_node_count),
             "original_edge_count": int(self.original_edge_count),
         }
@@ -544,6 +568,9 @@ class CompressedEventDAG:
             },
             unhandled_event_ids=[
                 int(value) for value in raw.get("unhandled_event_ids", [])
+            ],
+            dispatch_order=[
+                int(value) for value in raw.get("dispatch_order", [])
             ],
             original_node_count=int(raw.get("original_node_count", 0)),
             original_edge_count=int(raw.get("original_edge_count", 0)),
@@ -660,6 +687,7 @@ def compress_event_dag(
             request_completions=dict(dag.request_completions),
             request_completion_events=dict(dag.request_completion_events),
             unhandled_event_ids=list(dag.unhandled_event_ids),
+            dispatch_order=list(dag.dispatch_order),
             original_node_count=len(dag.nodes),
             original_edge_count=len(dag.edges),
         )
@@ -777,6 +805,7 @@ def _compressed_node_views(
     orders: Dict[int, int] = {}
     incoming: Dict[int, List[Tuple[int, float, str]]] = {}
     completion_requests: Dict[int, Tuple[int, ...]] = {}
+    need_details = not bool(compressed.request_completion_events)
 
     def add_node(
         node_id: int,
@@ -795,7 +824,13 @@ def _compressed_node_views(
                 completion_requests[node_id] = tuple(int(value) for value in raw_ids)
 
     for node in compressed.loose_nodes:
-        add_node(node.id, node.type, node.time, node.order, node.details)
+        add_node(
+            node.id,
+            node.type,
+            node.time,
+            node.order,
+            node.details if need_details else {},
+        )
 
     for instance in compressed.instances:
         template = compressed.motifs[instance.motif_index]
@@ -810,9 +845,13 @@ def _compressed_node_views(
                 if local_index < len(instance.detail_diffs)
                 else {}
             )
-            details = _merge_detail_diff(
-                template.details[local_index],
-                diff,
+            details = (
+                _merge_detail_diff(
+                    template.details[local_index],
+                    diff,
+                )
+                if need_details
+                else {}
             )
             add_node(
                 node_id,
@@ -985,13 +1024,27 @@ def replay_compressed_event_dag(
                     )
 
     event_times, _ = compute_times(overrides)
-    original_order = sorted(
-        handled_ids,
-        key=lambda node_id: (round(baseline_times[node_id], 9), node_id),
-    )
+    if compressed.dispatch_order:
+        ordered = [
+            int(value)
+            for value in compressed.dispatch_order
+            if int(value) in handled_ids
+        ]
+        if set(ordered) == handled_ids:
+            original_order = ordered
+        else:
+            original_order = sorted(
+                handled_ids,
+                key=lambda node_id: (baseline_times[node_id], node_id),
+            )
+    else:
+        original_order = sorted(
+            handled_ids,
+            key=lambda node_id: (baseline_times[node_id], node_id),
+        )
     replayed_order = sorted(
         handled_ids,
-        key=lambda node_id: (round(event_times[node_id], 9), node_id),
+        key=lambda node_id: (event_times[node_id], node_id),
     )
     first_order_change = None
     if original_order != replayed_order:
@@ -1003,7 +1056,7 @@ def replay_compressed_event_dag(
     causal_times, _ = compute_times(overrides, include_resource=False)
     causal_order = sorted(
         handled_ids,
-        key=lambda node_id: (round(causal_times[node_id], 9), node_id),
+        key=lambda node_id: (causal_times[node_id], node_id),
     )
     first_resource_order_change = None
     if original_order != causal_order:
@@ -1012,7 +1065,18 @@ def replay_compressed_event_dag(
                 first_resource_order_change = (original_id, replayed_id)
                 break
 
+    unhandled_ids = set(compressed.unhandled_event_ids)
     completions = completion_times(event_times)
+    time_limit = _recorded_time_limit(compressed.metadata)
+    completions, truncation_invalid, truncation_reason = (
+        _apply_truncation_guard(
+            time_limit,
+            event_times,
+            handled_ids,
+            unhandled_ids,
+            completions,
+        )
+    )
     e2e: Dict[int, Optional[float]] = {}
     for request_id, arrival in compressed.request_arrivals.items():
         completion = completions.get(request_id)
@@ -1024,9 +1088,19 @@ def replay_compressed_event_dag(
         event_times=event_times,
         request_completions=completions,
         request_e2e=e2e,
-        simulation_end_time=max(
-            (event_times[node_id] for node_id in handled_ids),
-            default=0.0,
+        simulation_end_time=(
+            min(
+                max(
+                    (event_times[node_id] for node_id in handled_ids),
+                    default=0.0,
+                ),
+                time_limit,
+            )
+            if time_limit is not None
+            else max(
+                (event_times[node_id] for node_id in handled_ids),
+                default=0.0,
+            )
         ),
         order_changed=(
             first_order_change is not None
@@ -1035,5 +1109,7 @@ def replay_compressed_event_dag(
         first_order_change=first_order_change,
         resource_order_conflict=first_resource_order_change is not None,
         first_resource_order_change=first_resource_order_change,
+        truncation_invalid=truncation_invalid,
+        truncation_reason=truncation_reason,
         baseline_valid=bool(validate_baseline),
     )

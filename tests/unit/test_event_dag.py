@@ -648,7 +648,7 @@ def test_record_promoted_events_adds_explicit_dependency() -> None:
     recorder.record_promoted_events(parent, [promoted])
 
     dag = recorder.finalize()
-    assert EventEdge(1, 2, 0.0, "resource") in dag.edges
+    assert EventEdge(1, 2, 0.0, "anchor") in dag.edges
     assert dag.unhandled_event_ids == [2]
 
     recorder.record_event(promoted, [])
@@ -861,3 +861,141 @@ def test_compare_reference_end_fallback_excludes_unhandled_events() -> None:
 
     assert comparison["reference_simulation_end_time"] == pytest.approx(3.5)
     assert comparison["simulation_end_error_ms"] == pytest.approx(0.0)
+
+
+def test_dispatch_order_detects_sub_nanosecond_reorder() -> None:
+    dag = EventDAG(
+        nodes={
+            1: _node(1, "ParentEvent", 0.0, order=0),
+            2: _node(2, "AEvent", 1.0000000001, order=1),
+            3: _node(3, "BEvent", 1.0000000002, order=2),
+        },
+        edges=[EventEdge(1, 2, 1.0000000001, "causal")],
+        roots=[1, 3],
+        request_arrivals={},
+        request_completions={},
+        dispatch_order=[1, 2, 3],
+    )
+
+    result = replay_event_dag(
+        dag,
+        DurationOverrides(
+            add_edge_ms={("ParentEvent", "AEvent"): 0.0000003}
+        ),
+    )
+
+    assert result.event_times[2] == pytest.approx(1.0000000004)
+    assert result.event_times[3] == pytest.approx(1.0000000002)
+    assert result.order_changed is True
+    assert result.first_order_change == (2, 3)
+
+
+def test_truncation_guard_clears_late_completion() -> None:
+    dag = EventDAG(
+        nodes={
+            1: _node(1, "ParentEvent", 0.0, order=0),
+            2: _node(
+                2,
+                "GlobalBatchEndEvent",
+                4.0,
+                order=1,
+                request_ids=[7],
+            ),
+        },
+        edges=[EventEdge(1, 2, 4.0, "causal")],
+        roots=[1],
+        metadata={"time_limit": 5.0},
+        request_arrivals={7: 0.0},
+        request_completions={7: 4.0},
+        request_completion_events={7: 2},
+        dispatch_order=[1, 2],
+    )
+
+    baseline = replay_event_dag(dag)
+    assert baseline.truncation_invalid is False
+    assert baseline.request_completions[7] == pytest.approx(4.0)
+
+    delayed = replay_event_dag(
+        dag,
+        DurationOverrides(
+            add_edge_ms={("ParentEvent", "GlobalBatchEndEvent"): 2000.0}
+        ),
+    )
+
+    assert delayed.event_times[2] == pytest.approx(6.0)
+    assert delayed.truncation_invalid is True
+    assert delayed.truncation_reason
+    assert delayed.request_completions[7] is None
+    assert delayed.simulation_end_time == pytest.approx(5.0)
+
+
+def test_pareto_eligible_rows_excludes_invalid_cases() -> None:
+    from frontier.analysis.event_dag import pareto_eligible_rows
+
+    rows = [
+        {
+            "name": "valid",
+            "order_changed": False,
+            "truncation_invalid": False,
+        },
+        {
+            "name": "reordered",
+            "order_changed": True,
+            "truncation_invalid": False,
+        },
+        {
+            "name": "truncated",
+            "order_changed": False,
+            "truncation_invalid": True,
+        },
+    ]
+
+    assert [row["name"] for row in pareto_eligible_rows(rows)] == ["valid"]
+
+
+def test_record_simulation_applies_the_config_seed(monkeypatch) -> None:
+    from frontier.analysis.event_dag import record_simulation
+
+    seeds = []
+
+    class FakeSimulator:
+        def __init__(self, config):
+            self._config = config
+            self._time = 0.0
+            self._event_queue = []
+            self._all_requests = []
+
+        def set_event_dag_recorder(self, recorder):
+            return None
+
+        def run(self):
+            return None
+
+    monkeypatch.setattr(
+        "frontier.utils.random.set_seeds",
+        lambda seed: seeds.append(seed),
+    )
+    monkeypatch.setattr("frontier.simulator.Simulator", FakeSimulator)
+    config = SimpleNamespace(
+        seed=123,
+        sys_arch="co-location",
+        simulation_mode="offline",
+    )
+
+    record_simulation(config)
+
+    assert seeds == [123]
+
+
+def test_dispatch_order_round_trips_and_validates(tmp_path) -> None:
+    dag = _chain_dag()
+    dag.dispatch_order = [1, 2, 3, 4, 5, 6]
+    path = tmp_path / "dag.json"
+    dag.save(path)
+
+    loaded = EventDAG.load(path)
+    assert loaded.dispatch_order == [1, 2, 3, 4, 5, 6]
+
+    loaded.dispatch_order = [1, 1]
+    with pytest.raises(ValueError, match="dispatch_order contains duplicate"):
+        loaded.validate()
