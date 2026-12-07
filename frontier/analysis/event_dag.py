@@ -19,15 +19,21 @@ Usage::
 from __future__ import annotations
 
 import argparse
-import csv
 import hashlib
 import json
 import math
-import statistics
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+from frontier.analysis.event_dag_report import (
+    pareto_eligible_rows,
+    pareto_frontier,
+    summarize_sweep_results,
+    write_sweep_csv,
+    write_sweep_pareto_html,
+)
 
 SCHEMA_VERSION = 1
 _EVENT_TIME_EPS = 1e-9
@@ -638,6 +644,10 @@ class EventDAGRecorder:
             if time_limit is not None and math.isfinite(float(time_limit)):
                 metadata.setdefault("time_limit", float(time_limit))
             metadata.setdefault(
+                "time_limit_reached",
+                bool(getattr(simulator, "_time_limit_reached", False)),
+            )
+            metadata.setdefault(
                 "sys_arch",
                 getattr(simulator._config, "sys_arch", None),
             )
@@ -898,41 +908,72 @@ def _apply_truncation_guard(
     handled_ids: set[int],
     unhandled_ids: set[int],
     completions: Dict[int, Optional[float]],
-) -> tuple[Dict[int, Optional[float]], bool, Optional[str]]:
-    """Detect whether replay moved events across the recorded time limit."""
+    completion_events: Mapping[int, int],
+    time_limit_reached: bool,
+) -> tuple[Dict[int, Optional[float]], bool, Optional[str], float]:
+    """Apply the simulator's stop-after-first-over-limit event rule."""
 
-    if time_limit is None:
-        return completions, False, None
+    handled_end = max(
+        (event_times[node_id] for node_id in handled_ids),
+        default=0.0,
+    )
+    if time_limit is None or not time_limit_reached:
+        return completions, False, None, handled_end
+
     limit = float(time_limit)
-    reasons = []
-    late_handled = sorted(
-        node_id
-        for node_id in handled_ids
-        if event_times[node_id] > limit + _EVENT_TIME_EPS
+    ordered = sorted(
+        event_times,
+        key=lambda node_id: (event_times[node_id], node_id),
     )
-    if late_handled:
-        reasons.append(
-            "handled events exceed recorded time limit "
-            f"{limit}: {late_handled[:8]}"
+    first_over = None
+    for node_id in ordered:
+        if event_times[node_id] > limit + _EVENT_TIME_EPS:
+            first_over = node_id
+            break
+
+    if first_over is None:
+        replay_handled = set(event_times)
+    else:
+        replay_handled = {
+            node_id
+            for node_id in ordered
+            if event_times[node_id] <= limit + _EVENT_TIME_EPS
+        }
+        # The serial loop processes the first event beyond the limit, then
+        # stops.  Its completion and timestamp are part of the recording.
+        replay_handled.add(first_over)
+
+    invalid = replay_handled != handled_ids
+    reason = None
+    if invalid:
+        missing = sorted(handled_ids - replay_handled)
+        extra = sorted(replay_handled - handled_ids)
+        reason = (
+            "replay stop point changed at recorded time limit "
+            f"{limit}: missing={missing[:8]}, extra={extra[:8]}"
         )
-    early_unhandled = sorted(
-        node_id
-        for node_id in unhandled_ids
-        if event_times[node_id] <= limit + _EVENT_TIME_EPS
-    )
-    if early_unhandled:
-        reasons.append(
-            "queued events would be processed within recorded time limit "
-            f"{limit}: {early_unhandled[:8]}"
-        )
-    if not reasons:
-        return completions, False, None
 
     guarded = dict(completions)
-    for request_id, completion in list(guarded.items()):
-        if completion is not None and float(completion) > limit + _EVENT_TIME_EPS:
-            guarded[request_id] = None
-    return guarded, True, "; ".join(reasons)
+    if invalid:
+        replay_end = max(
+            (event_times[node_id] for node_id in replay_handled),
+            default=0.0,
+        )
+        for request_id, completion in list(guarded.items()):
+            if completion is None:
+                continue
+            event_id = completion_events.get(request_id)
+            if event_id is not None:
+                if event_id not in replay_handled:
+                    guarded[request_id] = None
+            elif float(completion) > replay_end + _EVENT_TIME_EPS:
+                guarded[request_id] = None
+
+    replay_end = max(
+        (event_times[node_id] for node_id in replay_handled),
+        default=0.0,
+    )
+    return guarded, invalid, reason, replay_end
 
 
 def replay_event_dag(
@@ -969,8 +1010,8 @@ def replay_event_dag(
         for node_id in order:
             node = dag.nodes[node_id]
             all_edges = incoming[node_id]
-            causal_edges = [
-                edge for edge in all_edges if edge.kind == "causal"
+            dependency_edges = [
+                edge for edge in all_edges if edge.kind != "resource"
             ]
             if node_id in root_ids:
                 # Initial queue events carry their own scheduled time.  A
@@ -980,7 +1021,7 @@ def replay_event_dag(
                 edges = (
                     all_edges
                     if include_resource
-                    else causal_edges
+                    else dependency_edges
                 )
                 if not edges:
                     new_time = node.time
@@ -1100,14 +1141,19 @@ def replay_event_dag(
     unhandled_ids = set(dag.unhandled_event_ids)
     completions = _request_completion_times(dag, event_times, handled_ids)
     time_limit = _recorded_time_limit(dag.metadata)
-    completions, truncation_invalid, truncation_reason = (
-        _apply_truncation_guard(
-            time_limit,
-            event_times,
-            handled_ids,
-            unhandled_ids,
-            completions,
-        )
+    (
+        completions,
+        truncation_invalid,
+        truncation_reason,
+        replay_simulation_end_time,
+    ) = _apply_truncation_guard(
+        time_limit,
+        event_times,
+        handled_ids,
+        unhandled_ids,
+        completions,
+        dag.request_completion_events,
+        bool(dag.metadata.get("time_limit_reached", False)),
     )
     e2e: Dict[int, Optional[float]] = {}
     for request_id, arrival in dag.request_arrivals.items():
@@ -1120,20 +1166,7 @@ def replay_event_dag(
         event_times=event_times,
         request_completions=completions,
         request_e2e=e2e,
-        simulation_end_time=(
-            min(
-                max(
-                    (event_times[node_id] for node_id in handled_ids),
-                    default=0.0,
-                ),
-                time_limit,
-            )
-            if time_limit is not None
-            else max(
-                (event_times[node_id] for node_id in handled_ids),
-                default=0.0,
-            )
-        ),
+        simulation_end_time=replay_simulation_end_time,
         order_changed=(
             first_order_change is not None
             or first_resource_order_change is not None
@@ -1305,14 +1338,19 @@ def compare_replay_to_reference(
         for request_id, completion in reference.request_completions.items()
         if completion is not None
     }
+    replay_completed_request_ids = {
+        request_id
+        for request_id, completion in replay.request_completions.items()
+        if completion is not None
+    }
     request_completion_status_mismatches = sorted(
         (
-            baseline_completed_request_ids
+            replay_completed_request_ids
             - reference_completed_request_ids
         )
         | (
             reference_completed_request_ids
-            - baseline_completed_request_ids
+            - replay_completed_request_ids
         )
     )
 
@@ -1390,6 +1428,9 @@ def compare_replay_to_reference(
         ),
         "reference_completed_request_count": len(
             reference_completed_request_ids
+        ),
+        "replay_completed_request_count": len(
+            replay_completed_request_ids
         ),
         "request_ids_missing_in_reference": sorted(
             baseline_request_ids - reference_request_ids
@@ -1787,202 +1828,6 @@ def _expand_cli(args: argparse.Namespace) -> int:
         f"to {args.out}"
     )
     return 0
-
-
-def summarize_sweep_results(
-    results: Sequence[Mapping[str, Any]],
-) -> List[Dict[str, Any]]:
-    """Flatten sweep results into a stable CSV-friendly table."""
-
-    rows = []
-    for case in results:
-        if case.get("status") != "ok":
-            rows.append(
-                {
-                    "name": case.get("name"),
-                    "status": case.get("status", "error"),
-                    "simulation_end_time": None,
-                    "mean_request_e2e": None,
-                    "max_request_e2e": None,
-                    "order_changed": None,
-                    "resource_order_conflict": None,
-                    "truncation_invalid": None,
-                    "truncation_reason": None,
-                    "error": case.get("error"),
-                }
-            )
-            continue
-        e2e_values = [
-            float(value)
-            for value in (case.get("request_e2e") or {}).values()
-            if value is not None
-        ]
-        rows.append(
-            {
-                "name": case["name"],
-                "status": "ok",
-                "simulation_end_time": float(case["simulation_end_time"]),
-                "mean_request_e2e": (
-                    statistics.fmean(e2e_values) if e2e_values else None
-                ),
-                "max_request_e2e": max(e2e_values) if e2e_values else None,
-                "order_changed": bool(case.get("order_changed", False)),
-                "resource_order_conflict": bool(
-                    case.get("resource_order_conflict", False)
-                ),
-                "truncation_invalid": bool(
-                    case.get("truncation_invalid", False)
-                ),
-                "truncation_reason": case.get("truncation_reason"),
-                "error": None,
-            }
-        )
-    return rows
-
-
-def write_sweep_csv(results: Sequence[Mapping[str, Any]], path: str | Path) -> None:
-    rows = summarize_sweep_results(results)
-    output_path = Path(path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    fieldnames = [
-        "name",
-        "status",
-        "simulation_end_time",
-        "mean_request_e2e",
-        "max_request_e2e",
-        "order_changed",
-        "resource_order_conflict",
-        "truncation_invalid",
-        "truncation_reason",
-        "error",
-    ]
-    with output_path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
-
-
-def pareto_frontier(
-    points: Sequence[Tuple[str, float, float]],
-    *,
-    minimize_x: bool = True,
-    minimize_y: bool = True,
-) -> List[Tuple[str, float, float]]:
-    """Return non-dominated points for two lower-is-better metrics."""
-
-    if not minimize_x or not minimize_y:
-        raise ValueError("pareto_frontier currently supports lower-is-better metrics")
-    frontier = []
-    for point in points:
-        name, x_value, y_value = point
-        dominated = False
-        for other_name, other_x, other_y in points:
-            if other_name == name:
-                continue
-            if (
-                other_x <= x_value
-                and other_y <= y_value
-                and (other_x < x_value or other_y < y_value)
-            ):
-                dominated = True
-                break
-        if not dominated:
-            frontier.append(point)
-    return sorted(frontier, key=lambda item: (item[1], item[2], item[0]))
-
-
-def pareto_eligible_rows(
-    rows: Sequence[Mapping[str, Any]],
-) -> List[Mapping[str, Any]]:
-    """Return rows that may participate in the Pareto frontier."""
-
-    return [
-        row
-        for row in rows
-        if not row.get("order_changed")
-        and not row.get("truncation_invalid")
-    ]
-
-
-def write_sweep_pareto_html(
-    results: Sequence[Mapping[str, Any]],
-    path: str | Path,
-) -> None:
-    try:
-        import plotly.graph_objects as go
-    except ImportError as exc:  # pragma: no cover - optional dependency
-        raise RuntimeError("Pareto HTML requires plotly") from exc
-
-    rows = [
-        row
-        for row in summarize_sweep_results(results)
-        if row["status"] == "ok"
-        and row["simulation_end_time"] is not None
-        and row["mean_request_e2e"] is not None
-    ]
-    if not rows:
-        raise ValueError("no successful sweep cases to plot")
-    eligible = pareto_eligible_rows(rows)
-    eligible_names = {str(row["name"]) for row in eligible}
-    valid_points = [
-        (
-            str(row["name"]),
-            float(row["simulation_end_time"]),
-            float(row["mean_request_e2e"]),
-        )
-        for row in eligible
-    ]
-    invalid_points = [
-        (
-            str(row["name"]),
-            float(row["simulation_end_time"]),
-            float(row["mean_request_e2e"]),
-        )
-        for row in rows
-        if str(row["name"]) not in eligible_names
-    ]
-    frontier = pareto_frontier(valid_points)
-    fig = go.Figure()
-    fig.add_trace(
-        go.Scatter(
-            x=[point[1] for point in valid_points],
-            y=[point[2] for point in valid_points],
-            mode="markers+text",
-            text=[point[0] for point in valid_points],
-            textposition="top center",
-            name="sweep cases",
-        )
-    )
-    if invalid_points:
-        fig.add_trace(
-            go.Scatter(
-                x=[point[1] for point in invalid_points],
-                y=[point[2] for point in invalid_points],
-                mode="markers+text",
-                text=[point[0] for point in invalid_points],
-                textposition="top center",
-                marker={"symbol": "x-open", "size": 10},
-                name="needs full simulation (order/truncation)",
-            )
-        )
-    if frontier:
-        fig.add_trace(
-            go.Scatter(
-                x=[point[1] for point in frontier],
-                y=[point[2] for point in frontier],
-                mode="lines+markers",
-                text=[point[0] for point in frontier],
-                name="Pareto frontier",
-            )
-        )
-    fig.update_layout(
-        title="Event-DAG duration sweep",
-        xaxis_title="simulation end time (s, lower is better)",
-        yaxis_title="mean request E2E (s, lower is better)",
-    )
-    output_path = Path(path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.write_html(str(output_path), include_plotlyjs="cdn")
 
 
 def _sweep_cli(args: argparse.Namespace) -> int:

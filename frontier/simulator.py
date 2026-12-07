@@ -45,6 +45,7 @@ class Simulator:
         self._time = 0
         self._terminate = False
         self._time_limit = self._config.time_limit
+        self._time_limit_reached = False
         if not self._time_limit:
             self._time_limit = float("inf")
 
@@ -1146,6 +1147,7 @@ class Simulator:
                     f"Time limit reached: {self._time_limit}s, terminating simulation"
                 )
                 self._terminate = True
+                self._time_limit_reached = True
                 break
 
             quiescence_state = self._collect_parallel_quiescence_state()
@@ -1380,6 +1382,7 @@ class Simulator:
                 f"Time limit reached: {self._time_limit}s terminating the simulation."
             )
             self._terminate = True
+            self._time_limit_reached = True
 
     def _is_sequential_checkpoint_observer_enabled(self) -> bool:
         return bool(

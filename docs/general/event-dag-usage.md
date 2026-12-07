@@ -36,8 +36,9 @@ d'(u, v) = d(u, v) * scale + add_ms / 1000
 - `request_completion_events`：请求 -> 真正应用完成状态的事件 id，覆盖 vLLM DP sync 延迟应用输出的情况。
 - `dispatch_order`：实际事件处理顺序，用于精确发现换序（不按纳秒取整）。
 - `unhandled_event_ids`：入队但未处理的事件，不计入 replay 结束时间和顺序。
-- `resource_order_conflict`：忽略 resource 边后的因果顺序与原资源顺序冲突。
-- `truncation_invalid`：重放跨越录制时的 `time_limit`，或原本排队的事件会被提前处理。
+- `resource_order_conflict`：忽略 resource 边后的因果顺序与原资源顺序冲突；诊断保留 causal 和 anchor，只移除 resource。
+- `truncation_invalid`：重放后的停止点与录制时的 `time_limit` 停止点不同。
+- 录制确实因 time limit 停止时，第一个超过上限的事件仍会被执行并保留；只有停止点变化才判定失效。
 - `baseline_valid`：是否真正执行了 baseline 自检；`--no-validate-baseline` 时为 false。
 
 ### 什么时候必须跑完整仿真
@@ -141,7 +142,8 @@ python -m frontier.analysis.event_dag record \
 - 只支持 sequential 仿真；
 - 默认记录 resource 边；
 - 会调用 `set_seeds(config.seed)`，与 `frontier.main` 一致；
-- 会在 `finalize()` 记录 `dispatch_order`、`unhandled_event_ids`、`request_completion_events` 和 `time_limit`（如果有）。
+- 会在 `finalize()` 记录 `dispatch_order`、`unhandled_event_ids`、`request_completion_events` 和 `time_limit`（如果有）；
+- `metadata.time_limit_reached` 表示录制是否确实因 time limit 停止。
 
 DAG 主要字段：
 
@@ -253,7 +255,7 @@ python -m frontier.analysis.event_dag replay \
 | `simulation_end_time` | 已处理事件最大时间（有 time limit 时截断） |
 | `order_changed` / `first_order_change` | 完整顺序变化 |
 | `resource_order_conflict` / `first_resource_order_change` | 资源边掩盖换序 |
-| `truncation_invalid` / `truncation_reason` | 是否跨越录制 time limit |
+| `truncation_invalid` / `truncation_reason` | 停止点是否偏离录制 time limit |
 | `baseline_valid` | 是否执行并通过 baseline 自检 |
 
 注意：
@@ -299,8 +301,9 @@ python -m frontier.analysis.event_dag compare \
 | `max_request_completion_error_ms` | 完成时间最大误差；无交集时为 null |
 | `common_request_count` | 双方共同请求数 |
 | `common_completed_request_count` | 双方都完成的请求数 |
+| `replay_completed_request_count` | replay 完成的请求数 |
 | `request_ids_missing_in_reference` / `request_ids_extra_in_reference` | 请求集合差异 |
-| `request_completion_status_mismatch_count` | 一侧完成、另一侧未完成 |
+| `request_completion_status_mismatch_count` | replay 与 reference 完成状态不一致的请求数 |
 | `simulation_end_error_ms` | 结束时间误差 |
 | `replay_resource_order_conflict` / `replay_truncation_invalid` | replay 警告 |
 
@@ -455,6 +458,10 @@ python -m examples.run_experiments.event_dag_sweep \
 }
 ```
 
+`reference_args` 支持多值参数，例如
+`["--cudagraph_capture_sizes", "8", "16"]`；布尔开关会自动移除相反的
+`--flag` / `--no-flag` 形式。
+
 ### reference 判定
 
 参考 `reference_validation.csv`：
@@ -467,7 +474,8 @@ max_event_time_error_ms,max_event_time_error_event_id,
 max_request_completion_error_ms,max_request_completion_error_request_id,
 common_request_count,common_completed_request_count,baseline_request_count,
 reference_request_count,baseline_completed_request_count,
-reference_completed_request_count,request_completion_status_mismatch_count,
+reference_completed_request_count,replay_completed_request_count,
+request_completion_status_mismatch_count,
 requests_missing_in_reference_count,requests_extra_in_reference_count,
 simulation_end_error_ms,order_changed,replay_resource_order_conflict,
 replay_truncation_invalid,replay_truncation_reason,reference_graph,error
@@ -483,6 +491,7 @@ replay_truncation_invalid,replay_truncation_reason,reference_graph,error
    baseline_request_count == reference_request_count
    == baseline_completed_request_count
    == reference_completed_request_count
+   == replay_completed_request_count
    == common_completed_request_count > 0
    ```
 
@@ -632,7 +641,7 @@ Qwen3-4B/HPP2 PD-AF、2 请求、81,800 事件、126,981 边：
 | `cycle` | DAG 损坏；重新 record |
 | `order_changed=true` | 用 compare/reference 验证；必要时完整仿真 |
 | `resource_order_conflict=true` | 资源边掩盖换序；完整仿真复核 |
-| `truncation_invalid=true` | 结果跨越 time limit；完整仿真复核 |
+| `truncation_invalid=true` | replay 停止点偏离录制 time limit；完整仿真复核 |
 | `event_type_counts_equal=false` | replay 拓扑不成立；完整仿真 |
 | `max_event_time_error_ms=null` | event id 未对齐；看请求级误差 |
 | `baseline_valid=false` | 使用了 `--no-validate-baseline`，不是自检失败 |

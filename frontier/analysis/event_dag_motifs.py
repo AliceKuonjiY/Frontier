@@ -786,6 +786,7 @@ def compress_event_dag(
         request_completions=dict(dag.request_completions),
         request_completion_events=dict(dag.request_completion_events),
         unhandled_event_ids=list(dag.unhandled_event_ids),
+        dispatch_order=list(dag.dispatch_order),
         original_node_count=len(dag.nodes),
         original_edge_count=len(dag.edges),
     )
@@ -929,13 +930,17 @@ def replay_compressed_event_dag(
         root_ids = set(compressed.roots)
         for node_id in order:
             all_parents = incoming[node_id]
-            causal_parents = [
-                parent for parent in all_parents if parent[2] == "causal"
+            dependency_parents = [
+                parent for parent in all_parents if parent[2] != "resource"
             ]
             if node_id in root_ids:
                 new_time = baseline_times[node_id]
             else:
-                parents = all_parents if include_resource else causal_parents
+                parents = (
+                    all_parents
+                    if include_resource
+                    else dependency_parents
+                )
                 if not parents:
                     new_time = baseline_times[node_id]
                 else:
@@ -1068,14 +1073,19 @@ def replay_compressed_event_dag(
     unhandled_ids = set(compressed.unhandled_event_ids)
     completions = completion_times(event_times)
     time_limit = _recorded_time_limit(compressed.metadata)
-    completions, truncation_invalid, truncation_reason = (
-        _apply_truncation_guard(
-            time_limit,
-            event_times,
-            handled_ids,
-            unhandled_ids,
-            completions,
-        )
+    (
+        completions,
+        truncation_invalid,
+        truncation_reason,
+        replay_simulation_end_time,
+    ) = _apply_truncation_guard(
+        time_limit,
+        event_times,
+        handled_ids,
+        unhandled_ids,
+        completions,
+        compressed.request_completion_events,
+        bool(compressed.metadata.get("time_limit_reached", False)),
     )
     e2e: Dict[int, Optional[float]] = {}
     for request_id, arrival in compressed.request_arrivals.items():
@@ -1088,20 +1098,7 @@ def replay_compressed_event_dag(
         event_times=event_times,
         request_completions=completions,
         request_e2e=e2e,
-        simulation_end_time=(
-            min(
-                max(
-                    (event_times[node_id] for node_id in handled_ids),
-                    default=0.0,
-                ),
-                time_limit,
-            )
-            if time_limit is not None
-            else max(
-                (event_times[node_id] for node_id in handled_ids),
-                default=0.0,
-            )
-        ),
+        simulation_end_time=replay_simulation_end_time,
         order_changed=(
             first_order_change is not None
             or first_resource_order_change is not None

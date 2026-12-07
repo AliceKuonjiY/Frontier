@@ -195,17 +195,50 @@ def _option_value(args: Sequence[str], flag: str) -> str | None:
     return str(args[index + 1])
 
 
-def _set_option(args: list[str], flag: str, value: str) -> list[str]:
-    result = list(args)
+def _option_span(args: Sequence[str], flag: str) -> tuple[int, int] | None:
     try:
-        index = result.index(flag)
+        index = list(args).index(flag)
     except ValueError:
-        result.extend([flag, str(value)])
+        return None
+    end = index + 1
+    while end < len(args) and not args[end].startswith("--"):
+        end += 1
+    return index, end
+
+
+def _set_option_values(
+    args: list[str],
+    flag: str,
+    values: Sequence[str],
+) -> list[str]:
+    result = list(args)
+    span = _option_span(result, flag)
+    if span is None:
+        result.extend([flag, *[str(value) for value in values]])
         return result
-    if index + 1 >= len(result):
-        raise ValueError(f"option {flag} has no value in the base command")
-    result[index + 1] = str(value)
+    start, end = span
+    result[start + 1 : end] = [str(value) for value in values]
     return result
+
+
+def _set_option(args: list[str], flag: str, value: str) -> list[str]:
+    return _set_option_values(args, flag, [str(value)])
+
+
+def _remove_option(args: list[str], flag: str) -> list[str]:
+    result = list(args)
+    while True:
+        span = _option_span(result, flag)
+        if span is None:
+            return result
+        start, end = span
+        del result[start:end]
+
+
+def _opposite_boolean_flag(flag: str) -> str:
+    if flag.startswith("--no-"):
+        return "--" + flag[5:]
+    return "--no-" + flag[2:]
 
 
 def _apply_reference_args(
@@ -214,9 +247,9 @@ def _apply_reference_args(
 ) -> list[str]:
     """Apply extra Frontier CLI tokens to an existing argument list.
 
-    Existing value flags are replaced in place so the reference run does not
-    depend on duplicate-option precedence.  A value token may be written as
-    ``--flag value`` or ``--flag=value``.
+    Existing value flags are replaced in place.  Flags may take multiple
+    values (for example CUDA Graph capture sizes), and boolean flags remove
+    their opposite ``--flag`` / ``--no-flag`` form.
     """
 
     if isinstance(reference_args, (str, bytes)) or not isinstance(
@@ -234,16 +267,25 @@ def _apply_reference_args(
             )
         if "=" in token:
             flag, value = token.split("=", 1)
-            result = _set_option(result, flag, value)
+            result = _set_option_values(result, flag, [value])
             index += 1
             continue
-        if index + 1 < len(tokens) and not tokens[index + 1].startswith("--"):
-            result = _set_option(result, token, tokens[index + 1])
-            index += 2
-            continue
-        if token not in result:
-            result.append(token)
-        index += 1
+
+        values = []
+        next_index = index + 1
+        while next_index < len(tokens) and not tokens[next_index].startswith("--"):
+            values.append(tokens[next_index])
+            next_index += 1
+        if values:
+            result = _set_option_values(result, token, values)
+        else:
+            result = _remove_option(
+                result,
+                _opposite_boolean_flag(token),
+            )
+            if token not in result:
+                result.append(token)
+        index = next_index
     return result
 
 
@@ -472,6 +514,9 @@ def _within_tolerance(
     reference_completed = int(
         comparison.get("reference_completed_request_count", 0)
     )
+    replay_completed = int(
+        comparison.get("replay_completed_request_count", 0)
+    )
     common_completed = int(
         comparison.get("common_completed_request_count", 0)
     )
@@ -481,6 +526,7 @@ def _within_tolerance(
         == reference_total
         == baseline_completed
         == reference_completed
+        == replay_completed
         == common_completed
         and not comparison.get("request_ids_missing_in_reference")
         and not comparison.get("request_ids_extra_in_reference")
@@ -548,6 +594,9 @@ def reference_validation_row(result: Mapping[str, Any]) -> dict[str, Any]:
         "reference_completed_request_count": comparison.get(
             "reference_completed_request_count"
         ),
+        "replay_completed_request_count": comparison.get(
+            "replay_completed_request_count"
+        ),
         "request_completion_status_mismatch_count": comparison.get(
             "request_completion_status_mismatch_count"
         ),
@@ -601,6 +650,7 @@ def write_reference_validation_csv(
         "reference_request_count",
         "baseline_completed_request_count",
         "reference_completed_request_count",
+        "replay_completed_request_count",
         "request_completion_status_mismatch_count",
         "requests_missing_in_reference_count",
         "requests_extra_in_reference_count",

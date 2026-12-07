@@ -660,3 +660,26 @@ def test_combined_fingerprint_tracks_args_source_and_data() -> None:
     assert base != _combined_fingerprint("args2", "source", "data")
     assert base != _combined_fingerprint("args", "source2", "data")
     assert base != _combined_fingerprint("args", "source", "data2")
+
+
+def test_apply_reference_args_keeps_multi_value_options() -> None:
+    result = _apply_reference_args(
+        ["--cudagraph_capture_sizes", "4", "8", "--keep", "x"],
+        ["--cudagraph_capture_sizes", "8", "16", "32"],
+    )
+    assert result == [
+        "--cudagraph_capture_sizes", "8", "16", "32",
+        "--keep", "x",
+    ]
+
+
+def test_apply_reference_args_removes_opposite_boolean_flag() -> None:
+    result = _apply_reference_args(
+        [M2N_P2P_DISABLED_FLAG, "--keep", "x"],
+        ["--analytical_m2_n_transfer_config_enable_p2p_optimization"],
+    )
+    assert result == [
+        "--keep",
+        "x",
+        "--analytical_m2_n_transfer_config_enable_p2p_optimization",
+    ]

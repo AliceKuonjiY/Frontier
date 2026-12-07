@@ -890,7 +890,7 @@ def test_dispatch_order_detects_sub_nanosecond_reorder() -> None:
     assert result.first_order_change == (2, 3)
 
 
-def test_truncation_guard_clears_late_completion() -> None:
+def test_truncation_guard_preserves_the_overshoot_event() -> None:
     dag = EventDAG(
         nodes={
             1: _node(1, "ParentEvent", 0.0, order=0),
@@ -901,32 +901,46 @@ def test_truncation_guard_clears_late_completion() -> None:
                 order=1,
                 request_ids=[7],
             ),
+            3: _node(
+                3,
+                "ClusterBatchEndEvent",
+                6.0,
+                order=2,
+                request_ids=[8],
+            ),
         },
-        edges=[EventEdge(1, 2, 4.0, "causal")],
+        edges=[
+            EventEdge(1, 2, 4.0, "causal"),
+            EventEdge(1, 3, 6.0, "causal"),
+        ],
         roots=[1],
-        metadata={"time_limit": 5.0},
-        request_arrivals={7: 0.0},
-        request_completions={7: 4.0},
-        request_completion_events={7: 2},
-        dispatch_order=[1, 2],
+        metadata={"time_limit": 5.0, "time_limit_reached": True},
+        request_arrivals={7: 0.0, 8: 0.0},
+        request_completions={7: 4.0, 8: 6.0},
+        request_completion_events={7: 2, 8: 3},
+        dispatch_order=[1, 2, 3],
     )
 
     baseline = replay_event_dag(dag)
     assert baseline.truncation_invalid is False
     assert baseline.request_completions[7] == pytest.approx(4.0)
+    assert baseline.request_completions[8] == pytest.approx(6.0)
+    assert baseline.simulation_end_time == pytest.approx(6.0)
 
     delayed = replay_event_dag(
         dag,
         DurationOverrides(
-            add_edge_ms={("ParentEvent", "GlobalBatchEndEvent"): 2000.0}
+            add_edge_ms={("ParentEvent", "GlobalBatchEndEvent"): 3000.0}
         ),
     )
 
-    assert delayed.event_times[2] == pytest.approx(6.0)
+    assert delayed.event_times[2] == pytest.approx(7.0)
+    assert delayed.event_times[3] == pytest.approx(6.0)
     assert delayed.truncation_invalid is True
     assert delayed.truncation_reason
     assert delayed.request_completions[7] is None
-    assert delayed.simulation_end_time == pytest.approx(5.0)
+    assert delayed.request_completions[8] == pytest.approx(6.0)
+    assert delayed.simulation_end_time == pytest.approx(6.0)
 
 
 def test_pareto_eligible_rows_excludes_invalid_cases() -> None:
@@ -947,6 +961,12 @@ def test_pareto_eligible_rows_excludes_invalid_cases() -> None:
             "name": "truncated",
             "order_changed": False,
             "truncation_invalid": True,
+        },
+        {
+            "name": "resource_conflict",
+            "order_changed": False,
+            "resource_order_conflict": True,
+            "truncation_invalid": False,
         },
     ]
 
@@ -999,3 +1019,61 @@ def test_dispatch_order_round_trips_and_validates(tmp_path) -> None:
     loaded.dispatch_order = [1, 1]
     with pytest.raises(ValueError, match="dispatch_order contains duplicate"):
         loaded.validate()
+
+
+def test_completion_status_mismatch_uses_replay_not_baseline() -> None:
+    baseline = _chain_dag()
+    reference = copy.deepcopy(baseline)
+    replay = replay_event_dag(baseline)
+    replay.request_completions[7] = None
+    replay.request_e2e[7] = None
+
+    comparison = compare_replay_to_reference(baseline, replay, reference)
+
+    assert comparison["replay_completed_request_count"] == 0
+    assert comparison["reference_completed_request_count"] == 1
+    assert comparison["request_completion_status_mismatches"] == [7]
+    assert comparison["request_completion_status_mismatch_count"] == 1
+    assert comparison["common_completed_request_count"] == 0
+    assert comparison["max_request_completion_error_ms"] is None
+
+
+def test_anchor_edge_participates_in_causal_order_diagnostics() -> None:
+    dag = EventDAG(
+        nodes={
+            1: _node(1, "ParentEvent", 0.0, order=0),
+            2: _node(2, "AEvent", 1.0, order=1),
+            3: _node(3, "ClusterScheduleEvent", 1.0, order=2),
+        },
+        edges=[
+            EventEdge(1, 2, 1.0, "causal"),
+            EventEdge(2, 3, 0.0, "anchor"),
+        ],
+        roots=[1],
+        request_arrivals={},
+        request_completions={},
+        dispatch_order=[1, 2, 3],
+    )
+
+    result = replay_event_dag(
+        dag,
+        DurationOverrides(
+            add_edge_ms={("ParentEvent", "AEvent"): 1000.0}
+        ),
+    )
+
+    assert result.event_times[2] == pytest.approx(2.0)
+    assert result.event_times[3] == pytest.approx(2.0)
+    assert result.order_changed is False
+    assert result.resource_order_conflict is False
+
+
+def test_motif_compression_preserves_dispatch_order() -> None:
+    dag = _repeated_motif_dag()
+    dag.dispatch_order = sorted(dag.nodes)
+
+    compressed = compress_event_dag(dag, motif_size=3, min_occurrences=3)
+
+    assert compressed.motifs
+    assert compressed.dispatch_order == dag.dispatch_order
+    assert compressed.expand().dispatch_order == dag.dispatch_order
