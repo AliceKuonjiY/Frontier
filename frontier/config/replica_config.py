@@ -130,6 +130,30 @@ class ReplicaConfig:
         default=None,
         metadata={"help": "Optional fixed per-device planning overhead in binary MiB (1024^2 bytes)."},
     )
+    ffn_activation_bytes_per_token: Optional[int] = field(
+        default=None,
+        metadata={"help": "Optional measured peak FFN activation bytes/token per device."},
+    )
+    ffn_workspace_bytes: Optional[int] = field(
+        default=None,
+        metadata={"help": "Optional measured fixed FFN scratch workspace bytes per device."},
+    )
+    weight_stream_bandwidth_mode: str = field(
+        default="per_rank",
+        metadata={"help": "Weight-stream bandwidth mode ('per_rank' or 'aggregate_limited')."},
+    )
+    weight_stream_overlap_mode: str = field(
+        default="none",
+        metadata={"help": "Weight-stream DMA overlap mode ('none', 'prefetch', or 'double_buffer')."},
+    )
+    weight_stream_aggregate_bandwidth_gbps: Optional[float] = field(
+        default=None,
+        metadata={"help": "Optional host DDR / PCIe RC aggregate weight-stream bandwidth cap (Gbps)."},
+    )
+    weight_stream_per_card_bandwidth_gbps: Optional[float] = field(
+        default=None,
+        metadata={"help": "Optional per-card PCIe weight-stream bandwidth cap (Gbps)."},
+    )
 
     def __post_init__(self):
         if type(self.attn_dp) is not int or self.attn_dp <= 0:
@@ -186,6 +210,19 @@ class ReplicaConfig:
             or self.num_pipeline_stages != 1
         ):
             raise ValueError("streamed_ffn_layers requires a dense decode_ffn role with one pipeline stage")
+
+        from frontier.scheduler.utils.sram_budget import validate_ffn_budget_bytes_override
+        from frontier.scheduler.utils.weight_stream_model import validate_weight_stream_config
+
+        if self.ffn_activation_bytes_per_token is not None:
+            self.ffn_activation_bytes_per_token = validate_ffn_budget_bytes_override(
+                self.ffn_activation_bytes_per_token, "ffn_activation_bytes_per_token", allow_zero=False
+            )
+        if self.ffn_workspace_bytes is not None:
+            self.ffn_workspace_bytes = validate_ffn_budget_bytes_override(
+                self.ffn_workspace_bytes, "ffn_workspace_bytes", allow_zero=True
+            )
+        validate_weight_stream_config(self)
 
         # Auto-set total_expert_num from model config if not explicitly set and model is MoE
         if (

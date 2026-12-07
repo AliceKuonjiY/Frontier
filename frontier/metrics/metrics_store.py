@@ -259,6 +259,8 @@ class MetricsStore:
         self._completed_requests = 0
         self._completed_request_ids = set()
         self._af_overlap_tracker = AFOverlapTracker()
+        self._decode_ffn_layer_exec_window_ms_sum = 0.0
+        self._decode_ffn_layer_exec_count = 0
 
         self._cluster_configs = cluster_configs
 
@@ -2610,6 +2612,7 @@ class MetricsStore:
                     resolve_replica_scheduler_config,
                 )
                 from frontier.scheduler.utils.sram_budget import (
+                    build_decode_ffn_memory_metrics,
                     build_memory_budget_metrics,
                     resolve_sram_profile_contract_for_cluster,
                 )
@@ -2738,6 +2741,7 @@ class MetricsStore:
                     "usable_memory_utilization_percent": float(
                         usable_memory_utilization_percent
                     ),
+                    "utilization_percent": memory_budget_payload["utilization_percent"],
                     "breakdown": {
                         "attention_parameters": int(
                             num_attention_params_per_layer
@@ -2776,15 +2780,15 @@ class MetricsStore:
                     )
 
                 if cluster_type == ClusterType.DECODE_FFN:
-                    cluster_memory_info["weight_residency"] = {
-                        "streamed_ffn_layers": getattr(replica_config, "streamed_ffn_layers", 0),
-                        "resident_weight_bytes": model_weight_memory_bytes,
-                        "off_device_weight_bytes": param_counter.get_streamed_ffn_weight_bytes_per_device(),
-                        "planned_staging_buffer_bytes": memory_budget.staging_buffer_bytes,
-                        "resident_plus_buffer_bytes": memory_budget.resident_plus_buffer_bytes,
-                        "reserved_with_overhead_bytes": memory_budget.reserved_with_overhead_bytes,
-                        "measured_peak_bytes": None,
-                    }
+                    cluster_memory_info.update(
+                        build_decode_ffn_memory_metrics(
+                            replica_config, param_counter, memory_budget,
+                            num_replicas=cluster_config.num_replicas,
+                            layer_exec_window_sum_ms=self._decode_ffn_layer_exec_window_ms_sum,
+                            layer_exec_count=self._decode_ffn_layer_exec_count,
+                            predictor_config=getattr(cluster_config, "execution_time_predictor_config", None),
+                        )
+                    )
                 model_weight_memory[cluster_type.name] = cluster_memory_info
 
                 # Add cluster configuration to system architecture info
@@ -3932,6 +3936,11 @@ class MetricsStore:
         # and trace events should capture the start time of the stage execution.
         # Note: Op-level tracing is controlled by enable_op_level_tracing, NOT write_metrics
         if execution_time is not None:
+            if cluster_type == ClusterType.DECODE_FFN:
+                self._decode_ffn_layer_exec_window_ms_sum += float(
+                    execution_time.model_time_ms
+                )
+                self._decode_ffn_layer_exec_count += 1
             request_ids = (
                 [str(rid) for rid in batch_stage.request_ids] if batch_stage else []
             )

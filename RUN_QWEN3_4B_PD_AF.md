@@ -81,6 +81,11 @@ RUN_ID=g8_nvlink bash examples/architecture/pd-af-disagg/offline/qwen3_4b_pd_af.
 # 16 卡 NVLink 上界敏感性对照（需显式 override，输出 WARNING）或 RDMA 叠加固定延迟
 PYTHON_BIN=.venv/bin/python KV_PD_PLACEMENT=same_node KV_ALLOW_INFEASIBLE_PLACEMENT=1 \
 RUN_ID=sens_nvlink bash examples/architecture/pd-af-disagg/offline/qwen3_4b_pd_af.sh
+
+# 权重流式聚合争用与 DMA overlap 敏感性（默认 per_rank + none；double_buffer 需 stream-3）
+PYTHON_BIN=.venv/bin/python WEIGHT_STREAM_LAYERS=3 \
+WEIGHT_STREAM_BANDWIDTH_MODE=aggregate_limited WEIGHT_STREAM_OVERLAP_MODE=double_buffer \
+RUN_ID=s3_agg_dbl bash examples/architecture/pd-af-disagg/offline/qwen3_4b_pd_af.sh
 ```
 
 Metrics 输出到：
@@ -131,6 +136,28 @@ DECODE_FFN E2E       60.45 ms / 63 个后续 decode step
 
 stream-2 比 stream-3 少流一层，FFN residence 从 60.45 ms 降到 44.11 ms，因此默认仍取 stream-2。
 FFN residence 包含权重流式 + 每层 HostBounce CPU overhead + FFN allreduce，不是纯 FFN 计算；M2N 10.32 ms 是独立的 IB 段。
+
+### 权重流式争用与 DMA Overlap 敏感性（Issue #12）
+
+8 请求 burst（512/64 tok，1P×TP8 + 1A×TP8 + 1F×TP16，默认 `aggregate_limited` 取 1024 Gbps / 16 rank = 64 Gbps = 8 GB/s，每卡 2 die 共享 144 Gbps PCIe = 72 Gbps）：
+
+| 配置 | 有效每 rank 带宽 | 暂存缓冲 | 暴露 DMA/step | FFN E2E (ms) | TPOT (ms) | 输出 tok/s | 最大激活 batch (tok) |
+|---|---|---|---|---|---|---|---|
+| `stream-2` + `per_rank` + `none`（默认） | 144 Gbps (18 GB/s) | 1 (4.45 MiB) | 0.5188 ms | 44.11 | 2.381 | 2,988.46 | 228 |
+| `stream-2` + `per_rank` + `prefetch` | 144 Gbps | 1 | 0.5106 ms (-1.6%) | 43.59 | 2.373 | 2,997.56 | 228 |
+| `stream-2` + `double_buffer` | — | 2 (8.91 MiB) | — | **fail-fast**（34+2=36 层=160.31+10 > 170 MiB） | — | — | — |
+| `stream-2` + `aggregate_limited` + `none` | 64 Gbps (8 GB/s) | 1 | 1.1674 ms | 84.97 | 3.030 | 2,413.01 | 228 |
+| `stream-2` + `aggregate_limited` + `prefetch` | 64 Gbps | 1 | 1.1591 ms (-0.7%) | 84.45 | 3.022 | 2,418.94 | 228 |
+| `stream-3` + `per_rank` + `none` | 144 Gbps | 1 | 0.7782 ms | 60.45 | 2.641 | 2,728.21 | 474 |
+| `stream-3` + `per_rank` + `prefetch` | 144 Gbps | 1 | 0.7702 ms (-1.0%) | 59.95 | 2.633 | 2,735.57 | 474 |
+| `stream-3` + `per_rank` + `double_buffer` | 144 Gbps | 2 (8.91 MiB) | 0.7612 ms (-2.2%) | 59.38 | 2.624 | 2,743.88 | 228 |
+| `stream-3` + `aggregate_limited` + `none` | 64 Gbps | 1 | 1.7510 ms | 121.74 | 3.614 | 2,056.60 | 474 |
+| `stream-3` + `aggregate_limited` + `double_buffer` | 64 Gbps | 2 | 1.7340 ms (-1.0%) | 120.67 | 3.597 | 2,065.48 | 228 |
+| `stream-3` + `superlink` AR + `none` / `prefetch` / `double_buffer` | 144 Gbps | 1 / 1 / 2 | 0.778 / 0.705 / 0.622 ms | 69.48 / 64.83 / 59.63 | 2.784 / 2.710 / 2.628 | 2,603 / 2,666 / 2,740 | 474 / 474 / 228 |
+
+2× FFN 副本对照（`aggregate_limited` 64 Gbps/rank，每 16-rank HPP2 抽屉独立主机带宽）：
+- `2P×TP4 + 2A×TP4`（16 请求，`stream-3`）：1× FFN 饱和（`FFN_active=243.48 ms`，`TPOT=3.889 ms`，`3,798.57 tok/s`），扩至 2× FFN 后 `TPOT` 降至 `3.669 ms`（`-5.7%`）、吞吐升至 `4,004.46 tok/s`（`+5.4%`）。
+- `2P×TP2 + 4A×TP1`（32 请求，`stream-2`）：1× FFN（`FFN_active=339.87 ms`，`TPOT=5.399 ms`，`5,052.93 tok/s`）扩至 2× FFN 后 `TPOT` 降至 `4.314 ms`（`-20.1%`）、吞吐升至 `6,078.43 tok/s`（`+20.3%`）。
 
 ### 历史参考：366/23 GB/s + stream-0
 
@@ -226,6 +253,11 @@ DECODE_FFN E2E    47.830 ms / 63 个后续 decode step
 6. **PD 节点放置与 LUT 驱动 KV 传输计价（Issue #10）**
    - 新增 `frontier/kv_cache_transfer/link_profile.py` 与 `AnalyticalKVCacheTransferConfig` 放置/LUT 字段：`auto` 按 `P + D <= num_devices_per_node` 自动在 `NVLink_IntraNode` 与 `RDMA_IB_400G_Direct` 间切换（默认 `piecewise_linear`，可选 `linear_fit` 与 `extra_latency_ms`）；跨节点请求 `same_node` 默认 fail fast，显式开启 `allow_infeasible_placement_override` 放行并输出 `WARNING`。
    - `system_metrics.json` 的 `kv_cache_transfer_statistics` 与 `system_architecture_info.kv_cache_transfer_link` 输出 `link_type`、`pd_placement`、`placement_feasible`、`effective_bandwidth_gbps` 与 `topology_placement`。
+
+7. **物理 FFN 激活预算、权重流式争用/DMA overlap 与四口径利用率（Issue #12）**
+   - `frontier/scheduler/utils/sram_budget.py` 新增 `estimate_ffn_activation_budget()` 替换旧的 `parameter_memory_per_device // 100` 近似：按模型维度与并行度计算每 token 峰值存活激活（Qwen3-4B TP16 为 `3×2560×2 + 3×608×2 = 19,008 B/tok`，对应 `stream-2` 最多 `228` tok、`stream-3` 最多 `474` tok），并支持 `--cluster_config_decode_ffn_replica_config_ffn_activation_bytes_per_token` / `ffn_workspace_bytes`（脚本环境变量 `FFN_ACTIVATION_BYTES_PER_TOKEN` / `FFN_WORKSPACE_BYTES`）实测覆盖与 workspace OOM fail-fast。
+   - 新增 `frontier/scheduler/utils/weight_stream_model.py`：支持 `weight_stream_bandwidth_mode`（`per_rank` 默认 144 Gbps / `aggregate_limited` 按 $\min(\text{BW}_{\text{rank}}, \text{BW}_{\text{agg}}/N_{\text{active}}, \text{BW}_{\text{card}}/\min(\text{dies\_per\_card}, N_{\text{active}}))$ 限速）与 `weight_stream_overlap_mode`（`none` / `prefetch` / `double_buffer`），其中 `double_buffer` 物理预留 **2 个暂存缓冲**（TP16 下 `stream-2` 需 36 层超限 fail-fast，`stream-3` 需 35 层可行）；仅对 `prepare_inputs_e2e` 中的流式增量做缩放/重叠，不触碰 HostBounce PCIe 段。
+   - `system_metrics.json` 的 `model_weight_memory.DECODE_FFN` 同时在顶层 `utilization_percent` 与 `memory_budget.utilization_percent` 输出 `resident`、`resident+buffer`、`+10 MiB overhead` 对 `nominal 192 MiB / usable 170 MiB` 的全部口径，并附带 `activation_budget`、`weight_stream_model` 与 `staging_buffer_count`；`[ACTIVATION_MEMORY_CAPACITY]` 日志同步输出激活/工作区明细。
 
 ## 从 LUT 拟合的 analytical 参数与 KV LUT 口径
 

@@ -9,7 +9,9 @@ from frontier.entities.replica import Replica
 from frontier.logger import init_logger
 from frontier.scheduler.utils.sram_budget import (
     DeviceMemoryBudget,
+    FFNActivationBudget,
     SRAMProfileContract,
+    estimate_ffn_activation_budget,
 )
 from frontier.spec_decode import method_uses_lookahead_slots
 from frontier.types import ClusterType
@@ -116,9 +118,13 @@ class MemoryPlanner:
         staging_buffer_bytes = int(
             self._param_counter.get_ffn_streaming_buffer_bytes_per_device()
         )
+        staging_buffer_count = int(
+            self._param_counter.get_ffn_streaming_buffer_count()
+        )
         parameter_memory_per_device = int(self._get_parameter_memory_per_device())
         if parameter_memory_per_device < staging_buffer_bytes:
             staging_buffer_bytes = 0
+            staging_buffer_count = 0
         return DeviceMemoryBudget(
             nominal_memory_bytes=self.get_nominal_memory_bytes(),
             usable_memory_bytes=usable_bytes,
@@ -133,6 +139,7 @@ class MemoryPlanner:
             streamed_ffn_layers=int(
                 getattr(self._replica_config, "streamed_ffn_layers", 0) or 0
             ),
+            staging_buffer_count=staging_buffer_count,
         )
 
     @staticmethod
@@ -369,13 +376,9 @@ class MemoryPlanner:
 
         return num_blocks
 
-    def validate_decode_ffn_sram_budget(self, budget: DeviceMemoryBudget) -> None:
-        contract = self._sram_profile_contract
-        has_relaxed_override = bool(
-            hasattr(self._replica_config, "has_relaxed_memory_budget_override")
-            and self._replica_config.has_relaxed_memory_budget_override()
-        )
-        details: dict[str, object] = {
+    @staticmethod
+    def _sram_oom_details(budget: DeviceMemoryBudget, **extra: object) -> dict[str, object]:
+        return {
             "nominal_memory_bytes": budget.nominal_memory_bytes,
             "usable_memory_bytes": budget.usable_memory_bytes,
             "requested_memory_bytes": budget.requested_memory_bytes,
@@ -384,7 +387,17 @@ class MemoryPlanner:
             "non_kv_cache_overhead_bytes": budget.non_kv_cache_overhead_bytes,
             "available_activation_bytes": budget.available_memory_bytes,
             "streamed_ffn_layers": budget.streamed_ffn_layers,
+            "staging_buffer_count": budget.staging_buffer_count,
+            **extra,
         }
+
+    def validate_decode_ffn_sram_budget(self, budget: DeviceMemoryBudget) -> None:
+        contract = self._sram_profile_contract
+        has_relaxed_override = bool(
+            hasattr(self._replica_config, "has_relaxed_memory_budget_override")
+            and self._replica_config.has_relaxed_memory_budget_override()
+        )
+        details = self._sram_oom_details(budget)
         if budget.available_memory_bytes <= 0:
             self._raise_memory_oom(
                 reason="insufficient_activation_budget",
@@ -397,7 +410,8 @@ class MemoryPlanner:
                     f"requested {budget.requested_memory_bytes / BINARY_MIB_BYTES:.2f} MiB "
                     f"(usable {budget.usable_memory_bytes / BINARY_MIB_BYTES:.2f} MiB, "
                     f"nominal {budget.nominal_memory_bytes / BINARY_MIB_BYTES:.2f} MiB, "
-                    f"streamed_ffn_layers={budget.streamed_ffn_layers})."
+                    f"streamed_ffn_layers={budget.streamed_ffn_layers}, "
+                    f"staging_buffers={budget.staging_buffer_count})."
                 ),
                 details=details,
             )
@@ -405,8 +419,8 @@ class MemoryPlanner:
         is_all_resident_footprint = (
             budget.streamed_ffn_layers == 0
             or (
-                budget.streamed_ffn_layers == 1
-                and budget.staging_buffer_bytes > 0
+                budget.staging_buffer_count > 0
+                and budget.streamed_ffn_layers <= budget.staging_buffer_count
             )
         )
         csv_blocks_all_resident = (
@@ -451,6 +465,48 @@ class MemoryPlanner:
                     contract.weight_streaming_required if contract else None,
                 )
 
+    def get_decode_ffn_activation_budget(
+        self, budget: DeviceMemoryBudget
+    ) -> FFNActivationBudget:
+        """Compute physical FFN activation and workspace capacity from SRAM headroom."""
+        return estimate_ffn_activation_budget(
+            self._replica_config,
+            budget.available_memory_bytes,
+        )
+
+    def validate_decode_ffn_activation_budget(
+        self, budget: DeviceMemoryBudget
+    ) -> FFNActivationBudget:
+        """Validate decode-FFN SRAM budget, workspace, and >= 1-token activation capacity."""
+        self.validate_decode_ffn_sram_budget(budget)
+        act = self.get_decode_ffn_activation_budget(budget)
+        if not act.fits_workspace or act.max_batch_tokens_from_sram < 1:
+            if not act.fits_workspace:
+                msg = (
+                    "Decode-FFN fixed scratch workspace exceeds available SRAM headroom: "
+                    f"workspace={act.workspace_bytes / BINARY_MIB_BYTES:.2f} MiB >= "
+                    f"available={budget.available_memory_bytes / BINARY_MIB_BYTES:.2f} MiB."
+                )
+            else:
+                msg = (
+                    "Remaining decode-FFN SRAM headroom cannot fit even 1 token of activations: "
+                    f"remaining={act.remaining_for_tokens_bytes} B < "
+                    f"activation_bytes_per_token={act.activation_bytes_per_token} B "
+                    f"(workspace={act.workspace_bytes} B, source={act.source})."
+                )
+            self._raise_memory_oom(
+                reason="insufficient_activation_budget",
+                message=msg,
+                details=self._sram_oom_details(
+                    budget,
+                    workspace_bytes=act.workspace_bytes,
+                    remaining_for_tokens_bytes=act.remaining_for_tokens_bytes,
+                    activation_bytes_per_token=act.activation_bytes_per_token,
+                    activation_source=act.source,
+                ),
+            )
+        return act
+
     def get_max_batch_size(
         self,
         gpu_memory_utilization: Optional[float] = None,
@@ -479,17 +535,12 @@ class MemoryPlanner:
         memory_for_kv_cache = budget.available_memory_bytes
 
         # For clusters that do not use KV cache (e.g., DECODE_FFN),
-        # the batch size is bounded by an activation-memory proxy.
+        # bound the batch token capacity using physical FFN activation + workspace memory.
         if kv_cache_memory_per_device_per_request == 0:
             if self._cluster_type == ClusterType.DECODE_FFN:
-                self.validate_decode_ffn_sram_budget(budget)
-                estimated_memory_per_request = max(
-                    parameter_memory_per_device // 100,
-                    1024 * 1024,
-                )
-                number_of_requests = max(
-                    1, memory_for_kv_cache // estimated_memory_per_request
-                )
+                number_of_requests = self.validate_decode_ffn_activation_budget(
+                    budget
+                ).max_batch_tokens_from_sram
             else:
                 raise NotImplementedError(
                     f"Unsupported cluster_type: {self._cluster_type}"

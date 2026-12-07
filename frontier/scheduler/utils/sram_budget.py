@@ -262,6 +262,7 @@ class DeviceMemoryBudget:
     planning_overhead_bytes: int
     non_kv_cache_overhead_bytes: int
     streamed_ffn_layers: int = 0
+    staging_buffer_count: int = 0
 
     @property
     def resident_plus_buffer_bytes(self) -> int:
@@ -303,21 +304,29 @@ class DeviceMemoryBudget:
 def format_decode_ffn_budget_log(
     budget: DeviceMemoryBudget,
     sram_contract: Optional[SRAMProfileContract] = None,
+    activation_budget: Optional[Any] = None,
 ) -> str:
-    cap = max(0, budget.available_memory_bytes)
+    cap = max(0, activation_budget.remaining_for_tokens_bytes if activation_budget is not None else budget.available_memory_bytes)
     msg = (
         f"[ACTIVATION_MEMORY_CAPACITY] "
         f"nominal={budget.nominal_memory_bytes}B ({_mib(budget.nominal_memory_bytes):.2f} MiB), "
         f"usable={budget.usable_memory_bytes}B ({_mib(budget.usable_memory_bytes):.2f} MiB), "
         f"requested={budget.requested_memory_bytes}B ({_mib(budget.requested_memory_bytes):.2f} MiB), "
         f"resident={budget.resident_weight_bytes}B ({_mib(budget.resident_weight_bytes):.2f} MiB), "
-        f"staging_buffer={budget.staging_buffer_bytes}B ({_mib(budget.staging_buffer_bytes):.2f} MiB), "
+        f"staging_buffer={budget.staging_buffer_bytes}B ({_mib(budget.staging_buffer_bytes):.2f} MiB, buffers={budget.staging_buffer_count}), "
         f"resident_plus_buffer={budget.resident_plus_buffer_bytes}B ({_mib(budget.resident_plus_buffer_bytes):.2f} MiB), "
         f"planning_overhead={budget.planning_overhead_bytes}B ({_mib(budget.planning_overhead_bytes):.2f} MiB), "
         f"reserved_with_overhead={budget.reserved_with_overhead_bytes}B ({_mib(budget.reserved_with_overhead_bytes):.2f} MiB), "
         f"activation_capacity={cap}B ({_mib(cap):.2f} MiB), "
         f"streamed_ffn_layers={budget.streamed_ffn_layers}"
     )
+    if activation_budget is not None:
+        msg += (
+            f", activation_bytes_per_token={activation_budget.activation_bytes_per_token}B"
+            f", workspace_bytes={activation_budget.workspace_bytes}B"
+            f", max_batch_tokens_from_sram={activation_budget.max_batch_tokens_from_sram}"
+            f", activation_source={activation_budget.source}"
+        )
     if sram_contract is not None:
         msg += (
             f", csv_sram_fit_with_10mb_overhead={sram_contract.sram_fit_with_10mb_overhead}"
@@ -338,6 +347,8 @@ def build_memory_budget_metrics(budget: DeviceMemoryBudget) -> dict[str, Any]:
         "planning_overhead_bytes": int(budget.planning_overhead_bytes),
         "planning_overhead_mib": _mib(budget.planning_overhead_bytes),
         "non_kv_cache_overhead_bytes": int(budget.non_kv_cache_overhead_bytes),
+        "streamed_ffn_layers": int(budget.streamed_ffn_layers),
+        "staging_buffer_count": int(budget.staging_buffer_count),
         "resident_weight_bytes": int(budget.resident_weight_bytes),
         "staging_buffer_bytes": int(budget.staging_buffer_bytes),
         "resident_plus_buffer_bytes": int(budget.resident_plus_buffer_bytes),
@@ -351,11 +362,105 @@ def build_memory_budget_metrics(budget: DeviceMemoryBudget) -> dict[str, Any]:
             "resident_plus_buffer_of_nominal": budget.resident_plus_buffer_of_nominal_percent,
             "resident_of_usable": _pct(budget.resident_weight_bytes, budget.usable_memory_bytes),
             "resident_plus_buffer_of_usable": budget.resident_plus_buffer_of_usable_percent,
-            "reserved_with_overhead_of_nominal": _pct(
-                budget.reserved_with_overhead_bytes, budget.nominal_memory_bytes
-            ),
-            "reserved_with_overhead_of_usable": _pct(
-                budget.reserved_with_overhead_bytes, budget.usable_memory_bytes
-            ),
+            "reserved_with_overhead_of_nominal": _pct(budget.reserved_with_overhead_bytes, budget.nominal_memory_bytes),
+            "reserved_with_overhead_of_usable": _pct(budget.reserved_with_overhead_bytes, budget.usable_memory_bytes),
         },
+    }
+
+
+def validate_ffn_budget_bytes_override(value: object, field_name: str, *, allow_zero: bool) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or (value < 0 if allow_zero else value <= 0):
+        raise ValueError(f"{field_name} must be an integer {'>=' if allow_zero else '>'} 0, got={value!r}")
+    return int(value)
+
+
+@dataclass(frozen=True)
+class FFNActivationBudget:
+    activation_bytes_per_token: int
+    workspace_bytes: int
+    available_memory_bytes: int
+    remaining_for_tokens_bytes: int
+    max_batch_tokens_from_sram: int
+    fits_workspace: bool
+    source: str
+    activation_dtype_bytes: int
+    tensor_breakdown_bytes_per_token: dict[str, int]
+
+    def to_metrics_dict(self) -> dict[str, Any]:
+        return {
+            "activation_bytes_per_token": int(self.activation_bytes_per_token),
+            "workspace_bytes": int(self.workspace_bytes),
+            "available_memory_bytes": int(self.available_memory_bytes),
+            "remaining_for_tokens_bytes": int(self.remaining_for_tokens_bytes),
+            "max_batch_tokens_from_sram": int(self.max_batch_tokens_from_sram),
+            "fits_workspace": bool(self.fits_workspace),
+            "fits_single_token": bool(self.max_batch_tokens_from_sram >= 1),
+            "source": self.source,
+            "activation_dtype_bytes": int(self.activation_dtype_bytes),
+            "tensor_breakdown_bytes_per_token": dict(self.tensor_breakdown_bytes_per_token),
+        }
+
+
+def estimate_ffn_activation_budget(replica_config: Any, available_memory_bytes: int) -> FFNActivationBudget:
+    """Derive peak per-token FFN live activations + workspace from model_config."""
+    mc = replica_config.model_config
+    emb, gated, is_moe = int(getattr(mc, "embedding_dim", 0)), bool(getattr(mc, "use_gated_mlp", False)), bool(getattr(mc, "is_moe", False))
+    ffn_tp = max(1, int(getattr(replica_config, "moe_tensor_parallel_size", 1) or 1))
+    attn_tp = max(1, int(getattr(replica_config, "attn_tensor_parallel_size", 1) or 1))
+    ep = max(1, int(getattr(replica_config, "moe_expert_parallel_size", 1) or 1))
+    prec = mc.get_default_precision() if hasattr(mc, "get_default_precision") else None
+    b_act = max(1, int(math.ceil(float(getattr(prec, "bytes_per_element", 2.0) or 2.0))))
+    gate_up = 2 if gated else 1
+
+    bd: dict[str, int] = {"input_hidden": emb * b_act, "output_hidden": emb * b_act, "tp_allreduce_buffer": emb * b_act if ffn_tp > 1 else 0}
+    if not is_moe:
+        dim = int(getattr(mc, "dense_mlp_hidden_dim", None) or getattr(mc, "mlp_hidden_dim", 0) or 0)
+        local_dim = math.ceil(dim / ffn_tp) if dim > 0 else 0
+        bd["gate_up_intermediate"], bd["act_output"] = gate_up * local_dim * b_act, local_dim * b_act
+    else:
+        dim = int(getattr(mc, "routed_mlp_hidden_dim", None) or getattr(mc, "mlp_hidden_dim", 0) or 0)
+        topk = max(1, int(getattr(replica_config, "router_topk", 0) or getattr(mc, "num_experts_per_tok", 1) or 1))
+        slots, local_dim = max(1, math.ceil(topk / ep)), (math.ceil(dim / ffn_tp) if dim > 0 else 0)
+        bd["ep_dispatch_buffer"] = emb * b_act if ep > 1 else 0
+        bd["gate_up_intermediate"], bd["act_output"] = slots * gate_up * local_dim * b_act, slots * local_dim * b_act
+        share_dim = int(getattr(mc, "share_expert_dim", 0) or 0)
+        if share_dim > 0:
+            bd["shared_expert_intermediate"] = (gate_up + 1) * math.ceil(share_dim / attn_tp) * b_act
+
+    ov_act, ov_ws = getattr(replica_config, "ffn_activation_bytes_per_token", None), getattr(replica_config, "ffn_workspace_bytes", None)
+    act_bytes = validate_ffn_budget_bytes_override(ov_act, "ffn_activation_bytes_per_token", allow_zero=False) if ov_act is not None else max(1, sum(bd.values()))
+    ws_bytes = validate_ffn_budget_bytes_override(ov_ws, "ffn_workspace_bytes", allow_zero=True) if ov_ws is not None else 0
+    avail, rem = int(available_memory_bytes), int(available_memory_bytes) - ws_bytes
+    return FFNActivationBudget(
+        activation_bytes_per_token=act_bytes, workspace_bytes=ws_bytes, available_memory_bytes=avail,
+        remaining_for_tokens_bytes=rem, max_batch_tokens_from_sram=(rem // act_bytes) if rem > 0 else 0,
+        fits_workspace=rem > 0, source="measured_override" if (ov_act is not None or ov_ws is not None) else "analytical_ffn_formula",
+        activation_dtype_bytes=b_act, tensor_breakdown_bytes_per_token=bd,
+    )
+
+
+def build_decode_ffn_memory_metrics(
+    replica_config: Any, param_counter: Any, budget: DeviceMemoryBudget, *,
+    num_replicas: int, layer_exec_window_sum_ms: float = 0.0, layer_exec_count: int = 0, predictor_config: Any = None,
+) -> dict[str, Any]:
+    """Assemble DECODE_FFN residency, activation budget, and weight-stream metrics."""
+    from frontier.scheduler.utils.weight_stream_model import resolve_weight_stream_profile
+
+    ws_applied = bool(predictor_config is None or (not getattr(predictor_config, "skip_cpu_overhead_modeling", False) and not getattr(predictor_config, "enable_dummy_mode", False)))
+    obs_win = (layer_exec_window_sum_ms / float(layer_exec_count)) if layer_exec_count > 0 else None
+    profile = resolve_weight_stream_profile(replica_config, cluster_type=ClusterType.DECODE_FFN, num_replicas=num_replicas)
+    return {
+        "weight_residency": {
+            "streamed_ffn_layers": getattr(replica_config, "streamed_ffn_layers", 0),
+            "weight_stream_overlap_mode": getattr(replica_config, "weight_stream_overlap_mode", "none"),
+            "staging_buffer_count": budget.staging_buffer_count,
+            "resident_weight_bytes": budget.resident_weight_bytes,
+            "off_device_weight_bytes": param_counter.get_streamed_ffn_weight_bytes_per_device(),
+            "planned_staging_buffer_bytes": budget.staging_buffer_bytes,
+            "resident_plus_buffer_bytes": budget.resident_plus_buffer_bytes,
+            "reserved_with_overhead_bytes": budget.reserved_with_overhead_bytes,
+            "measured_peak_bytes": None,
+        },
+        "activation_budget": estimate_ffn_activation_budget(replica_config, budget.available_memory_bytes).to_metrics_dict(),
+        "weight_stream_model": profile.to_metrics_dict(observed_layer_exec_window_ms=obs_win, applied=ws_applied),
     }

@@ -263,6 +263,30 @@ class ClusterConfig(ClusterRoleConfigBuilder, ClusterTopologySummary):
             "mode_dependency": "pd-af-disaggregation",
         },
     )
+    decode_ffn_replica_config_ffn_activation_bytes_per_token: Optional[int] = field(
+        default=None, kw_only=True,
+        metadata={"help": "Measured peak FFN activation bytes/token per device for decode FFN.", "mode_dependency": "pd-af-disaggregation"},
+    )
+    decode_ffn_replica_config_ffn_workspace_bytes: Optional[int] = field(
+        default=None, kw_only=True,
+        metadata={"help": "Measured fixed FFN scratch workspace bytes per device for decode FFN.", "mode_dependency": "pd-af-disaggregation"},
+    )
+    decode_ffn_replica_config_weight_stream_bandwidth_mode: Optional[str] = field(
+        default=None, kw_only=True,
+        metadata={"help": "Weight-stream bandwidth mode ('per_rank' or 'aggregate_limited') for decode FFN.", "mode_dependency": "pd-af-disaggregation"},
+    )
+    decode_ffn_replica_config_weight_stream_overlap_mode: Optional[str] = field(
+        default=None, kw_only=True,
+        metadata={"help": "Weight-stream DMA overlap mode ('none', 'prefetch', or 'double_buffer') for decode FFN.", "mode_dependency": "pd-af-disaggregation"},
+    )
+    decode_ffn_replica_config_weight_stream_aggregate_bandwidth_gbps: Optional[float] = field(
+        default=None, kw_only=True,
+        metadata={"help": "Host DDR / PCIe RC aggregate weight-stream bandwidth cap (Gbps) for decode FFN.", "mode_dependency": "pd-af-disaggregation"},
+    )
+    decode_ffn_replica_config_weight_stream_per_card_bandwidth_gbps: Optional[float] = field(
+        default=None, kw_only=True,
+        metadata={"help": "Per-card PCIe weight-stream bandwidth cap (Gbps) for decode FFN.", "mode_dependency": "pd-af-disaggregation"},
+    )
     decode_ffn_replica_config_num_pipeline_stages: Optional[int] = field(
         default=None,
         metadata={
