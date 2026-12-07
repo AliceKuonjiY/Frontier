@@ -1,4 +1,4 @@
-"""Run the matched 16-card system comparison or the B32 DA/DF bandwidth sweep."""
+"""Run the matched 16-card comparison or the B32 HPP2 host/card PCIe bandwidth sweep."""
 
 import argparse
 from collections import defaultdict
@@ -11,12 +11,13 @@ import shutil
 import subprocess
 import sys
 
-from config import command_for, load_upstream_driver
+from config import PROFILE_PREFIX, command_for, load_upstream_driver, set_value
 from metrics import ARMS, audit_run, read_rows, summarize, summarize_smoke_components, write_rows
+from pcie import NETWORK_GB_S, PCIE_RATES_GB_S, audit_pcie, make_pcie_profile, summarize_pcie
 
 
 HERE = Path(__file__).resolve().parent
-BASE_COMMIT = "9c7c0898bbffae3830bb7eb9c06ca3c860f0d441"
+BASE_COMMIT = "a1afa39dabdf998c350cbf9119fdef9fafd493c1"
 RUNS = {f"PD-B{batch}-R{index:02d}": batch for batch in (16, 32, 64) for index in range(1, 6)}
 SWEEP_RUN = "PD-B32-R01"
 
@@ -55,6 +56,8 @@ def prepare(args, traces):
         "mode": args.mode, "run_ids": sorted(traces),
         "inputs_sha256": {key: hashlib.sha256(path.read_bytes()).hexdigest() for key, path in inputs.items()},
     }
+    if args.mode == "sweep":
+        manifest.update(da_df_network_GB_s=NETWORK_GB_S, hpp2_pcie_GB_s=PCIE_RATES_GB_S)
     (args.output / "inputs.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     folder = args.output / "traces"
     folder.mkdir()
@@ -66,10 +69,14 @@ def prepare(args, traces):
         } for row in rows])
 
 
-def run_trial(args, driver, arm, run_id, trace, gbps, folder):
+def run_trial(args, driver, arm, run_id, trace, gbps, folder, pcie_rate=None):
     folder.mkdir(parents=True)
     command = command_for(driver, args.repo, args.output, arm, run_id, len(trace),
                           args.output / "traces" / f"{run_id}.csv", folder, args.workers, gbps)
+    single_token_ms = (0.0, 0.0)  # The H200 control uses direct RDMA and resident weights.
+    if pcie_rate is not None:
+        profile, single_token_ms = make_pcie_profile(args.repo, folder, pcie_rate)
+        set_value(command, PROFILE_PREFIX + "cpu_overhead_kernel_only_input_file", profile)
     (folder / "command.json").write_text(json.dumps(command, indent=2), encoding="utf-8")
     env = dict(os.environ, PYTHONUTF8="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1", OMP_NUM_THREADS="1")
     log_path = folder / "console.log"
@@ -78,27 +85,22 @@ def run_trial(args, driver, arm, run_id, trace, gbps, folder):
     if completed.returncode:
         raise RuntimeError(f"Frontier exited {completed.returncode} for {run_id}/{arm}; see {log_path}")
     summary = audit_run(arm, run_id, trace, folder, gbps)
-    print(f"{arm} {run_id} {gbps / 8:g} GB/s   {summary['output_tps']:.3f} tokens/s", flush=True)
+    if args.mode == "sweep":
+        audit_pcie(folder, summary, pcie_rate, single_token_ms)
+        print(f"{folder.name} {run_id}: {summary['output_tps']:.3f} output tokens/s", flush=True)
+    else:
+        print(f"{arm} {run_id} {gbps / 8:g} GB/s   {summary['output_tps']:.3f} tokens/s", flush=True)
     return summary
 
 
 def sweep(args, driver, trace):
-    results = {}
-    for gbps in (72, 144, 288):
-        for arm in ARMS:
-            folder = args.output / f"{arm}_{gbps}Gbps"
-            results[arm, gbps] = run_trial(args, driver, arm, SWEEP_RUN, trace, gbps, folder)
-    baseline = results[ARMS[0], 144]["output_tps"]
-    rows = []
-    for gbps in (72, 144, 288):
-        h200, hpp2 = (results[arm, gbps]["output_tps"] for arm in ARMS)
-        rows.append({
-            "run_id": SWEEP_RUN, "link_GB_per_s": gbps / 8,
-            "h200_output_tps": h200, "hpp2_output_tps": hpp2,
-            "gain_both_links_at_rate_pct": 100 * (hpp2 / h200 - 1),
-            "gain_vs_h200_at_18GBps_pct": 100 * (hpp2 / baseline - 1),
-        })
-    write_rows(args.output / "link_sweep.csv", rows)
+    network_gbps = NETWORK_GB_S * 8
+    control = run_trial(args, driver, ARMS[0], SWEEP_RUN, trace, network_gbps, args.output / "h200_control")
+    scenarios = []
+    for rate in PCIE_RATES_GB_S:
+        folder = args.output / f"hpp2_pcie_{rate}"
+        scenarios.append(run_trial(args, driver, ARMS[1], SWEEP_RUN, trace, network_gbps, folder, rate))
+    summarize_pcie(args.output, control, scenarios)
 
 
 def main():

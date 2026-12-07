@@ -19,6 +19,7 @@ from sklearn.model_selection import GridSearchCV
 import numpy as np
 
 from frontier.logger import init_logger
+from frontier.config.execution_time_predictor_config import normalize_sol_timing_bound
 from frontier.config.precision_type import PrecisionType
 from frontier.config.config import RandomForrestExecutionTimePredictorConfig, LinearRegressionExecutionTimePredictorConfig
 from frontier.types import MeasurementType
@@ -320,6 +321,15 @@ class BaseTrainer(ABC):
             'nccl_cpu_launch_overhead_ms': config.nccl_cpu_launch_overhead_ms,
             'nccl_cpu_skew_overhead_per_device_ms': config.nccl_cpu_skew_overhead_per_device_ms,
         }
+
+        sol_timing_bound = normalize_sol_timing_bound(
+            getattr(config, 'sol_timing_bound', 'default')
+        )
+        if sol_timing_bound != 'default':
+            raise ValueError(
+                f"Standalone BaseTrainer only supports sol_timing_bound='default' "
+                f"(got {sol_timing_bound!r}); train/cache non-default SOL bounds via the simulator predictor."
+            )
 
         # Category 4: ML Hyperparameters (type-specific)
         if hasattr(config, 'num_estimators'):  # Random Forest

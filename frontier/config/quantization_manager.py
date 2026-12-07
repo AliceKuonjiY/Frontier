@@ -5,7 +5,7 @@ import math
 import json
 import threading
 from pathlib import Path
-from typing import Dict, Optional, Set, Any, List, Mapping
+from typing import Dict, Optional, Set, Any, List, Mapping, Sequence
 
 from frontier.attention.families import (
     DENSE_ATTENTION_FAMILY,
@@ -20,6 +20,34 @@ from frontier.operators.spec import OperatorFamilySpec
 from frontier.types import ClusterType
 
 logger = init_logger(__name__)
+
+TIMING_SOURCE_MEASURED = "measured"
+TIMING_SOURCE_ESTIMATED_SOL = "estimated_sol"
+TIMING_SOURCE_ESTIMATED_SOL_SERIAL = "estimated_sol_serial"
+TIMING_SOURCE_DUMMY = "dummy"
+TIMING_SOURCE_MISSING = "missing"
+TIMING_SOURCE_NOT_LOADED = "not_loaded"
+
+_TIMING_SOURCE_PRECEDENCE = {
+    TIMING_SOURCE_DUMMY: 0,
+    TIMING_SOURCE_MISSING: 1,
+    TIMING_SOURCE_ESTIMATED_SOL_SERIAL: 2,
+    TIMING_SOURCE_ESTIMATED_SOL: 3,
+    TIMING_SOURCE_MEASURED: 50,
+    TIMING_SOURCE_NOT_LOADED: 100,
+}
+
+
+def aggregate_timing_source(sources: Sequence[str]) -> str:
+    """Summarize timing sources across clusters (non-measured outranks measured)."""
+    cleaned = [str(s).strip().lower() for s in sources if str(s).strip()]
+    if not cleaned:
+        return TIMING_SOURCE_NOT_LOADED
+    return min(set(cleaned), key=lambda item: (_TIMING_SOURCE_PRECEDENCE.get(item, 25), item))
+
+
+def format_timing_source_by_cluster(cluster_sources: Mapping[str, str]) -> str:
+    return ";".join(f"{c}={cluster_sources[c]}" for c in sorted(cluster_sources))
 
 
 def _attention_compute_operations() -> List[str]:
@@ -96,6 +124,8 @@ class QuantizationManager:
             self._operation_speedup_factors: Dict[str, float] = {}
             self._operation_precision_sources: Dict[str, str] = {}
             self._operation_data_sources: Dict[str, str] = {}
+            self._timing_sources_by_scope: Dict[Optional[str], Dict[str, str]] = {}
+            self._dummy_mode_active: bool = False
             self._operation_approximation_factors: Dict[str, float] = {}
             self._operation_profiling_precision: Dict[str, PrecisionType] = {}
             self._cluster_overrides: Dict[ClusterType, Dict[str, PrecisionType]] = {}
@@ -167,6 +197,8 @@ class QuantizationManager:
             self._operation_speedup_factors = {}
             self._operation_precision_sources = {}
             self._operation_data_sources = {}
+            self._timing_sources_by_scope = {}
+            self._dummy_mode_active = False
             self._operation_approximation_factors = {}
             self._operation_profiling_precision = {}
             self._cluster_overrides = {}
@@ -179,6 +211,47 @@ class QuantizationManager:
                 "Op-level quantization config disabled; awaiting model config setup"
             )
 
+    @staticmethod
+    def _build_model_config_identity(
+        model_config: BaseModelConfig,
+    ) -> tuple[Dict[str, Any], bool]:
+        get_num_gdn_layers = getattr(model_config, "get_num_gdn_layers", None)
+        active_gdn = bool(
+            get_num_gdn_layers() if get_num_gdn_layers is not None else 0
+        )
+        quantization_config = (
+            model_config.quantization_config.to_dict()
+            if model_config.quantization_config is not None
+            else None
+        )
+        if (
+            quantization_config is not None
+            and quantization_config.get("quantized_operations") is None
+        ):
+            quantization_config.pop("quantized_operations")
+        identity = {
+            "source": "model_config",
+            "model_name": model_config.get_name(),
+            "torch_dtype": model_config.torch_dtype,
+            "quantization_config": quantization_config,
+            "quant_signature": model_config.get_quant_signature(),
+        }
+        return identity, active_gdn
+
+    def ensure_configured_from_model_config(self, model_config: BaseModelConfig) -> None:
+        """Configure only if not already configured for ``model_config`` (preserves multi-cluster metadata)."""
+        if model_config is None:
+            raise ValueError("Model config is required for quantization setup.")
+        expected_identity, expected_gdn = self._build_model_config_identity(model_config)
+        with self._lock:
+            if (
+                self._config_path == "model_config"
+                and self._config == expected_identity
+                and self._active_gdn_operations == expected_gdn
+            ):
+                return
+        self.configure_from_model_config(model_config)
+
     def configure_from_model_config(self, model_config: BaseModelConfig) -> None:
         if model_config is None:
             raise ValueError("Model config is required for quantization setup.")
@@ -188,10 +261,10 @@ class QuantizationManager:
             # describe the configured model.  In particular, dense runs must
             # not gain hybrid-only GDN rows merely because the shared registry
             # knows about the GDN family.
-            get_num_gdn_layers = getattr(model_config, "get_num_gdn_layers", None)
-            self._active_gdn_operations = bool(
-                get_num_gdn_layers() if get_num_gdn_layers is not None else 0
+            expected_identity, expected_gdn = self._build_model_config_identity(
+                model_config
             )
+            self._active_gdn_operations = expected_gdn
             self._config_path = "model_config"
             self._default_precision = model_config.get_default_precision()
             self._profiling_precision = self._default_precision
@@ -199,6 +272,8 @@ class QuantizationManager:
             self._operation_speedup_factors = {}
             self._operation_precision_sources = {}
             self._operation_data_sources = {}
+            self._timing_sources_by_scope = {}
+            self._dummy_mode_active = False
             self._operation_approximation_factors = {}
             self._operation_profiling_precision = {}
             self._cluster_overrides = {}
@@ -237,27 +312,11 @@ class QuantizationManager:
                     self._operation_precisions[op_name] = quant_precision
                     self._operation_precision_sources[op_name] = "quantization_config"
 
-            quantization_config = (
-                model_config.quantization_config.to_dict()
-                if model_config.quantization_config is not None
-                else None
-            )
             # Keep the persisted config identity compatible for models that
             # do not opt into the new per-operation selector.  A null optional
             # field is semantically the historical default and must not turn
             # every existing MoE artifact into a new fidelity result.
-            if (
-                quantization_config is not None
-                and quantization_config.get("quantized_operations") is None
-            ):
-                quantization_config.pop("quantized_operations")
-            self._config = {
-                "source": "model_config",
-                "model_name": model_config.get_name(),
-                "torch_dtype": model_config.torch_dtype,
-                "quantization_config": quantization_config,
-                "quant_signature": model_config.get_quant_signature(),
-            }
+            self._config = expected_identity
 
             logger.info(
                 "Quantization configured from model config: model=%s default=%s quant_method=%s",
@@ -405,6 +464,48 @@ class QuantizationManager:
             "communication_operations": comm_ops,
         }
 
+    def clear_timing_sources(self) -> None:
+        """Reset recorded per-run timing provenance."""
+        with self._lock:
+            self._timing_sources_by_scope = {}
+            self._dummy_mode_active = False
+
+    def _record_operation_timing_source(
+        self,
+        op_name: str,
+        timing_source: str,
+        *,
+        cluster_type: Optional[ClusterType] = None,
+    ) -> None:
+        scope = cluster_type.name if cluster_type is not None else None
+        self._timing_sources_by_scope.setdefault(scope, {})[op_name] = (
+            str(timing_source).strip().lower() or TIMING_SOURCE_MEASURED
+        )
+
+    def register_dummy_mode_timing_sources(
+        self,
+        operation_names: Optional[List[str]] = None,
+        *,
+        cluster_type: Optional[ClusterType] = None,
+    ) -> None:
+        with self._lock:
+            self._dummy_mode_active = True
+            ops = operation_names if operation_names is not None else [
+                op for op in self._supported_operations.get("compute_operations", [])
+                if op not in self._GDN_OPERATION_NAMES or self._active_gdn_operations
+            ]
+            for op in ops:
+                if self._is_operation_supported(op):
+                    self._record_operation_timing_source(op, TIMING_SOURCE_DUMMY, cluster_type=cluster_type)
+
+    def get_cluster_operation_timing_sources(self) -> Dict[str, Dict[str, str]]:
+        with self._lock:
+            return {
+                scope: dict(ops)
+                for scope, ops in self._timing_sources_by_scope.items()
+                if scope is not None
+            }
+
     def register_profiling_metadata(
         self,
         operation_names: List[str],
@@ -413,8 +514,11 @@ class QuantizationManager:
         expected_quant_signature: str,
         file_path: str,
         profiling_precision_by_op: Optional[Mapping[str, PrecisionType]] = None,
+        timing_source_by_op: Optional[Mapping[str, str]] = None,
+        cluster_type: Optional[ClusterType] = None,
     ) -> None:
         precision_by_op = profiling_precision_by_op or {}
+        timing_sources = timing_source_by_op or {}
         for op_name in operation_names:
             if not self._is_operation_supported(op_name):
                 registry_path = self.DEFAULT_CONFIG_DIR / self.REGISTRY_FILE
@@ -424,10 +528,14 @@ class QuantizationManager:
             op_profiling_precision = precision_by_op.get(
                 op_name, profiling_precision
             )
+            op_timing_source = timing_sources.get(op_name, TIMING_SOURCE_MEASURED)
             target_precision = self.get_precision(op_name)
             precision_match = target_precision == op_profiling_precision
             quant_match = profiling_quant_signature == expected_quant_signature
             with self._lock:
+                self._record_operation_timing_source(
+                    op_name, op_timing_source, cluster_type=cluster_type
+                )
                 self._operation_profiling_precision[op_name] = op_profiling_precision
                 if precision_match:
                     self._operation_data_sources[op_name] = "profiling"
@@ -492,18 +600,36 @@ class QuantizationManager:
     def get_operation_precision_metadata(self) -> List[Dict[str, Any]]:
         metadata = []
         compute_ops = self._supported_operations.get("compute_operations", [])
+        default_timing_source = (
+            TIMING_SOURCE_DUMMY if self._dummy_mode_active else TIMING_SOURCE_NOT_LOADED
+        )
         for op_name in sorted(compute_ops):
             if op_name in self._GDN_OPERATION_NAMES and not self._active_gdn_operations:
                 continue
             precision = self.get_precision(op_name)
             data_source = self._operation_data_sources.get(op_name, "profiling")
             approx_factor = self._operation_approximation_factors.get(op_name)
+            scoped = [
+                ops[op_name]
+                for ops in self._timing_sources_by_scope.values()
+                if op_name in ops
+            ]
+            timing_source = aggregate_timing_source(scoped) if scoped else default_timing_source
+            cluster_sources = {
+                scope: ops[op_name]
+                for scope, ops in self._timing_sources_by_scope.items()
+                if scope is not None and op_name in ops
+            }
             metadata.append(
                 {
                     "operation": op_name,
                     "precision": precision.name,
                     "data_source": data_source,
                     "approximation_factor": approx_factor,
+                    "timing_source": timing_source,
+                    "timing_source_by_cluster": format_timing_source_by_cluster(
+                        cluster_sources
+                    ),
                 }
             )
         return metadata

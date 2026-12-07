@@ -3,10 +3,31 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import List, Optional
+import math
+from typing import Any, List, Optional
 
 from frontier.config.base_poly_config import BasePolyConfig
 from frontier.types import ExecutionTimePredictorType
+
+VALID_SOL_TIMING_BOUNDS: tuple[str, ...] = ("default", "roofline", "serial")
+
+
+def normalize_sol_timing_bound(raw: Any, *, field_name: str = "sol_timing_bound") -> str:
+    if isinstance(raw, bool) or raw is None or str(raw).strip().lower() not in VALID_SOL_TIMING_BOUNDS:
+        raise ValueError(f"{field_name} must be one of {list(VALID_SOL_TIMING_BOUNDS)}, got {raw!r}")
+    return str(raw).strip().lower()
+
+
+def validate_kernel_gap_us(value: Any, *, field_name: str = "kernel_gap_us") -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a finite, non-negative number, got {value!r}")
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} must be a finite, non-negative number, got {value!r}") from exc
+    if not math.isfinite(numeric) or numeric < 0.0:
+        raise ValueError(f"{field_name} must be a finite, non-negative number, got {value!r}")
+    return numeric
 
 
 @dataclass
@@ -84,6 +105,14 @@ class BaseExecutionTimePredictorConfig(BasePolyConfig):
             "help": "Path to the mean device gap between kernels, per execution mode. "
             "When the file exists, kernel-only steps pay it once per launched kernel."
         },
+    )
+    kernel_gap_us: Optional[float] = field(
+        default=None,
+        metadata={"help": "Optional per-kernel device gap override in microseconds for kernel-only steps (overrides kernel_gap_input_file)."},
+    )
+    sol_timing_bound: str = field(
+        default="default",
+        metadata={"help": "Compute profiling SOL timing target: 'default', 'roofline', or 'serial'."},
     )
     k_fold_cv_splits: int = field(
         default=10,
@@ -274,6 +303,15 @@ class BaseExecutionTimePredictorConfig(BasePolyConfig):
                 raise ValueError(
                     f"{self.__class__.__name__}.{field_name} must be > 0, got={value!r}"
                 )
+        if self.kernel_gap_us is not None:
+            self.kernel_gap_us = validate_kernel_gap_us(
+                self.kernel_gap_us,
+                field_name=f"{self.__class__.__name__}.kernel_gap_us",
+            )
+        self.sol_timing_bound = normalize_sol_timing_bound(
+            self.sol_timing_bound,
+            field_name=f"{self.__class__.__name__}.sol_timing_bound",
+        )
 
 
 

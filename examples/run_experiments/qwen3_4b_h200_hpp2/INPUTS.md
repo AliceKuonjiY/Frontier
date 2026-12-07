@@ -10,6 +10,6 @@
 | `inputs/profiles/linear_op_kernel_only.csv` | AI Lab 回传的 H200 分片线性算子及 MLP 内核时间（ms）。 | 实验 1、3、4。 |
 | `inputs/profiles/cpu_overheads.csv`、`cpu_overheads_kernel_only.csv`、`kernel_gap.csv` | AI Lab 回传的 H200 主机开销及 kernel gap 表，字节内容保留原样。 | 实验 1；具体读表参数见 `pd/config.json`。 |
 
-其他输入取自同一提交的 Frontier `data/profiling/`。H200 的 Attention 表和模型配置随上游仓库提供。HPP2 的 TP16 计算、die-to-die 归约、权重流式与端点开销采用上游估算。通信实验扫描的是解析模型的链路有效带宽，详见 `pdaf/config.py`。
+其他输入取自同一提交的 Frontier `data/profiling/`。H200 的 Attention 表和模型配置随上游仓库提供。HPP2 的 TP16 计算、die-to-die 归约、权重流式与端点开销采用上游估算。实验 4 读取 `data/profiling/cpu_overhead/hpp2_16rank/Qwen3-4B/cpu_overheads_kernel_only_stream2.csv`。这张 18 GB/s 基线表的输入准备时间已包含激活搬入和两层流式权重加载，输出处理时间包含激活搬出。扫描时只缩放表中 TP16 的这两项。两套部署的 DA↔DF 跨机网络始终为每方向 18 GB/s。[实验说明](pdaf/README.md)
 
-`reference/` 是这版配置的对照答案。PD 与 16 卡系统各有逐轮和分组两张表，独立 FFN 有一张六档表，通信有一张三档带宽表。运行时模拟器使用 `inputs/` 和上游 profile；`verify.py` 在产生结果后才读取对照答案。`tables.json` 记录每个输入文件及参考表的 SHA-256 和数据行数，可用 `python check_data.py` 核对。
+`reference/` 保存参考结果。PD 与 16 卡整机对照各有逐轮和分组两张表，独立 FFN 有一张六档表。实验 4 的 `pcie_sweep.csv` 含四档 PCIe 带宽及相对同一全 H200 对照的吞吐变化，`pcie_rounds.csv` 含一次全 H200 和四次异构运行的明细。仿真使用 `inputs/` 和上游 profile。`verify.py` 在产生输出后与参考结果逐项核对。`tables.json` 记录 7 张输入表和 7 张参考表的 SHA-256 与数据行数，可用 `python check_data.py` 核对。

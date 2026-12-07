@@ -1201,6 +1201,7 @@ class ExecutionTime(BaseEntity):
         self._residual_time = copy(self._residual_time)
         self._op_times = dict(self._op_times)
         self._op_time_attr_values = dict(self._op_time_attr_values)
+        self._kernel_gap_times = dict(self._kernel_gap_times)
 
     def _require_mutable(self) -> None:
         """Allow numerical edits only before publication into a stage."""

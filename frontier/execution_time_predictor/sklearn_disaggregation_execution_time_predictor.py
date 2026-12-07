@@ -1622,9 +1622,11 @@ class SklearnDisaggregationExecutionTimePredictor(SklearnMoEExecutionTimePredict
             # Post-attention layernorm runs on attention cluster in Step3
             mlp_norm_time = self._get_mlp_norm_layer_act_execution_time(batch)
             # Get residual add time (first residual connection after attention)
-            add_attn_residual_time = self._get_add_layer_act_execution_time(batch)
-            if architecture_profile.skip_decode_attn_residual:
-                add_attn_residual_time = 0.0
+            add_attn_residual_time = (
+                0.0
+                if architecture_profile.skip_decode_attn_residual
+                else self._get_add_layer_act_execution_time(batch)
+            )
             tp_allreduce_time = self._predict_one_op_time(
                 "tensor_parallel_communication_time",
                 communication_time.tensor_parallel_time,

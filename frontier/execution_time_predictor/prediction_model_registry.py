@@ -12,6 +12,7 @@ import pandas as pd
 import pickle
 
 from fasteners import InterProcessReaderWriterLock
+from frontier.config.execution_time_predictor_config import normalize_sol_timing_bound
 from frontier.execution_time_predictor.cache_io import atomic_pickle_dump
 from frontier.execution_time_predictor.prediction_model_identity import (
     MIGRATION_HELP_COMMAND,
@@ -90,6 +91,12 @@ class PredictionModelRegistry:
             'nccl_cpu_launch_overhead_ms': config.nccl_cpu_launch_overhead_ms,
             'nccl_cpu_skew_overhead_per_device_ms': config.nccl_cpu_skew_overhead_per_device_ms,
         }
+
+        sol_timing_bound = normalize_sol_timing_bound(
+            getattr(config, 'sol_timing_bound', 'default')
+        )
+        if sol_timing_bound != 'default':
+            hash_relevant_params['sol_timing_bound'] = sol_timing_bound
 
         # Category 4: ML Hyperparameters (type-specific)
         if hasattr(config, 'num_estimators'):  # Random Forest
@@ -510,21 +517,20 @@ class PredictionModelRegistry:
             for model_name, _identity in self._contract_model_registry(family_name)
         )
         scoped_models = getattr(self, "_cluster_scoped_models", None) or {}
-        scoped_norm = (
-            scoped_models.get(
-                (family_name, cluster_type, "post_attention_layernorm")
-            )
+        scoped_for_cluster = (
+            {
+                model_name: model
+                for (fam, ctype, model_name), model in scoped_models.items()
+                if fam == family_name and ctype == cluster_type
+            }
             if cluster_type is not None
-            else None
+            else {}
         )
         models: Dict[str, BaseEstimator] = {}
         for model_name in sorted(names):
-            if (
-                model_name == "post_attention_layernorm"
-                and scoped_norm is not None
-            ):
-                # The role-local model is authoritative; do not look up the
-                # bare FFN-cluster key that PD-AF would otherwise leak.
+            if model_name in scoped_for_cluster:
+                # Cluster-scoped models are authoritative for this cluster role
+                # and must not read or collide with another cluster's bare key.
                 continue
             if self._is_ffn_typed_model_for_cluster(cluster_type, model_name):
                 continue
@@ -572,8 +578,7 @@ class PredictionModelRegistry:
                         f"CPU overhead models in family '{family_name}' have multiple "
                         "cluster scopes; use get_models_for_cluster()."
                     )
-        if scoped_norm is not None:
-            models["post_attention_layernorm"] = scoped_norm
+        models.update(scoped_for_cluster)
         return models
 
     def get_model(

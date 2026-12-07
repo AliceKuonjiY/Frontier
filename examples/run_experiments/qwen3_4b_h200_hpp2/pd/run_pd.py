@@ -100,7 +100,7 @@ def worker(repo, folder):
         raise RuntimeError(f"Frontier was imported from a different checkout than {repo}")
     defaults = RandomForrestExecutionTimePredictorConfig()
     if any(getattr(defaults, key) != value for key, value in RF_GRID.items()):
-        raise ValueError("Frontier RF defaults differ from the reviewed 9c7c089 grid")
+        raise ValueError("Frontier RF defaults differ from the grid used for this experiment")
     routes = {int(r["session_id"]): r for r in read_csv(folder / "routes.csv")}
     native_place = RoundRobinClusterScheduler._schedule_lane_round_robin
 

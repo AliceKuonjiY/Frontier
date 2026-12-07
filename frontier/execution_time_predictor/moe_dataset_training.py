@@ -40,6 +40,8 @@ from sklearn.base import BaseEstimator
 from typing import Any, Dict, List, Optional
 
 
+from frontier.types import ClusterType
+
 logger = init_logger(__name__)
 
 NUM_TOKENS_POST_PADDED_COLUMN = "time_stats.moe_grouped_gemm.num_tokens_post_padded"
@@ -442,6 +444,10 @@ class MoeDatasetTraining:
         return models
 
     def _register_additional_profiling_metadata_from_files(self) -> None:
+        if not getattr(self._model_config, "is_moe", False) or getattr(
+            self, "_cluster_type", None
+        ) == ClusterType.DECODE_ATTN:
+            return
         moe_input_file = self._moe_input_file
         model_names = _get_moe_family_model_names()
         if should_enable_prefill_hot_moe_gating_contract(

@@ -1,6 +1,6 @@
 # 纯 8 卡 H200 的 PD 准确度
 
-在 Frontier `9c7c089` 的 Python 仿真环境、仓库根目录运行。数据包根目录以 `DATA` 表示。
+在引擎基线 `a1afa39` 的 Frontier 仓库根目录运行。下方的 `DATA` 指向示例自带的 `inputs/` 目录。
 
 ```bash
 python examples/run_experiments/qwen3_4b_h200_hpp2/pd/run_pd.py --data DATA --output results/pd

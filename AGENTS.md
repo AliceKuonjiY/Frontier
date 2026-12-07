@@ -757,7 +757,7 @@ data/profiling/
 ```
 
 - `record_function` profiling writes the `*_kernel_only.csv` tables, which price CUDA Graph decode steps and the PD-AF decode roles. ROCm profiling writes `*_device_event.csv` tables instead.
-- `frontier.profiling.kernel_gap.main` writes `kernel_gap.csv`, the mean device idle time between kernels. While the file exists, kernel-only steps pay it once per kernel, and PD-AF, GDN, and speculative-decoding runs stop with an error.
+- `frontier.profiling.kernel_gap.main` writes `kernel_gap.csv`, the mean device idle time between kernels. While the file exists (or `kernel_gap_us` is set), kernel-only steps pay it once per kernel across co-location, PDD, and PD-AF (`DECODE_FFN` indexes by `moe_tensor_parallel_size`, other roles by `attn_tensor_parallel_size`); GDN and speculative-decoding runs still stop with an error.
 - `frontier.profiling.cpu_overhead.vllm_cpu_probe` builds the CPU-overhead tables from the CPU-probe logs of an instrumented vLLM run. CPU-overhead modeling is off by default (`skip_cpu_overhead_modeling=True`).
 - Checked-in H200 tables cover `llama2_7b_dense_example`, `Qwen3-30B-A3B-tiny`, and `Qwen3-235B-A22B` under `data/profiling/compute/h200/` and `data/profiling/cpu_overhead/h200_dgx/`. `tests/comparison/e2e_gate/` compares Frontier with vLLM on these models.
 
