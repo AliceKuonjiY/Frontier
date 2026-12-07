@@ -308,6 +308,53 @@ uv pip install --python .venv/bin/python -e .
 - **利用率**：当前 `system_metrics.json` 没有 cluster utilization 字段，
   CSV 写 `NA`，不要当 0 用。
 
+## 8.5 Event DAG 时长扫描（duration sweep）
+
+对 Qwen3-4B/HPP2 PD-AF 的某个 case 采样一次 event DAG，之后只改时长做快速
+what-if，不重新跑仿真：
+
+```sh
+python -m examples.run_experiments.event_dag_sweep \
+  --case p4d4_tp2 \
+  --output-dir outputs/event_dag_sweep/p4d4_tp2
+```
+
+命令会输出 `event_dag.json`、`event_dag_motifs.json`、`sweep_results.csv` 和
+`sweep_pareto.html`。常用参数：
+
+- `--num-requests N`：小规模冒烟；
+- `--cases-file PATH`：自定义 case 列表；
+- `--dry-run`：只打印底层 Frontier 命令；
+- `--dummy`：使用 dummy execution time predictor，快速检查流程；
+- `--reuse-graph`：复用已有 DAG，只重放新 case；
+- `--no-compress`：直接 sweep 完整 DAG，跳过 motif 压缩。
+
+`sweep` 只做 duration-only 重放；如果时长变化会影响 batching、admission、
+preemption 或 AF overlap 顺序，必须重新跑完整仿真。
+
+加上 `--validate-reference` 后，会对能映射到真实 Frontier 配置的 case 重跑
+完整仿真，并输出误差报告：
+
+```sh
+python -m examples.run_experiments.event_dag_sweep \
+  --case p4d4_tp2 \
+  --no-compress \
+  --validate-reference \
+  --reference-cases m2n_latency_plus_100us \
+  --output-dir outputs/event_dag_sweep/p4d4_tp2
+```
+
+`--no-compress` 可以跳过 motif 扫描，验证时推荐使用。
+
+reference 验证会输出 `reference_validation.json`、`reference_validation.csv`，
+以及 `reference/<case>/event_dag.json` 和对应的 `record.log`。默认映射覆盖
+M2N 和 KV 的 `add_edge_ms` case；其他 case 需要在 `--cases-file` 中显式提供
+`reference_args`（额外的 Frontier CLI 参数）。`--reuse-reference` 可以复用
+已录制的 reference，`--fail-on-reference-mismatch` 会让超差结果返回非零。
+
+完整参数、JSON 格式、误差判定、性能数据和排错见
+[Event DAG 详细使用说明](../../docs/general/event-dag-usage.md)。
+
 ## 9. 新增实验
 
 实验矩阵在 `run_pdaf_experiments.py` 的 `build_all_configs()` 里。  

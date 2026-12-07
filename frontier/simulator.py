@@ -49,6 +49,7 @@ class Simulator:
             self._time_limit = float("inf")
 
         self._event_queue = []
+        self._event_dag_recorder = None
         self._sequential_event_loggers = None
         self._sequential_log_cluster_type = None
 
@@ -647,6 +648,8 @@ class Simulator:
                     raise
                 event_duration = time_module.perf_counter() - event_start
                 self._profiler.record_event_processing(event_type_name, event_duration)
+                if self._event_dag_recorder is not None:
+                    self._event_dag_recorder.record_event(event, new_events)
                 if event_logger is not None:
                     complete_details = dict(event_details or {})
                     complete_details.update(event.to_dict())
@@ -1266,6 +1269,16 @@ class Simulator:
             )
 
         logger.info("Metrics output completed")
+
+    def set_event_dag_recorder(self, recorder) -> None:
+        """Attach a duration-only replay recorder to this sequential run."""
+
+        if getattr(self, "_parallel_mode", False):
+            raise ValueError(
+                "Event DAG recording is supported only in sequential simulation mode"
+            )
+        self._event_dag_recorder = recorder
+        recorder.record_roots(self._event_queue)
 
     def _add_event(self, event: BaseEvent) -> None:
         heapq.heappush(self._event_queue, (event._priority_number, event))

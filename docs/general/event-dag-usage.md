@@ -1,0 +1,2102 @@
+# Event DAG 详细使用说明
+
+本文是 `frontier.analysis.event_dag` 的完整使用手册，覆盖：
+
+- Event DAG 的采样、压缩、展开、重放和批量扫描；
+- `compare` 与 `--validate-reference` 的误差验证；
+- Qwen3-4B / HPP2 PD-AF 实验脚本集成；
+- JSON 格式、Python API、性能数据和常见问题。
+
+概览和最短路径见 [event-dag.md](event-dag.md)。
+
+---
+
+## 目录
+
+1. [适用范围与工作原理](#1-适用范围与工作原理)
+2. [环境准备](#2-环境准备)
+3. [快速开始](#3-快速开始)
+4. [record：采样事件 DAG](#4-record采样事件-dag)
+5. [compress / expand：模体压缩与展开](#5-compress--expand模体压缩与展开)
+6. [replay：duration-only 重放](#6-replayduration-only-重放)
+7. [compare：与完整仿真对比](#7-compare与完整仿真对比)
+8. [sweep：批量扫描](#8-sweep批量扫描)
+9. [Qwen3-4B / HPP2 集成](#9-qwen3-4b--hpp2-集成)
+10. [reference 验证](#10-reference-验证)
+11. [Python API](#11-python-api)
+12. [JSON 与 CSV 格式](#12-json-与-csv-格式)
+13. [性能与复杂度](#13-性能与复杂度)
+14. [限制与正确性边界](#14-限制与正确性边界)
+15. [常见问题与排错](#15-常见问题与排错)
+16. [推荐工作流](#16-推荐工作流)
+17. [术语表](#17-术语表)
+
+---
+
+## 1. 适用范围与工作原理
+
+### 1.1 它解决什么问题
+
+正常跑一次 Frontier 仿真需要：
+
+- 维护事件优先队列；
+- 执行 `handle_event()`；
+- 做 batch、admission、preemption、路由等调度决策；
+- 查询 execution time predictor；
+- 生成新事件并继续调度。
+
+如果只是想知道“某个 duration 改一点，端到端时间会变多少”，每次都重跑完整仿真很慢。
+
+Event DAG 的思路是：
+
+1. 先完整跑一次 sequential 仿真，记录所有事件及其依赖关系；
+2. 之后只改边上的时长，在保存好的 DAG 上重新计算事件时间；
+3. 用一次拓扑排序 + 最长路传播代替整个事件循环。
+
+### 1.2 重放公式
+
+对 DAG 中每个节点：
+
+```text
+根节点:   t'(v) = t(v)
+其他节点: t'(v) = max over 所有入边 (u -> v) [ t'(u) + d'(u, v) ]
+
+d'(u, v) = d(u, v) * scale(u, v) + add_ms(u, v) / 1000
+```
+
+其中：
+
+- `t(v)` 是采样时保存的事件时间；
+- `d(u,v)` 是采样时保存的边延迟；
+- `scale` 和 `add_ms` 来自本次 replay 的 override；
+- 根节点保持原时间，表示请求到达和外部事件不变。
+
+这等价于在 DAG 上做最长路动态规划。每个节点只依赖它的父节点，因此一次拓扑序遍历即可。
+
+### 1.3 什么时候有效
+
+有效条件：
+
+- DAG 拓扑不变；
+- 事件先后顺序不变；
+- 资源占用顺序不变；
+- 变化只体现为已有边的延迟变化；
+- 请求到达过程不变。
+
+如果时长变化导致 batching、admission、preemption、事件生成顺序或 PD-AF overlap 顺序改变，就必须重新跑完整仿真。
+
+### 1.4 主要能力
+
+| 能力       | 命令 / API                                 | 说明                               |
+| ---------- | ------------------------------------------ | ---------------------------------- |
+| 采样       | `record` / `record_simulation`             | 运行一次 sequential 仿真，保存 DAG |
+| 压缩       | `compress` / `compress_event_dag`          | 重复子图折叠成 motif 模板          |
+| 展开       | `expand` / `EventDAG.load`                 | 压缩图恢复成完整 DAG               |
+| 重放       | `replay` / `replay_event_dag`              | 只改 duration，重算事件时间        |
+| 压缩图重放 | `replay_compressed_event_dag`              | 不展开完整 DAG                     |
+| 对比       | `compare` / `compare_replay_to_reference`  | 与完整仿真 reference 比较误差      |
+| 批量扫描   | `sweep` / `sweep_event_dag`                | 一个 DAG 跑多个 duration case      |
+| Qwen 集成  | `examples.run_experiments.event_dag_sweep` | 固定 Qwen3-4B/HPP2 矩阵            |
+
+---
+
+## 2. 环境准备
+
+### 2.1 基本环境
+
+从仓库根目录运行：
+
+```bash
+cd Frontier
+export PYTHONPATH=$PWD
+```
+
+依赖：
+
+- Python 3.10+；
+- `plotly`：只有输出 Pareto HTML 时需要；
+- `pytest`：运行测试时需要；
+- 完整仿真所需的 profiling 数据和 predictor cache：只有 `record` 时需要，replay 不需要。
+
+### 2.2 是否需要 GPU
+
+不需要。DAG replay 是纯 CPU 的图计算，不调用 GPU，也不查询 execution time predictor。
+
+### 2.3 是否需要 predictor cache
+
+- `record`：需要，和正常仿真一样；
+- `replay` / `sweep`：不需要；
+- `--validate-reference`：需要，因为会重跑完整仿真。
+
+如果只是做结构冒烟，可以用 `--dummy` 跳过 predictor 训练和查询。
+
+### 2.4 磁盘和内存
+
+以 Qwen3-4B/HPP2 PD-AF、2 请求为例：
+
+```text
+完整 DAG JSON   约 56.7MB
+压缩 DAG JSON   约 20.3MB
+```
+
+128 请求的完整 DAG 会大很多，建议：
+
+- 使用压缩格式保存；
+- 只保留需要的 reference DAG；
+- 定期清理 `outputs/event_dag_sweep/` 下的历史目录。
+
+---
+
+## 3. 快速开始
+
+### 3.1 Qwen3-4B / HPP2 一键流程
+
+```bash
+python -m examples.run_experiments.event_dag_sweep \
+  --case p4d4_tp2 \
+  --dummy \
+  --num-requests 2 \
+  --no-compress \
+  --output-dir /tmp/qwen_dag_sweep
+```
+
+输出：
+
+```text
+/tmp/qwen_dag_sweep/
+├── event_dag.json
+├── sweep_results.json
+├── sweep_results.csv
+└── sweep_pareto.html
+```
+
+### 3.2 复用已采样 DAG
+
+```bash
+python -m examples.run_experiments.event_dag_sweep \
+  --case p4d4_tp2 \
+  --dummy \
+  --num-requests 2 \
+  --reuse-graph \
+  --no-compress \
+  --cases-file /tmp/my_cases.json \
+  --output-dir /tmp/qwen_dag_sweep
+```
+
+### 3.3 通用 CLI
+
+```bash
+# 1. 采样
+python -m frontier.analysis.event_dag record \
+  --graph /tmp/run_dag.json -- \
+  --simulation_mode offline \
+  --sys_arch co-location \
+  ...
+
+# 2. 单次重放
+python -m frontier.analysis.event_dag replay \
+  --graph /tmp/run_dag.json \
+  --scale-all 1.05 \
+  --out /tmp/replay.json
+
+# 3. 批量扫描
+python -m frontier.analysis.event_dag sweep \
+  --graph /tmp/run_dag.json \
+  --cases /tmp/sweep_cases.json \
+  --csv /tmp/sweep_results.csv \
+  --html /tmp/sweep_pareto.html
+```
+
+---
+
+## 4. record：采样事件 DAG
+
+### 4.1 命令格式
+
+```bash
+python -m frontier.analysis.event_dag record \
+  --graph /tmp/run_dag.json \
+  [--no-resource-edges] \
+  -- <frontier.main 的完整参数>
+```
+
+说明：
+
+- `--graph`：输出 DAG JSON 路径；
+- `--no-resource-edges`：只记录因果边，不记录资源边；
+- `--` 后面的参数原样传给 Frontier，和平时运行 `python -m frontier.main` 的参数一致；
+- 只支持 sequential 仿真；parallel cluster processing 会报错。
+
+### 4.2 参数表
+
+| 参数                  | 必填 | 说明                               |
+| --------------------- | ---- | ---------------------------------- |
+| `--graph PATH`        | 是   | 输出 EventDAG JSON                 |
+| `--no-resource-edges` | 否   | 禁用资源边，只保留因果边           |
+| `--`                  | 建议 | 分隔 recorder 参数和 Frontier 参数 |
+
+### 4.3 如何得到 Frontier 参数
+
+最可靠的方式是从现有实验脚本复制：
+
+```bash
+# 查看脚本里实际执行的 frontier.main 参数
+sed -n '1,220p' examples/architecture/co-location/offline/dense_model_basic.sh
+```
+
+然后把 `python -m frontier.main` 后面的参数原样放到 `record --graph ... --` 后面。
+
+例如一个最小 co-location dummy 配置：
+
+```bash
+python -m frontier.analysis.event_dag record \
+  --graph /tmp/coloc_dag.json -- \
+  --simulation_mode offline \
+  --sys_arch co-location \
+  --cc_backend_config_type analytical \
+  --cluster_config_num_replicas 1 \
+  --replica_config_device a800 \
+  --replica_config_model_name meta-llama/Llama-2-7b-hf \
+  --replica_config_attn_tensor_parallel_size 1 \
+  --replica_config_num_pipeline_stages 1 \
+  --replica_scheduler_config_type vllm_v1 \
+  --no-vllm_v1_scheduler_config_enable_chunked_prefill \
+  --vllm_v1_scheduler_config_max_tokens_in_batch 1024 \
+  --vllm_v1_scheduler_config_long_prefill_token_threshold 0 \
+  --vllm_v1_scheduler_config_block_size 16 \
+  --vllm_v1_scheduler_config_num_blocks 128 \
+  --request_generator_config_type synthetic \
+  --synthetic_request_generator_config_num_requests 2 \
+  --length_generator_config_type fixed \
+  --fixed_request_length_generator_config_prefill_tokens 16 \
+  --fixed_request_length_generator_config_decode_tokens 2 \
+  --interval_generator_config_type poisson \
+  --poisson_request_interval_generator_config_qps 1.0 \
+  --random_forrest_execution_time_predictor_config_enable_dummy_mode \
+  --random_forrest_execution_time_predictor_config_dummy_execution_time_ms 1.0 \
+  --metrics_config_output_dir /tmp/coloc_metrics \
+  --metrics_config_run_id dag_coloc \
+  --no-metrics_config_write_metrics \
+  --no-metrics_config_store_request_metrics \
+  --no-metrics_config_store_plots \
+  --no-metrics_config_enable_chrome_trace \
+  --no-metrics_config_write_json_trace \
+  --no-metrics_config_store_utilization_metrics \
+  --no-enable_cluster_event_logging \
+  --log_level ERROR
+```
+
+### 4.4 输出结构
+
+`EventDAG.to_dict()` 产生：
+
+```json
+{
+  "schema_version": 1,
+  "metadata": {
+    "event_count": 15,
+    "edge_count": 17,
+    "simulation_time": 1.2,
+    "sys_arch": "co-location",
+    "simulation_mode": "offline"
+  },
+  "nodes": [
+    {
+      "id": 1,
+      "type": "GlobalScheduleEvent",
+      "time": 0.0,
+      "target": "MONOLITHIC",
+      "details": {},
+      "order": 0
+    }
+  ],
+  "edges": [
+    {
+      "parent": 1,
+      "child": 2,
+      "delay": 0.1,
+      "kind": "causal"
+    }
+  ],
+  "roots": [1],
+  "request_arrivals": {"0": 0.0},
+  "request_completions": {"0": 1.2}
+}
+```
+
+字段说明：
+
+| 字段                  | 说明                                    |
+| --------------------- | --------------------------------------- |
+| `schema_version`      | DAG 格式版本，当前为 1                  |
+| `metadata`            | 仿真元数据                              |
+| `nodes`               | 事件节点                                |
+| `edges`               | 因果边和资源边                          |
+| `roots`               | 初始事件 id                             |
+| `request_arrivals`    | 每个请求的到达时间                      |
+| `request_completions` | 每个请求的完成时间；未完成可能为 `null` |
+
+`kind` 只有两种：
+
+```text
+causal     因果边
+resource   资源边，延迟为 0
+```
+
+### 4.5 资源边
+
+资源边连接同一执行作用域内连续发生的两个事件。作用域由 `_event_resource_scope()` 决定，优先使用：
+
+```text
+(target_cluster_type, target_execution_replica_id,
+ target_execution_replica_local_id, pipeline_stage, layer_id)
+```
+
+否则退化为：
+
+```text
+(cluster_type, replica_id, replica_local_id, stage_id)
+```
+
+作用：
+
+- 调度队列里没有显式因果边时，资源边保证事件顺序；
+- 一个事件被延迟后，后续同资源事件不会“穿过”它。
+
+如果怀疑资源边引入过多约束，可以用 `--no-resource-edges` 对比。
+
+### 4.6 请求完成时间
+
+`finalize()` 从 simulator 的 `_all_requests` 读取：
+
+```text
+request_arrivals[request_id] = request.arrived_at
+request_completions[request_id] = request.completed_at 或 null
+```
+
+replay 时，请求完成时间不直接使用这里的值，而是从 `GlobalBatchEndEvent` 的 `request_ids` 重新计算：
+
+```text
+completion[request_id] = max(该请求所有 GlobalBatchEndEvent 的时间)
+e2e[request_id] = completion - arrival
+```
+
+因此，DAG 必须包含 `GlobalBatchEndEvent` 及其 `request_ids` 细节，才能正确重算 E2E。
+
+### 4.7 注意事项
+
+- 事件 id 在不同进程中从相同起点分配；如果两次仿真的事件创建顺序不同，id 对应的逻辑事件可能不同。
+- 事件时间是事件发生时间，不是持续时长；时长变化通常通过边延迟 override 表达。
+- `record` 会保存完整的 `details`，这是压缩和请求完成计算的基础。
+- 采样本身仍然是一次完整仿真，耗时和正常仿真相同。
+
+---
+
+## 5. compress / expand：模体压缩与展开
+
+### 5.1 为什么压缩
+
+PD-AF 每个 layer 的 A/F 循环会重复很多次。压缩把这些重复窗口折叠成：
+
+- 一个 motif 模板；
+- 多个 motif 实例；
+- 少量 loose 节点和 loose 边。
+
+压缩图可以直接 replay 和 sweep，不需要先展开。
+
+### 5.2 压缩命令
+
+```bash
+python -m frontier.analysis.event_dag compress \
+  --graph /tmp/run_dag.json \
+  --out /tmp/run_dag_motifs.json \
+  --motif-size 18 \
+  --min-occurrences 4
+```
+
+参数：
+
+| 参数                | 默认 | 说明                       |
+| ------------------- | ---: | -------------------------- |
+| `--graph`           | 必填 | 输入完整 DAG               |
+| `--out`             | 必填 | 输出压缩 DAG               |
+| `--motif-size`      |   10 | 每个窗口包含的事件数       |
+| `--min-occurrences` |    4 | 至少重复多少次才选为 motif |
+
+### 5.3 压缩算法
+
+当前实现：
+
+1. 按 `(time, id)` 排序节点；
+2. 对每个长度为 `motif_size` 的连续窗口计算签名：
+
+   ```text
+   事件类型序列 + 窗口内部边的 (parent_index, child_index, delay, kind)
+   ```
+
+3. 按签名分组，出现次数达到 `min_occurrences` 的作为候选；
+4. 候选按收益从大到小排序；
+5. 贪心选择不重叠窗口；
+6. 每个签名保存一个模板，每个窗口保存一个实例；
+7. 模板内部的边保存为模板内部边；
+8. 跨 motif 边界的边和未进入 motif 的节点保存为 loose 数据。
+
+### 5.4 输出统计
+
+`compress` 会打印：
+
+```json
+{
+  "original_nodes": 81800,
+  "original_edges": 126981,
+  "motifs": 13,
+  "instances": 4525,
+  "loose_nodes": 350,
+  "loose_edges": 42648,
+  "expanded_nodes": 81800,
+  "expanded_edges": 126981,
+  "original_json_bytes": 39527820,
+  "compressed_json_bytes": 12285637,
+  "compression_ratio": 0.31080988023118905
+}
+```
+
+说明：
+
+- `original_json_bytes` / `compressed_json_bytes` 是无缩进 JSON 的字节数；
+- 实际保存文件带缩进，所以文件大小会更大；
+- Qwen PD-AF 实测：完整文件约 56.7MB，压缩文件约 20.3MB，文件比约 35.9%。
+
+### 5.5 展开命令
+
+```bash
+python -m frontier.analysis.event_dag expand \
+  --graph /tmp/run_dag_motifs.json \
+  --out /tmp/run_dag_expanded.json
+```
+
+展开是无损的：节点、边、details、时间戳都会恢复。
+
+`EventDAG.load()` 也会自动识别并展开压缩文件：
+
+```python
+from frontier.analysis.event_dag import EventDAG
+
+dag = EventDAG.load("/tmp/run_dag_motifs.json")  # 自动展开
+```
+
+### 5.6 计算耗时警告
+
+当前压缩实现对每个窗口扫描全部边，复杂度约为：
+
+```text
+O(窗口数 × 边数)
+```
+
+在 Qwen3-4B/HPP2 PD-AF、81,800 节点、126,981 条边、`motif-size=18` 的图上，本机一次实测（含保存和统计输出）约 29 分钟。
+
+如果目的只是做 sweep，而不是减小文件或测试压缩 replay，建议直接使用：
+
+```bash
+--no-compress
+```
+
+### 5.7 什么时候值得压缩
+
+适合：
+
+- 需要长期保存大量 DAG；
+- 需要跨机器传输；
+- 反复从磁盘加载同一个图；
+- 想研究 motif 结构；
+- 需要压缩图 replay 路径。
+
+不一定适合：
+
+- 只做一次 sweep；
+- 对加载时间不敏感；
+- 图的重复模式不明显，压缩率低；
+- 压缩耗时远大于收益。
+
+注意：压缩 replay 并不一定比完整 DAG replay 快，因为仍然要遍历全部边，并从模板/实例重建节点视图。它主要节省磁盘和加载时间。
+
+---
+
+## 6. replay：duration-only 重放
+
+### 6.1 命令格式
+
+```bash
+python -m frontier.analysis.event_dag replay \
+  --graph /tmp/run_dag.json \
+  [override 参数] \
+  [--out /tmp/replay.json] \
+  [--no-validate-baseline]
+```
+
+如果 `--graph` 是压缩文件，会自动使用压缩 replay 路径，不展开完整 DAG。
+
+### 6.2 Override 参数
+
+| 参数                                | 示例                                            | 作用                       |
+| ----------------------------------- | ----------------------------------------------- | -------------------------- |
+| `--scale-all FACTOR`                | `--scale-all 1.05`                              | 缩放所有边延迟             |
+| `--add-all-ms MS`                   | `--add-all-ms 0.1`                              | 给所有边加固定延迟         |
+| `--scale-parent TYPE=FACTOR`        | `--scale-parent ReplicaStageScheduleEvent=1.2`  | 缩放某类事件的所有出边     |
+| `--add-parent-ms TYPE=MS`           | `--add-parent-ms ReplicaStageScheduleEvent=0.1` | 给某类事件的所有出边加延迟 |
+| `--scale-edge PARENT->CHILD=FACTOR` | `--scale-edge A->B=1.1`                         | 缩放某一类边               |
+| `--add-edge-ms PARENT->CHILD=MS`    | `--add-edge-ms A->B=0.1`                        | 给某一类边加延迟           |
+| `--no-validate-baseline`            |                                                 | 跳过 baseline 精确自检     |
+
+### 6.3 优先级
+
+```text
+edge-specific  >  parent event type  >  global
+```
+
+即：
+
+```text
+scale_edge[(parent_type, child_type)]
+  > scale_parent[parent_type]
+  > scale_all
+
+add_edge_ms[(parent_type, child_type)]
+  > add_parent_ms[parent_type]
+  > add_all_ms
+```
+
+### 6.4 常用示例
+
+#### 全局缩放 5%
+
+```bash
+python -m frontier.analysis.event_dag replay \
+  --graph /tmp/run_dag.json \
+  --scale-all 1.05
+```
+
+#### M2N 延迟增加 0.1ms
+
+```bash
+python -m frontier.analysis.event_dag replay \
+  --graph /tmp/run_dag.json \
+  --add-edge-ms 'M2NTransferStartEvent->M2NTransferEndEvent=0.1'
+```
+
+#### KV 延迟增加 0.1ms
+
+```bash
+python -m frontier.analysis.event_dag replay \
+  --graph /tmp/run_dag.json \
+  --add-edge-ms 'KVCacheTransferStartEvent->KVCacheTransferEndEvent=0.1'
+```
+
+#### 计算相关出边整体缩放 10%
+
+```bash
+python -m frontier.analysis.event_dag replay \
+  --graph /tmp/run_dag.json \
+  --scale-parent ReplicaStageScheduleEvent=1.10
+```
+
+#### 多个 override 同时生效
+
+```bash
+python -m frontier.analysis.event_dag replay \
+  --graph /tmp/run_dag.json \
+  --add-edge-ms 'M2NTransferStartEvent->M2NTransferEndEvent=0.05' \
+  --scale-parent ReplicaStageScheduleEvent=1.02 \
+  --scale-all 1.001
+```
+
+#### 压缩图直接 replay
+
+```bash
+python -m frontier.analysis.event_dag replay \
+  --graph /tmp/run_dag_motifs.json \
+  --scale-all 1.05
+```
+
+### 6.5 baseline 自检
+
+默认会先用恒等 override 重算一遍：
+
+```text
+t'(v) 与保存的 t(v) 比较，容差 1e-9
+```
+
+如果某个节点不满足，会抛出：
+
+```text
+ValueError: EventDAG baseline replay mismatch ...
+```
+
+原因通常是：
+
+- DAG 没有编码足够的依赖；
+- 没有记录资源边；
+- DAG 文件被手动修改；
+- 使用了不兼容的 schema 版本。
+
+不要随意用 `--no-validate-baseline` 跳过这个检查，除非你明确知道自己在做什么。
+
+### 6.6 order_changed
+
+replay 会比较 baseline 和 replay 的节点顺序：
+
+```python
+before = sorted(nodes, key=(round(time, 9), id))
+after  = sorted(nodes, key=(round(time, 9), id))
+```
+
+如果不同：
+
+```json
+{
+  "order_changed": true,
+  "first_order_change": [原节点, 新节点]
+}
+```
+
+这是警告，不是重新调度。它表示原来的处理顺序可能已经失效，应该用 `compare` 或完整仿真验证。
+
+### 6.7 ReplayResult 字段
+
+`replay --out` 输出：
+
+```json
+{
+  "simulation_end_time": 1.2,
+  "order_changed": false,
+  "first_order_change": null,
+  "baseline_valid": true,
+  "request_completions": {"0": 1.1},
+  "request_e2e": {"0": 1.1},
+  "event_times": {"1": 0.0, "2": 1.1}
+}
+```
+
+| 字段                  | 说明                  |
+| --------------------- | --------------------- |
+| `event_times`         | 所有事件的重放时间    |
+| `request_completions` | 每个请求的完成时间    |
+| `request_e2e`         | 每个请求的端到端时间  |
+| `simulation_end_time` | 最大事件时间          |
+| `order_changed`       | 顺序是否变化          |
+| `first_order_change`  | 第一个变化的位置      |
+| `baseline_valid`      | baseline 自检是否通过 |
+
+`event_times` 可能很大。CLI 会同时打印到 stdout；建议使用 `--out` 并重定向 stdout：
+
+```bash
+python -m frontier.analysis.event_dag replay \
+  --graph /tmp/run_dag.json \
+  --scale-all 1.05 \
+  --out /tmp/replay.json > /dev/null
+```
+
+### 6.8 语义细节
+
+边延迟是：
+
+```text
+child.time - parent.time
+```
+
+它表示两个事件时间戳之间的间隔，不等于单独的算子 duration。缩放一条边会同时缩放这段间隔里的等待时间。
+
+因此：
+
+- 想改某个具体操作，优先用 edge-specific override；
+- 想改一类事件的所有出边，用 parent override；
+- 想粗略看整体趋势，用 `scale_all`；
+- `add_all_ms` 会给每条边都加延迟，对有多个子节点的事件可能重复计数，尽量少用。
+
+---
+
+## 7. compare：与完整仿真对比
+
+### 7.1 目的
+
+`compare` 用来回答：
+
+> 我在 DAG 上做的 duration replay，和真正跑一次修改后参数的完整仿真，差多少？
+
+它不会自动重跑仿真。你需要先准备两个 DAG：
+
+1. baseline DAG：原始参数；
+2. reference DAG：已经包含目标参数变化的完整仿真。
+
+### 7.2 准备 reference
+
+先正常记录 baseline：
+
+```bash
+python -m frontier.analysis.event_dag record \
+  --graph /tmp/baseline_dag.json -- \
+  <原始 Frontier 参数>
+```
+
+再用修改后的参数记录 reference：
+
+```bash
+python -m frontier.analysis.event_dag record \
+  --graph /tmp/reference_dag.json -- \
+  <修改后的 Frontier 参数>
+```
+
+两次运行要求：
+
+- 使用相同的 resource-edge 设置；
+- 尽量使用相同的请求生成器、seed 和 batch 配置；
+- 尽量在独立进程中运行，保证事件 id 从相同起点分配；
+- reference 的完整仿真应该成功完成所有请求。
+
+### 7.3 执行对比
+
+```bash
+python -m frontier.analysis.event_dag compare \
+  --graph /tmp/baseline_dag.json \
+  --reference /tmp/reference_dag.json \
+  --add-edge-ms 'M2NTransferStartEvent->M2NTransferEndEvent=0.7916666667' \
+  --out /tmp/comparison.json
+```
+
+`compare` 支持和 `replay` 相同的 override 参数。
+
+### 7.4 输出字段
+
+| 字段                                      | 说明                                        |
+| ----------------------------------------- | ------------------------------------------- |
+| `structure_equal`                         | 节点 id、类型、边和边类型是否完全一致       |
+| `event_id_aligned`                        | 节点 id 集合和节点类型是否对齐              |
+| `event_type_counts_equal`                 | 事件类型计数是否一致                        |
+| `event_type_mismatch_count`               | 相同 id 但类型不同的节点数                  |
+| `node_count_delta`                        | reference 节点数 - baseline 节点数          |
+| `edge_count_delta`                        | reference 边数 - baseline 边数              |
+| `nodes_missing_in_reference`              | baseline 有、reference 没有的节点           |
+| `nodes_extra_in_reference`                | reference 有、baseline 没有的节点           |
+| `max_event_time_error_ms`                 | 逐事件时间最大绝对误差；仅 id 对齐时有意义  |
+| `max_event_time_error_event_id`           | 最大误差对应的事件 id                       |
+| `event_time_error_by_id_ms`               | id 不对齐时保留的原始 id 对齐误差，仅调试用 |
+| `event_time_error_by_id_event_id`         | 原始 id 对齐误差对应的事件 id               |
+| `max_request_completion_error_ms`         | 逐请求完成时间最大误差                      |
+| `max_request_completion_error_request_id` | 最大完成误差对应的请求 id                   |
+| `common_request_count`                    | 两边都有完成时间的请求数                    |
+| `baseline_request_count`                  | baseline 请求数                             |
+| `request_completion_errors_ms`            | 每个请求的完成误差                          |
+| `replay_simulation_end_time`              | replay 的结束时间                           |
+| `reference_simulation_end_time`           | reference 的结束时间                        |
+| `simulation_end_error_ms`                 | replay - reference，单位 ms                 |
+| `order_changed`                           | replay 中事件顺序是否变化                   |
+
+### 7.5 如何解读
+
+#### 情况 A：id 对齐，结构一致，误差很小
+
+```text
+structure_equal = true
+event_id_aligned = true
+max_event_time_error_ms ≈ 0
+max_request_completion_error_ms ≈ 0
+simulation_end_error_ms ≈ 0
+```
+
+这是最强的验证结果：逐事件、逐请求、结束时间都对上了。
+
+#### 情况 B：id 不对齐，但类型计数一致，请求/结束误差很小
+
+```text
+structure_equal = false
+event_id_aligned = false
+event_type_counts_equal = true
+max_event_time_error_ms = null
+max_request_completion_error_ms ≈ 0
+simulation_end_error_ms ≈ 0
+```
+
+这在 PD-AF 中很常见。原因是微小的 duration 变化会改变事件创建的交错顺序，但事件类型集合和请求结果不变。此时：
+
+- 逐事件 id 对齐没有意义；
+- 请求完成时间和结束时间是有效的验证指标；
+- 可以认为 duration replay 在请求级是正确的。
+
+#### 情况 C：类型计数不一致
+
+```text
+event_type_counts_equal = false
+```
+
+说明完整仿真产生了不同种类或数量的事件，通常意味着：
+
+- batching、admission、preemption 或 overlap 顺序变了；
+- replay 的拓扑假设不再成立；
+- 应该使用完整仿真，而不是 DAG replay。
+
+#### 情况 D：完成时间或结束时间误差大
+
+```text
+max_request_completion_error_ms 很大
+simulation_end_error_ms 很大
+```
+
+说明 duration replay 不可用。优先检查：
+
+- 是否正确使用了 edge-specific override；
+- 是否只改了 duration，没有改其他配置；
+- resource edge 是否足够；
+- 是否存在 PD-AF overlap 顺序变化。
+
+### 7.6 实测示例
+
+Qwen3-4B/HPP2 PD-AF、2 请求、dummy predictor：
+
+| Case      | event id 对齐 | 类型计数一致 | 请求完成误差 |  结束时间误差 |
+| --------- | ------------- | ------------ | ------------ | ------------: |
+| M2N +20us | 否            | 是           | `4.28e-9 ms` | `-4.28e-9 ms` |
+| KV +100us | 否            | 是           | `0.0 ms`     |      `0.0 ms` |
+
+两次 reference 都是完整仿真。事件 id 发生重排，但请求级结果几乎完全一致。
+
+### 7.7 注意
+
+- `compare` CLI 总是返回 0，不会因为误差大而失败；
+- 如果需要通过/失败判定，用 Qwen harness 的 `--reference-tolerance-ms` 和 `--fail-on-reference-mismatch`；
+- `common_request_count=0` 时，完成误差没有意义；harness 会把这种情况判为失败；
+- reference DAG 必须和 baseline 使用相同的 resource-edge 设置，否则 `structure_equal` 会失败。
+
+---
+
+## 8. sweep：批量扫描
+
+### 8.1 cases 文件格式
+
+```json
+{
+  "cases": [
+    {"name": "baseline", "scale_all": 1.0},
+    {
+      "name": "scale_all_1_05",
+      "scale_all": 1.05
+    },
+    {
+      "name": "m2n_plus_100us",
+      "add_edge_ms": {
+        "M2NTransferStartEvent->M2NTransferEndEvent": 0.1
+      }
+    },
+    {
+      "name": "kv_plus_100us",
+      "add_edge_ms": {
+        "KVCacheTransferStartEvent->KVCacheTransferEndEvent": 0.1
+      }
+    },
+    {
+      "name": "compute_plus_5pct",
+      "scale_parent": {
+        "ReplicaStageScheduleEvent": 1.05
+      }
+    }
+  ]
+}
+```
+
+每个 case 支持：
+
+| 字段             | 类型   | 说明                                                       |
+| ---------------- | ------ | ---------------------------------------------------------- |
+| `name`           | string | case 名称；省略时自动 `case_000`                           |
+| `scale_all`      | number | 全局缩放                                                   |
+| `add_all_ms`     | number | 全局加延迟                                                 |
+| `scale_parent`   | object | 按父事件类型缩放                                           |
+| `add_parent_ms`  | object | 按父事件类型加延迟                                         |
+| `scale_edge`     | object | 按边缩放，key 为 `PARENT->CHILD`                           |
+| `add_edge_ms`    | object | 按边加延迟，key 为 `PARENT->CHILD`                         |
+| `reference_args` | array  | 仅 Qwen harness 使用，给完整仿真 reference 的额外 CLI 参数 |
+| `note`           | string | 备注，可忽略                                               |
+
+`reference_args` 不参与 DAG replay，只用于 `--validate-reference`。
+
+### 8.2 执行
+
+```bash
+python -m frontier.analysis.event_dag sweep \
+  --graph /tmp/run_dag.json \
+  --cases /tmp/sweep_cases.json \
+  --out /tmp/sweep_results.json \
+  --csv /tmp/sweep_results.csv \
+  --html /tmp/sweep_pareto.html
+```
+
+参数：
+
+| 参数      | 说明                |
+| --------- | ------------------- |
+| `--graph` | 完整 DAG 或压缩 DAG |
+| `--cases` | cases JSON          |
+| `--out`   | 结果 JSON           |
+| `--csv`   | 扁平 CSV 表格       |
+| `--html`  | Pareto HTML         |
+
+### 8.3 行为
+
+- 先对 baseline 做一次精确自检；
+- 之后每个 case 使用 `validate_baseline=False` 重放；
+- 某个 case 失败不会中断其他 case；
+- 所有 case 成功时返回 0，否则返回 1；
+- 如果 `--graph` 是压缩 DAG，使用压缩 replay 路径。
+
+### 8.4 输出 JSON
+
+```json
+{
+  "graph": "/tmp/run_dag.json",
+  "cases": [
+    {
+      "name": "m2n_plus_100us",
+      "status": "ok",
+      "simulation_end_time": 1.23,
+      "request_completions": {"0": 1.1},
+      "request_e2e": {"0": 1.1},
+      "order_changed": false,
+      "first_order_change": null
+    }
+  ],
+  "table": [
+    {
+      "name": "m2n_plus_100us",
+      "status": "ok",
+      "simulation_end_time": 1.23,
+      "mean_request_e2e": 1.1,
+      "max_request_e2e": 1.1,
+      "order_changed": false,
+      "error": null
+    }
+  ]
+}
+```
+
+失败 case：
+
+```json
+{
+  "name": "bad",
+  "status": "error",
+  "error": "ValueError: ..."
+}
+```
+
+### 8.5 CSV 表格
+
+列：
+
+```text
+name,status,simulation_end_time,mean_request_e2e,max_request_e2e,order_changed,error
+```
+
+说明：
+
+- `simulation_end_time`：最大事件时间；
+- `mean_request_e2e`：所有已完成请求 E2E 的均值；
+- `max_request_e2e`：最大请求 E2E；
+- 失败 case 的这些数值为空。
+
+### 8.6 Pareto HTML
+
+`--html` 输出一个 Plotly 散点图：
+
+- x 轴：`simulation_end_time`，越低越好；
+- y 轴：`mean_request_e2e`，越低越好；
+- 非支配点会连成 Pareto frontier；
+- 失败 case 不参与绘图。
+
+要求：
+
+- 安装 `plotly`；
+- 至少有一个成功 case，否则报错。
+
+### 8.7 示例
+
+```bash
+cat > /tmp/sweep_cases.json <<'EOF'
+{
+  "cases": [
+    {"name": "baseline", "scale_all": 1.0},
+    {"name": "m2n_20us", "add_edge_ms": {
+      "M2NTransferStartEvent->M2NTransferEndEvent": 0.020
+    }},
+    {"name": "m2n_100us", "add_edge_ms": {
+      "M2NTransferStartEvent->M2NTransferEndEvent": 0.100
+    }},
+    {"name": "kv_100us", "add_edge_ms": {
+      "KVCacheTransferStartEvent->KVCacheTransferEndEvent": 0.100
+    }}
+  ]
+}
+EOF
+
+python -m frontier.analysis.event_dag sweep \
+  --graph /tmp/run_dag.json \
+  --cases /tmp/sweep_cases.json \
+  --out /tmp/sweep.json \
+  --csv /tmp/sweep.csv \
+  --html /tmp/sweep.html
+```
+
+---
+
+## 9. Qwen3-4B / HPP2 集成
+
+### 9.1 位置
+
+```text
+examples/run_experiments/event_dag_sweep.py
+```
+
+相关实验脚本说明见
+[README_RERUN.md](../../examples/run_experiments/README_RERUN.md) 的 8.5 节。
+
+它复用 `run_pdaf_experiments.build_all_configs()` 的固定 Qwen3-4B/HPP2 PD-AF 矩阵，负责：
+
+1. 选择实验 case；
+2. 用 `build_command()` 生成标准 Frontier 命令；
+3. 采样一次 event DAG；
+4. 可选压缩；
+5. sweep 默认或自定义 duration case；
+6. 可选重跑完整仿真做 reference 验证；
+7. 输出 JSON / CSV / HTML。
+
+### 9.2 基本命令
+
+```bash
+python -m examples.run_experiments.event_dag_sweep \
+  --case p4d4_tp2 \
+  --output-dir outputs/event_dag_sweep/p4d4_tp2
+```
+
+默认：
+
+- 使用 `build_all_configs()` 里的 128 请求配置；
+- 使用真实 execution time predictor；
+- 记录 baseline、压缩、sweep 7 个默认 case。
+
+### 9.3 参数表
+
+| 参数                           | 默认           | 说明                        |
+| ------------------------------ | -------------- | --------------------------- |
+| `--case NAME`                  | `p4d4_tp2`     | Qwen3-4B/HPP2 case 名称     |
+| `--output-dir PATH`            | 自动时间戳目录 | 输出目录                    |
+| `--num-requests N`             | 实验默认 128   | 覆盖请求数，适合冒烟        |
+| `--training-threads N`         | 1              | predictor 训练线程          |
+| `--motif-size N`               | 18             | 压缩窗口大小                |
+| `--min-occurrences N`          | 4              | motif 最小重复次数          |
+| `--cases-file PATH`            | 默认 cases     | 自定义 sweep case           |
+| `--reuse-graph`                | 关             | 复用已有 DAG，不重新仿真    |
+| `--no-compress`                | 关             | 不压缩，直接 sweep 完整 DAG |
+| `--dummy`                      | 关             | 使用 dummy predictor        |
+| `--dummy-execution-time-ms MS` | 1.0            | dummy 执行时间              |
+| `--validate-reference`         | 关             | 重跑完整仿真并比较误差      |
+| `--reference-cases A,B`        | 自动选择       | 只验证指定 case             |
+| `--reuse-reference`            | 关             | 复用已有 reference DAG      |
+| `--reference-tolerance-ms MS`  | 1e-3           | reference 通过/失败容差     |
+| `--fail-on-reference-mismatch` | 关             | 超差时返回非零              |
+| `--dry-run`                    | 关             | 只打印命令，不执行          |
+
+### 9.4 默认 sweep cases
+
+| 名称                     | Override                               | 说明        |
+| ------------------------ | -------------------------------------- | ----------- |
+| `baseline`               | `scale_all=1.0`                        | 基线        |
+| `m2n_latency_plus_20us`  | M2N 边 +0.020ms                        | M2N 延迟    |
+| `m2n_latency_plus_100us` | M2N 边 +0.100ms                        | M2N 延迟    |
+| `kv_latency_plus_100us`  | KV 边 +0.100ms                         | KV 传输延迟 |
+| `compute_plus_5pct`      | `ReplicaStageScheduleEvent` 出边 ×1.05 | 计算相关    |
+| `compute_plus_10pct`     | `ReplicaStageScheduleEvent` 出边 ×1.10 | 计算相关    |
+| `all_duration_plus_5pct` | `scale_all=1.05`                       | 全局        |
+
+### 9.5 输出目录
+
+```text
+outputs/event_dag_sweep/<run>/
+├── event_dag.json
+├── event_dag_motifs.json          # --no-compress 时不生成
+├── sweep_results.json
+├── sweep_results.csv
+├── sweep_pareto.html
+├── simulation/                    # baseline metrics
+├── predictor_cache/
+└── reference/                     # --validate-reference 时
+    └── <case>/
+        ├── event_dag.json
+        ├── record.log
+        └── simulation/
+```
+
+如果 `--validate-reference`：
+
+```text
+reference_validation.json
+reference_validation.csv
+```
+
+### 9.6 推荐工作流
+
+#### A. 冒烟：验证流程能否跑通
+
+```bash
+python -m examples.run_experiments.event_dag_sweep \
+  --case p4d4_tp2 \
+  --dummy \
+  --num-requests 2 \
+  --no-compress \
+  --output-dir /tmp/qwen_dag_smoke
+```
+
+特点：
+
+- 不训练 predictor；
+- 不压缩；
+- 几分钟内完成；
+- 检查 `event_dag.json`、`sweep_results.csv`、`sweep_pareto.html` 是否生成。
+
+#### B. 复用 DAG 做快速 sweep
+
+```bash
+python -m examples.run_experiments.event_dag_sweep \
+  --case p4d4_tp2 \
+  --dummy \
+  --num-requests 2 \
+  --reuse-graph \
+  --no-compress \
+  --cases-file /tmp/my_cases.json \
+  --output-dir /tmp/qwen_dag_smoke
+```
+
+特点：
+
+- 不重新仿真；
+- 不重新压缩；
+- 每个 case 约 0.6s（以 81.8k 事件 DAG 为例）。
+
+#### C. reference 验证
+
+```bash
+python -m examples.run_experiments.event_dag_sweep \
+  --case p4d4_tp2 \
+  --dummy \
+  --num-requests 2 \
+  --reuse-graph \
+  --no-compress \
+  --validate-reference \
+  --reference-cases m2n_latency_plus_100us \
+  --output-dir /tmp/qwen_dag_smoke \
+  --fail-on-reference-mismatch
+```
+
+特点：
+
+- 会为指定 case 重跑完整仿真；
+- 每个 reference 约 17–22s（2 请求 dummy）；
+- 输出误差报告；
+- 适合确认 replay 是否可信。
+
+#### D. 正式 128 请求
+
+```bash
+python -m examples.run_experiments.event_dag_sweep \
+  --case p4d4_tp2 \
+  --output-dir outputs/event_dag_sweep/p4d4_tp2_128
+```
+
+特点：
+
+- 使用真实 predictor；
+- 默认 128 请求；
+- 首次可能需要加载或训练 predictor cache；
+- 建议先跑 A/B/C，再跑正式实验。
+
+### 9.7 reference 映射
+
+`--validate-reference` 默认只自动映射两类 case：
+
+#### M2N
+
+```text
+add_edge_ms["M2NTransferStartEvent->M2NTransferEndEvent"]
+  -> --analytical_m2_n_transfer_config_network_latency_ms
+```
+
+映射公式：
+
+```text
+新 latency = experiment.m2n_latency_ms + add_ms
+```
+
+注意：`build_command()` 默认传入：
+
+```text
+--no-analytical_m2_n_transfer_config_enable_p2p_optimization
+```
+
+所以配置 latency 和边延迟是 1:1。如果未来启用了 p2p optimization，predictor 会除以 1.2，此时配置增量需要乘以 1.2。
+
+#### KV
+
+```text
+add_edge_ms["KVCacheTransferStartEvent->KVCacheTransferEndEvent"]
+  -> --analytical_kv_cache_transfer_config_network_latency_ms
+```
+
+映射公式：
+
+```text
+新 latency = 0.0208 + add_ms
+```
+
+#### 不能自动映射的 case
+
+`compute_*` 和 `all_duration_*` 没有单一真实配置开关，默认跳过。需要显式提供 `reference_args`：
+
+```json
+{
+  "cases": [
+    {
+      "name": "my_compute_case",
+      "scale_all": 1.05,
+      "reference_args": [
+        "--some_frontier_flag",
+        "value"
+      ]
+    }
+  ]
+}
+```
+
+`reference_args` 是 Frontier CLI token 列表，不是 shell 字符串。
+
+规则：
+
+- 已存在的 value flag 会原地替换；
+- 不存在的 flag 会追加到命令末尾；
+- harness 会强制替换 reference 的 metrics 输出目录和 run id，避免覆盖 baseline；
+- reference 在独立进程中运行，保证 event/request id 计数从相同起点开始。
+
+### 9.8 reference 输出与判定
+
+`reference_validation.json`：
+
+```json
+{
+  "case": "p4d4_tp2",
+  "graph": ".../event_dag.json",
+  "tolerance_ms": 0.001,
+  "cases": [
+    {
+      "name": "m2n_latency_plus_100us",
+      "status": "ok",
+      "reference_graph": ".../reference/m2n_latency_plus_100us/event_dag.json",
+      "comparison": {},
+      "within_tolerance": true,
+      "error": null
+    }
+  ],
+  "skipped": []
+}
+```
+
+`reference_validation.csv` 列：
+
+```text
+name,status,within_tolerance,structure_equal,event_id_aligned,
+event_type_counts_equal,event_type_mismatch_count,node_count_delta,
+edge_count_delta,max_event_time_error_ms,max_event_time_error_event_id,
+max_request_completion_error_ms,max_request_completion_error_request_id,
+common_request_count,baseline_request_count,simulation_end_error_ms,
+order_changed,reference_graph,error
+```
+
+`within_tolerance` 判定：
+
+1. `event_type_counts_equal` 必须为 true；
+2. 如果 `event_id_aligned` 为 true，`max_event_time_error_ms <= tolerance`；
+3. 如果 baseline 有请求，`common_request_count > 0`；
+4. `max_request_completion_error_ms <= tolerance`；
+5. `|simulation_end_error_ms| <= tolerance`。
+
+退出码：
+
+- reference 仿真失败：非零；
+- `--fail-on-reference-mismatch` 且任一 case 超差：非零；
+- 否则为 0。
+
+### 9.9 event id 重排
+
+PD-AF 中，很小的 duration 变化也可能改变事件创建的交错顺序。表现为：
+
+```text
+event_id_aligned = false
+event_type_counts_equal = true
+max_event_time_error_ms = null
+event_time_error_by_id_ms = 一个可能很大的值
+max_request_completion_error_ms ≈ 0
+simulation_end_error_ms ≈ 0
+```
+
+此时：
+
+- 不要看 `max_event_time_error_ms`，它被刻意置空；
+- `event_time_error_by_id_ms` 只是调试值，不是有效误差；
+- 用 `event_type_counts_equal`、完成误差、结束时间误差判断；
+- 用 `event_type_mismatch_count`、`node_count_delta`、`edge_count_delta` 观察结构差异。
+
+实测：
+
+| Case      | event id 对齐 | 类型计数一致 | 完成误差     |      结束误差 |
+| --------- | ------------- | ------------ | ------------ | ------------: |
+| M2N +20us | 否            | 是           | `4.28e-9 ms` | `-4.28e-9 ms` |
+| KV +100us | 否            | 是           | `0.0 ms`     |      `0.0 ms` |
+
+### 9.10 dry-run
+
+```bash
+python -m examples.run_experiments.event_dag_sweep \
+  --case p4d4_tp2 \
+  --dummy \
+  --num-requests 2 \
+  --no-compress \
+  --validate-reference \
+  --reference-cases m2n_latency_plus_100us \
+  --dry-run
+```
+
+会打印：
+
+- baseline Frontier 命令；
+- 每个 reference 的 `record` 命令；
+- 被跳过的 case。
+
+适合检查参数和路径，不会真的跑仿真。
+
+---
+
+## 10. reference 验证
+
+### 10.1 两种方式
+
+| 方式                                | 适用场景                                    |
+| ----------------------------------- | ------------------------------------------- |
+| `compare` CLI                       | 已经有 baseline/reference DAG，手工对比     |
+| Qwen harness `--validate-reference` | 自动重跑 reference、输出报告、通过/失败判定 |
+
+### 10.2 手工验证流程
+
+```bash
+# 1. baseline
+python -m frontier.analysis.event_dag record \
+  --graph /tmp/baseline.json -- \
+  <原始参数>
+
+# 2. reference
+python -m frontier.analysis.event_dag record \
+  --graph /tmp/reference.json -- \
+  <修改后的参数>
+
+# 3. 对比
+python -m frontier.analysis.event_dag compare \
+  --graph /tmp/baseline.json \
+  --reference /tmp/reference.json \
+  --add-edge-ms 'M2NTransferStartEvent->M2NTransferEndEvent=0.7916666667' \
+  --out /tmp/comparison.json
+```
+
+### 10.3 自动验证流程
+
+```bash
+python -m examples.run_experiments.event_dag_sweep \
+  --case p4d4_tp2 \
+  --no-compress \
+  --validate-reference \
+  --reference-cases m2n_latency_plus_100us \
+  --output-dir /tmp/qwen_validation
+```
+
+### 10.4 建议
+
+- 每个新的 override 类型，至少验证一次；
+- 每个新的 Qwen case，至少验证一次；
+- 如果 `order_changed=true`，必须验证；
+- 如果 `structure_equal=false`，先看 `event_id_aligned` 和类型计数；
+- 如果 `event_type_counts_equal=false`，直接判定 replay 不可用；
+- 如果完成误差或结束误差大，不要使用该 replay 结果。
+
+---
+
+## 11. Python API
+
+### 11.1 采样
+
+```python
+import sys
+
+from frontier.analysis.event_dag import record_simulation
+from frontier.config import SimulationConfig
+
+frontier_args = [
+    "--simulation_mode", "offline",
+    "--sys_arch", "co-location",
+    # ... 其余参数
+]
+
+old_argv = sys.argv
+sys.argv = ["frontier.main", *frontier_args]
+try:
+    config = SimulationConfig.create_from_cli_args()
+finally:
+    sys.argv = old_argv
+
+dag = record_simulation(
+    config,
+    metadata={"case": "my_case"},
+    record_resource_edges=True,
+)
+dag.save("/tmp/run_dag.json")
+```
+
+### 11.2 重放
+
+```python
+from frontier.analysis.event_dag import (
+    DurationOverrides,
+    EventDAG,
+    replay_event_dag,
+)
+
+dag = EventDAG.load("/tmp/run_dag.json")
+
+result = replay_event_dag(
+    dag,
+    DurationOverrides(
+        add_edge_ms={
+            ("M2NTransferStartEvent", "M2NTransferEndEvent"): 0.1,
+        },
+    ),
+    validate_baseline=True,
+)
+
+print(result.simulation_end_time)
+print(result.request_e2e)
+print(result.order_changed)
+```
+
+### 11.3 压缩图重放
+
+```python
+from frontier.analysis.event_dag import DurationOverrides
+from frontier.analysis.event_dag_motifs import (
+    CompressedEventDAG,
+    replay_compressed_event_dag,
+)
+
+compressed = CompressedEventDAG.load("/tmp/run_dag_motifs.json")
+result = replay_compressed_event_dag(
+    compressed,
+    DurationOverrides(scale_all=1.05),
+)
+```
+
+或者：
+
+```python
+result = compressed.replay(DurationOverrides(scale_all=1.05))
+```
+
+### 11.4 展开与统计
+
+```python
+dag = compressed.expand()
+
+# 轻量统计：不展开、不序列化
+summary = compressed.summary_stats()
+
+# 完整统计：会展开并序列化，较慢
+stats = compressed.compression_stats()
+```
+
+### 11.5 compare
+
+```python
+from frontier.analysis.event_dag import (
+    compare_replay_to_reference,
+    replay_event_dag,
+)
+
+baseline = EventDAG.load("/tmp/baseline.json")
+reference = EventDAG.load("/tmp/reference.json")
+result = replay_event_dag(
+    baseline,
+    DurationOverrides(add_edge_ms={
+        ("M2NTransferStartEvent", "M2NTransferEndEvent"): 0.1,
+    }),
+)
+comparison = compare_replay_to_reference(baseline, result, reference)
+
+print(comparison["event_id_aligned"])
+print(comparison["event_type_counts_equal"])
+print(comparison["max_request_completion_error_ms"])
+```
+
+### 11.6 sweep
+
+```python
+from frontier.analysis.event_dag import (
+    duration_overrides_from_case,
+    sweep_event_dag,
+)
+
+cases = [
+    {"name": "scale", "scale_all": 1.05},
+    {"name": "m2n", "add_edge_ms": {
+        "M2NTransferStartEvent->M2NTransferEndEvent": 0.1,
+    }},
+]
+
+results = sweep_event_dag(dag, cases)
+for row in results:
+    print(row["name"], row["status"], row.get("simulation_end_time"))
+```
+
+### 11.7 CSV / Pareto
+
+```python
+from frontier.analysis.event_dag import (
+    pareto_frontier,
+    summarize_sweep_results,
+    write_sweep_csv,
+    write_sweep_pareto_html,
+)
+
+rows = summarize_sweep_results(results)
+write_sweep_csv(results, "/tmp/sweep.csv")
+write_sweep_pareto_html(results, "/tmp/sweep.html")
+
+points = [
+    (row["name"], row["simulation_end_time"], row["mean_request_e2e"])
+    for row in rows
+    if row["status"] == "ok"
+    and row["simulation_end_time"] is not None
+    and row["mean_request_e2e"] is not None
+]
+frontier = pareto_frontier(points)
+```
+
+### 11.8 case override 构造
+
+```python
+from frontier.analysis.event_dag import duration_overrides_from_case
+
+overrides = duration_overrides_from_case({
+    "scale_all": 1.02,
+    "add_edge_ms": {
+        "M2NTransferStartEvent->M2NTransferEndEvent": 0.05,
+    },
+})
+```
+
+---
+
+## 12. JSON 与 CSV 格式
+
+### 12.1 完整 EventDAG
+
+```json
+{
+  "schema_version": 1,
+  "metadata": {},
+  "nodes": [
+    {
+      "id": 1,
+      "type": "GlobalScheduleEvent",
+      "time": 0.0,
+      "target": "MONOLITHIC",
+      "details": {},
+      "order": 0
+    }
+  ],
+  "edges": [
+    {
+      "parent": 1,
+      "child": 2,
+      "delay": 0.1,
+      "kind": "causal"
+    }
+  ],
+  "roots": [1],
+  "request_arrivals": {"0": 0.0},
+  "request_completions": {"0": 1.2}
+}
+```
+
+### 12.2 压缩 EventDAG
+
+```json
+{
+  "format": "frontier.event_dag.compressed",
+  "schema_version": 1,
+  "metadata": {},
+  "motifs": [
+    {
+      "types": ["A", "B"],
+      "internal_edges": [
+        {
+          "parent_index": 0,
+          "child_index": 1,
+          "delay": 0.1,
+          "kind": "causal"
+        }
+      ],
+      "relative_times": [0.0, 0.1],
+      "details": [{}, {}]
+    }
+  ],
+  "instances": [
+    {
+      "motif_index": 0,
+      "node_ids": [10, 11],
+      "base_time": 1.0,
+      "relative_times": null,
+      "targets": ["MONOLITHIC", "MONOLITHIC"],
+      "orders": [10, 11],
+      "detail_diffs": [{}, {}]
+    }
+  ],
+  "loose_nodes": [],
+  "loose_edges": [],
+  "roots": [1],
+  "request_arrivals": {"0": 0.0},
+  "request_completions": {"0": 1.2},
+  "original_node_count": 2,
+  "original_edge_count": 1
+}
+```
+
+实际字段以代码为准；这里只展示结构。
+
+### 12.3 ReplayResult
+
+```json
+{
+  "simulation_end_time": 1.2,
+  "order_changed": false,
+  "first_order_change": null,
+  "baseline_valid": true,
+  "request_completions": {"0": 1.1},
+  "request_e2e": {"0": 1.1},
+  "event_times": {"1": 0.0, "2": 1.1}
+}
+```
+
+### 12.4 sweep 结果
+
+```json
+{
+  "graph": "/tmp/run_dag.json",
+  "cases": [],
+  "table": []
+}
+```
+
+### 12.5 reference validation CSV
+
+列：
+
+```text
+name,status,within_tolerance,structure_equal,event_id_aligned,
+event_type_counts_equal,event_type_mismatch_count,node_count_delta,
+edge_count_delta,max_event_time_error_ms,max_event_time_error_event_id,
+max_request_completion_error_ms,max_request_completion_error_request_id,
+common_request_count,baseline_request_count,simulation_end_error_ms,
+order_changed,reference_graph,error
+```
+
+---
+
+## 13. 性能与复杂度
+
+### 13.1 复杂度
+
+```text
+拓扑排序: O(V + E)
+最长路传播: O(V + E)
+请求完成提取: O(V)
+顺序变化检查: O(V log V)
+```
+
+单次 replay 总体：
+
+```text
+O(V + E + V log V)
+```
+
+内存：
+
+```text
+O(V + E)
+```
+
+### 13.2 Qwen3-4B/HPP2 实测
+
+DAG：
+
+- 81,800 事件；
+- 126,981 条边；
+- 2 请求；
+- dummy predictor。
+
+| 操作                      |      耗时 |
+| ------------------------- | --------: |
+| 完整 DAG JSON 加载        |  约 1.05s |
+| 压缩 DAG JSON 加载        |  约 0.27s |
+| 压缩展开                  |  约 0.68s |
+| 完整 DAG replay（无自检） |  约 0.60s |
+| 完整 DAG replay（带自检） |  约 0.74s |
+| 压缩 DAG replay（无自检） |  约 0.66s |
+| 压缩 DAG replay（带自检） |  约 0.78s |
+| 7 case sweep（内存中）    |   约 5.2s |
+| 7 case sweep（端到端）    |     约 7s |
+| 命令行单次 replay（全量） |  约 2.64s |
+| 命令行单次 replay（压缩） |  约 1.24s |
+| 完整仿真（2 请求 dummy）  | 约 17–22s |
+
+### 13.3 加速比
+
+```text
+纯 replay:        约 28–36×
+命令行单次 replay: 约 7×（全量）/ 约 14×（压缩）
+7 case sweep:     约 17×
+```
+
+### 13.4 scaling 估算
+
+约：
+
+```text
+7.3 微秒 / 事件
+```
+
+粗略：
+
+```text
+100 万事件  -> 约 7.4s
+500 万事件  -> 约 37s
+```
+
+实际受内存、Python 对象数量和边密度影响。
+
+### 13.5 压缩的收益
+
+- 文件：56.7MB -> 20.3MB；
+- 加载：1.05s -> 0.27s；
+- replay CPU：没有明显变快，甚至可能略慢；
+- sweep 端到端：当前实现两者接近，约 7s/7 cases。
+
+如果主要目标是反复从磁盘加载，压缩有价值；如果只是内存中跑很多 case，完整 DAG 也可以。
+
+### 13.6 压缩耗时
+
+当前压缩实现会对每个窗口扫描全部边，复杂度约为 `O(窗口数 × 边数)`。大图压缩可能非常慢。
+
+Qwen3-4B/HPP2 PD-AF、81,800 节点、126,981 边、`motif-size=18`：
+
+```text
+约 29 分钟（本机一次实测，含保存和统计输出）
+```
+
+建议：
+
+- 只是 sweep：`--no-compress`；
+- 需要压缩：先用小图调 `motif-size` / `min-occurrences`；
+- 压缩一次后复用压缩文件。
+
+---
+
+## 14. 限制与正确性边界
+
+### 14.1 只支持 sequential
+
+recorder 不支持 parallel cluster processing。PD-AF/PDD 运行需要：
+
+```text
+--no-enable_parallel_clusters
+```
+
+### 14.2 只支持 duration-only
+
+不能改变：
+
+- 请求到达过程；
+- batch 组成；
+- admission 策略；
+- preemption；
+- 路由；
+- 事件生成逻辑；
+- PD-AF overlap 顺序。
+
+### 14.3 事件顺序变化
+
+如果 `order_changed=true`，保存的 DAG 可能不再代表新调度。必须用 reference 验证。
+
+### 14.4 资源顺序
+
+资源边只能编码同一执行作用域内的顺序。如果真实系统还有跨作用域的资源依赖，DAG 可能缺少约束。
+
+PD-AF 的 overlapped A/F pipeline 尤其需要验证。
+
+### 14.5 event id 重排
+
+即使事件类型和数量一致，event id 也可能因为事件创建顺序变化而重排。此时逐事件 id 误差没有意义，应该看：
+
+- `event_type_counts_equal`；
+- `max_request_completion_error_ms`；
+- `simulation_end_error_ms`。
+
+### 14.6 add_all_ms
+
+`--add-all-ms` 会给每条边都加延迟。一个有多个子节点的事件会被重复计数。优先使用：
+
+- `--add-edge-ms`；
+- `--add-parent-ms`。
+
+### 14.7 压缩 replay 不一定更快
+
+压缩主要节省磁盘和加载时间。压缩 replay 仍然要遍历全部边，并重建节点视图。
+
+### 14.8 reference 验证成本
+
+`--validate-reference` 会重跑完整仿真，每个 case 约几十秒到几分钟（取决于请求数和 predictor）。它不是快速 what-if 路径。
+
+### 14.9 predictor cache
+
+真实 `record` 需要 predictor cache。首次运行可能需要训练，耗时可能很长。`--dummy` 只适合结构冒烟，不适合数值结论。
+
+---
+
+## 15. 常见问题与排错
+
+### Q1: `baseline replay mismatch` 怎么办？
+
+说明 DAG 没有编码足够多的依赖，或者 DAG 被修改过。
+
+排查：
+
+1. 确认 record 时没有使用 `--no-resource-edges`（除非你明确知道不需要）；
+2. 确认使用的是同一次 record 生成的 DAG；
+3. 确认 schema version 匹配；
+4. 重新 record 一次；
+5. 不要直接跳过自检，除非只是调试。
+
+### Q2: `EventDAG contains a cycle`
+
+DAG 中存在环，duration replay 不合法。
+
+可能原因：
+
+- DAG 文件损坏；
+- 手工修改；
+- 不兼容的旧格式。
+
+重新 record。
+
+### Q3: parallel cluster processing 报错
+
+recorder 只支持 sequential。使用：
+
+```text
+--no-enable_parallel_clusters
+```
+
+并确认 `sys_arch` 和运行模式受支持。
+
+### Q4: `order_changed=true`
+
+这是警告。说明时长变化后事件顺序可能变了。
+
+处理：
+
+- 用 `compare` 或 `--validate-reference` 验证；
+- 如果完成时间和结束时间误差很小，可以继续；
+- 如果误差大，重新跑完整仿真。
+
+### Q5: `structure_equal=false` 但完成时间一样
+
+先看：
+
+```text
+event_id_aligned
+event_type_counts_equal
+event_type_mismatch_count
+node_count_delta
+edge_count_delta
+```
+
+如果是：
+
+```text
+event_id_aligned=false
+event_type_counts_equal=true
+completion error ≈ 0
+end error ≈ 0
+```
+
+说明只是事件 id 重排，请求级结果仍然有效。
+
+### Q6: `event_type_counts_equal=false`
+
+说明完整仿真产生了不同的事件集合。通常 replay 不可用，需要完整仿真。
+
+### Q7: `max_event_time_error_ms` 是 null
+
+因为 `event_id_aligned=false`。这是有意为之，避免给出误导性的逐事件误差。
+
+看：
+
+- `event_time_error_by_id_ms`：调试值；
+- `max_request_completion_error_ms`；
+- `simulation_end_error_ms`。
+
+### Q8: `--validate-reference` 跳过了 compute case
+
+`compute_*` 和 `all_duration_*` 没有单一真实配置开关。需要在 cases 文件里提供 `reference_args`：
+
+```json
+{
+  "name": "my_compute",
+  "scale_all": 1.05,
+  "reference_args": ["--some_frontier_flag", "value"]
+}
+```
+
+### Q9: `--validate-reference` 报 reference simulation failed
+
+查看：
+
+```text
+outputs/.../reference/<case>/record.log
+```
+
+常见原因：
+
+- `reference_args` 里的 flag 不存在；
+- predictor cache 缺失；
+- 请求没有全部完成；
+- 配置冲突。
+
+### Q10: `plotly` 缺失
+
+Pareto HTML 需要 plotly：
+
+```bash
+pip install plotly
+```
+
+或者不使用 `--html`，只输出 JSON/CSV。
+
+### Q11: 压缩太慢
+
+使用：
+
+```bash
+--no-compress
+```
+
+或者增大 `--motif-size`、调整 `--min-occurrences`，先在小图上试。
+
+### Q12: DAG 文件太大
+
+- 使用压缩；
+- 清理不需要的 reference DAG；
+- 只保留 sweep 结果；
+- 128 请求 DAG 可能达到 GB 级，注意磁盘。
+
+### Q13: replay 内存占用高
+
+完整 DAG 会加载所有节点和边。81.8k 事件时峰值 RSS 约 550MB；更大的图需要更多内存。压缩图 replay 仍然会构建节点视图，不一定省内存。
+
+### Q14: 为什么 replay 比压缩文件加载还慢？
+
+加载只是 JSON 解析；replay 还要：
+
+- 拓扑排序；
+- 遍历所有边；
+- 计算最长路；
+- 提取请求完成时间；
+- 检查顺序变化。
+
+所以加载快不等于 replay 快。
+
+---
+
+## 16. 推荐工作流
+
+### 16.1 新功能 / 新 override 类型
+
+```text
+1. record baseline
+2. replay 一个 case
+3. 检查 order_changed
+4. record reference（真实参数）
+5. compare
+6. 确认 event_id_aligned / 类型计数 / 完成误差 / 结束误差
+```
+
+### 16.2 日常 what-if
+
+```text
+1. 复用已有 DAG
+2. sweep 多个 case
+3. 看 CSV / Pareto
+4. 对关键 case 做 reference 验证
+```
+
+### 16.3 Qwen 实验矩阵
+
+```text
+1. dummy + 2 请求冒烟
+2. 确认 sweep 输出
+3. 选 1-2 个 case 做 reference 验证
+4. 正式 128 请求
+5. 对关键结论做完整仿真复核
+```
+
+### 16.4 生产环境
+
+```text
+- 固定 DAG 版本和 case 矩阵
+- 记录 git commit
+- 保存 sweep JSON/CSV
+- 保存 reference validation 报告
+- 对关键决策保留完整仿真结果
+```
+
+---
+
+## 17. 术语表
+
+| 术语            | 含义                                             |
+| --------------- | ------------------------------------------------ |
+| Event DAG       | 事件依赖图，节点是事件，边是时间约束             |
+| causal edge     | 因果边，parent 处理时生成 child                  |
+| resource edge   | 资源边，同执行作用域内连续事件的零延迟约束       |
+| baseline        | 原始参数的采样 DAG                               |
+| reference       | 修改参数后完整仿真的 DAG                         |
+| replay          | 在 DAG 上重算事件时间                            |
+| override        | 对边延迟的缩放或加值                             |
+| motif           | 重复出现的事件子图模板                           |
+| loose node/edge | 未进入 motif 的节点/边                           |
+| order_changed   | replay 后事件顺序是否变化                        |
+| E2E             | 端到端时间，completion - arrival                 |
+| Pareto frontier | 两个指标下不被支配的 case 集合                   |
+| dummy predictor | 固定执行时间的冒烟 predictor                     |
+| PD-AF           | Prefill / Decode-Attention / Decode-FFN 分离架构 |
+| M2N             | Decode Attention 与 Decode FFN 之间的激活传输    |
+| KV transfer     | Prefill 到 Decode 的 KV cache 传输               |
