@@ -345,13 +345,18 @@ CSV 列：
 
 ```text
 name,status,simulation_end_time,mean_request_e2e,max_request_e2e,
-order_changed,resource_order_conflict,truncation_invalid,truncation_reason,error
+order_changed,resource_order_conflict,truncation_invalid,truncation_reason,
+unmatched_overrides,error
 ```
 
 - baseline 自检只做一次；
 - 单个 case 失败不影响其他 case；
 - 全部成功返回 0，否则返回 1；
-- Pareto 图只让 `order_changed=false`、`resource_order_conflict=false`、`truncation_invalid=false` 的 case 参与前沿，其余用叉号标出。
+- Pareto 图只让 `order_changed=false`、`resource_order_conflict=false`、
+  `truncation_invalid=false` 且 `unmatched_overrides` 为空的 case 参与前沿；
+  其余用叉号标出；
+- 显式 override 没有匹配任何 causal 边时会写入 `unmatched_overrides`，
+  该 case 不应作为结果使用。
 
 ---
 
@@ -641,6 +646,7 @@ Qwen3-4B/HPP2 PD-AF、2 请求、81,800 事件、126,981 边：
 | `cycle` | DAG 损坏；重新 record |
 | `order_changed=true` | 用 compare/reference 验证；必要时完整仿真 |
 | `resource_order_conflict=true` | 资源边掩盖换序；完整仿真复核 |
+| `unmatched_overrides` 非空 | override 目标事件/边不存在；检查拼写或 DAG 拓扑 |
 | `truncation_invalid=true` | replay 停止点偏离录制 time limit；完整仿真复核 |
 | `event_type_counts_equal=false` | replay 拓扑不成立；完整仿真 |
 | `max_event_time_error_ms=null` | event id 未对齐；看请求级误差 |

@@ -17,6 +17,7 @@ from frontier.analysis.event_dag import (
     compare_replay_to_reference,
     compress_event_dag,
     load_sweep_cases,
+    pareto_eligible_rows,
     pareto_frontier,
     replay_compressed_event_dag,
     replay_event_dag,
@@ -325,6 +326,7 @@ def test_order_change_is_reported() -> None:
     assert result.event_times[3] == pytest.approx(20.0)
     assert result.order_changed is True
     assert result.first_order_change == (3, 4)
+    assert result.resource_order_conflict is False
 
 
 def test_resource_edges_ignore_duration_overrides_and_keep_kind() -> None:
@@ -1077,3 +1079,83 @@ def test_motif_compression_preserves_dispatch_order() -> None:
     assert compressed.motifs
     assert compressed.dispatch_order == dag.dispatch_order
     assert compressed.expand().dispatch_order == dag.dispatch_order
+
+
+def test_time_limit_applies_when_baseline_finished_before_limit() -> None:
+    dag = EventDAG(
+        nodes={
+            1: _node(1, "ParentEvent", 0.0, order=0),
+            2: _node(
+                2, "GlobalBatchEndEvent", 1.0, order=1, request_ids=[7]
+            ),
+            3: _node(
+                3, "GlobalBatchEndEvent", 2.0, order=2, request_ids=[8]
+            ),
+            4: _node(
+                4, "GlobalBatchEndEvent", 3.0, order=3, request_ids=[9]
+            ),
+        },
+        edges=[
+            EventEdge(1, 2, 1.0, "causal"),
+            EventEdge(1, 3, 2.0, "causal"),
+            EventEdge(1, 4, 3.0, "causal"),
+        ],
+        roots=[1],
+        metadata={"time_limit": 4.0, "time_limit_reached": False},
+        request_arrivals={7: 0.0, 8: 0.0, 9: 0.0},
+        request_completions={7: 1.0, 8: 2.0, 9: 3.0},
+        request_completion_events={7: 2, 8: 3, 9: 4},
+        dispatch_order=[1, 2, 3, 4],
+    )
+
+    baseline = replay_event_dag(dag)
+    assert baseline.truncation_invalid is False
+    assert baseline.simulation_end_time == pytest.approx(3.0)
+
+    scaled = replay_event_dag(dag, DurationOverrides(scale_all=3.0))
+    assert scaled.event_times[3] == pytest.approx(6.0)
+    assert scaled.truncation_invalid is True
+    assert scaled.request_completions[7] == pytest.approx(3.0)
+    assert scaled.request_completions[8] == pytest.approx(6.0)
+    assert scaled.request_completions[9] is None
+    assert scaled.simulation_end_time == pytest.approx(6.0)
+
+
+def test_sweep_reports_unmatched_explicit_overrides() -> None:
+    dag = _chain_dag()
+    results = sweep_event_dag(
+        dag,
+        [
+            {
+                "name": "bad",
+                "scale_parent": {"NoSuchEvent": 1.1},
+            },
+            {
+                "name": "good",
+                "scale_parent": {"ReplicaScheduleEvent": 1.1},
+            },
+        ],
+    )
+
+    assert results[0]["unmatched_overrides"] == [
+        "scale_parent:NoSuchEvent"
+    ]
+    assert results[1]["unmatched_overrides"] == []
+
+    rows = summarize_sweep_results(results)
+    assert [
+        row["name"] for row in pareto_eligible_rows(rows)
+    ] == ["good"]
+
+    compressed = compress_event_dag(
+        dag,
+        motif_size=2,
+        min_occurrences=2,
+    )
+    compressed_results = sweep_event_dag(
+        compressed,
+        [{"name": "bad", "scale_edge": {"NoSuch->Edge": 1.1}}],
+    )
+    assert compressed_results[0]["unmatched_overrides"] == [
+        "scale_edge:NoSuch->Edge"
+    ]

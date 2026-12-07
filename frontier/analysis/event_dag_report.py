@@ -26,6 +26,7 @@ def summarize_sweep_results(
                     "resource_order_conflict": None,
                     "truncation_invalid": None,
                     "truncation_reason": None,
+                    "unmatched_overrides": None,
                     "error": case.get("error"),
                 }
             )
@@ -52,6 +53,10 @@ def summarize_sweep_results(
                     case.get("truncation_invalid", False)
                 ),
                 "truncation_reason": case.get("truncation_reason"),
+                "unmatched_overrides": (
+                    ";".join(case.get("unmatched_overrides") or [])
+                    or None
+                ),
                 "error": None,
             }
         )
@@ -72,6 +77,7 @@ def write_sweep_csv(results: Sequence[Mapping[str, Any]], path: str | Path) -> N
         "resource_order_conflict",
         "truncation_invalid",
         "truncation_reason",
+        "unmatched_overrides",
         "error",
     ]
     with output_path.open("w", encoding="utf-8", newline="") as handle:
@@ -120,6 +126,7 @@ def pareto_eligible_rows(
         if not row.get("order_changed")
         and not row.get("resource_order_conflict")
         and not row.get("truncation_invalid")
+        and not row.get("unmatched_overrides")
     ]
 
 

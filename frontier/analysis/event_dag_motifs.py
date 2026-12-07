@@ -1059,16 +1059,21 @@ def replay_compressed_event_dag(
                 break
 
     causal_times, _ = compute_times(overrides, include_resource=False)
-    causal_order = sorted(
-        handled_ids,
-        key=lambda node_id: (causal_times[node_id], node_id),
-    )
     first_resource_order_change = None
-    if original_order != causal_order:
-        for original_id, replayed_id in zip(original_order, causal_order):
-            if original_id != replayed_id:
-                first_resource_order_change = (original_id, replayed_id)
+    for child, parents in incoming.items():
+        if child not in handled_ids:
+            continue
+        for parent, _delay, kind in parents:
+            if kind != "resource" or parent not in handled_ids:
+                continue
+            if (causal_times[child], child) < (
+                causal_times[parent],
+                parent,
+            ):
+                first_resource_order_change = (parent, child)
                 break
+        if first_resource_order_change is not None:
+            break
 
     unhandled_ids = set(compressed.unhandled_event_ids)
     completions = completion_times(event_times)
@@ -1086,6 +1091,7 @@ def replay_compressed_event_dag(
         completions,
         compressed.request_completion_events,
         bool(compressed.metadata.get("time_limit_reached", False)),
+        len(compressed.request_arrivals),
     )
     e2e: Dict[int, Optional[float]] = {}
     for request_id, arrival in compressed.request_arrivals.items():

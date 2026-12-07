@@ -910,17 +910,47 @@ def _apply_truncation_guard(
     completions: Dict[int, Optional[float]],
     completion_events: Mapping[int, int],
     time_limit_reached: bool,
+    total_request_count: int,
 ) -> tuple[Dict[int, Optional[float]], bool, Optional[str], float]:
-    """Apply the simulator's stop-after-first-over-limit event rule."""
+    """Apply the simulator's stop rule for finite time limits."""
 
     handled_end = max(
         (event_times[node_id] for node_id in handled_ids),
         default=0.0,
     )
-    if time_limit is None or not time_limit_reached:
+    if time_limit is None:
         return completions, False, None, handled_end
 
     limit = float(time_limit)
+    completion_values = [
+        float(value)
+        for value in completions.values()
+        if value is not None
+    ]
+    all_completed = (
+        total_request_count > 0
+        and len(completion_values) == total_request_count
+    )
+    finishes_before_limit = (
+        all_completed
+        and max(completion_values, default=-1.0)
+        <= limit + _EVENT_TIME_EPS
+    )
+
+    if finishes_before_limit:
+        replay_end = max(completion_values, default=handled_end)
+        if not time_limit_reached:
+            # The recorded run also finished normally before the limit; queued
+            # events after completion are irrelevant.
+            return completions, False, None, replay_end
+        # The recording hit the limit, but replay now finishes earlier.
+        return (
+            completions,
+            True,
+            "replay finishes before the recorded time-limit stop",
+            replay_end,
+        )
+
     ordered = sorted(
         event_times,
         key=lambda node_id: (event_times[node_id], node_id),
@@ -1122,21 +1152,24 @@ def replay_event_dag(
                 first_order_change = (original_id, replayed_id)
                 break
 
-    # Resource edges encode an order, not a duration.  A duration change can
-    # make an event causally ready after a later event on the same scope; the
-    # real queue would then run the later event first.  Detect that conflict
-    # before resource constraints hide it.
+    # Resource edges encode an order, not a duration.  Check each recorded
+    # resource edge against the replay priority; independent branches swapping
+    # order are reported by order_changed, not as a resource conflict.
     causal_times, _ = compute_times(overrides, include_resource=False)
-    causal_order = sorted(
-        handled_ids,
-        key=lambda node_id: (causal_times[node_id], node_id),
-    )
     first_resource_order_change = None
-    if original_order != causal_order:
-        for original_id, replayed_id in zip(original_order, causal_order):
-            if original_id != replayed_id:
-                first_resource_order_change = (original_id, replayed_id)
-                break
+    for edge in dag.edges:
+        if edge.kind != "resource":
+            continue
+        parent = edge.parent
+        child = edge.child
+        if parent not in handled_ids or child not in handled_ids:
+            continue
+        if (causal_times[child], child) < (
+            causal_times[parent],
+            parent,
+        ):
+            first_resource_order_change = (parent, child)
+            break
 
     unhandled_ids = set(dag.unhandled_event_ids)
     completions = _request_completion_times(dag, event_times, handled_ids)
@@ -1154,6 +1187,7 @@ def replay_event_dag(
         completions,
         dag.request_completion_events,
         bool(dag.metadata.get("time_limit_reached", False)),
+        len(dag.request_arrivals),
     )
     e2e: Dict[int, Optional[float]] = {}
     for request_id, arrival in dag.request_arrivals.items():
@@ -1544,6 +1578,60 @@ def load_sweep_cases(path: str | Path) -> List[Dict[str, Any]]:
     return cases
 
 
+def _causal_edge_type_pairs(graph: Any) -> set[Tuple[str, str]]:
+    from frontier.analysis.event_dag_motifs import CompressedEventDAG
+
+    if not isinstance(graph, CompressedEventDAG):
+        return {
+            (graph.nodes[edge.parent].type, graph.nodes[edge.child].type)
+            for edge in graph.edges
+            if edge.kind == "causal"
+        }
+
+    node_types = {node.id: node.type for node in graph.loose_nodes}
+    for instance in graph.instances:
+        template = graph.motifs[instance.motif_index]
+        for local_index, node_id in enumerate(instance.node_ids):
+            node_types[node_id] = template.types[local_index]
+    pairs = {
+        (node_types[edge.parent], node_types[edge.child])
+        for edge in graph.loose_edges
+        if edge.kind == "causal"
+    }
+    for instance in graph.instances:
+        template = graph.motifs[instance.motif_index]
+        pairs.update(
+            (
+                template.types[edge.parent_index],
+                template.types[edge.child_index],
+            )
+            for edge in template.internal_edges
+            if edge.kind == "causal"
+        )
+    return pairs
+
+
+def _unmatched_overrides(
+    overrides: DurationOverrides,
+    edge_pairs: set[Tuple[str, str]],
+) -> List[str]:
+    parent_types = {parent for parent, _child in edge_pairs}
+    unmatched = []
+    for key in overrides.scale_parent:
+        if key not in parent_types:
+            unmatched.append(f"scale_parent:{key}")
+    for key in overrides.add_parent_ms:
+        if key not in parent_types:
+            unmatched.append(f"add_parent_ms:{key}")
+    for key in overrides.scale_edge:
+        if key not in edge_pairs:
+            unmatched.append(f"scale_edge:{key[0]}->{key[1]}")
+    for key in overrides.add_edge_ms:
+        if key not in edge_pairs:
+            unmatched.append(f"add_edge_ms:{key[0]}->{key[1]}")
+    return unmatched
+
+
 def sweep_event_dag(
     dag: EventDAG | CompressedEventDAG,
     cases: Sequence[Mapping[str, Any]],
@@ -1563,6 +1651,7 @@ def sweep_event_dag(
     else:
         replay_fn = replay_event_dag
         replay_event_dag(dag, DurationOverrides())
+    edge_pairs = _causal_edge_type_pairs(dag)
     results = []
     for case in cases:
         name = str(case.get("name", f"case_{len(results):03d}"))
@@ -1573,10 +1662,15 @@ def sweep_event_dag(
                 overrides,
                 validate_baseline=False,
             )
+            unmatched_overrides = _unmatched_overrides(
+                overrides,
+                edge_pairs,
+            )
             results.append(
                 {
                     "name": name,
                     "status": "ok",
+                    "unmatched_overrides": unmatched_overrides,
                     "simulation_end_time": replay.simulation_end_time,
                     "request_completions": replay.request_completions,
                     "request_e2e": replay.request_e2e,
