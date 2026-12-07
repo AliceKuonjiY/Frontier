@@ -1,0 +1,54 @@
+{
+  "inputs/ffn_confirm.csv": {
+    "rows": 120,
+    "sha256": "a24f19ff31f5fdf56032f01585f46e7af3fed8e7ff22a0fc1026f4c6d20cf0c6"
+  },
+  "inputs/pd_measured.csv": {
+    "rows": 15,
+    "sha256": "4528842fbf9ecf1c2d3f4d90a418691b435a586c9d81e01eae77e968772945e0"
+  },
+  "inputs/profiles/cpu_overheads.csv": {
+    "rows": 40,
+    "sha256": "aec81ff9b24bf6bffb073bc5d1e3a044912bc56fa91a22d7df1571ccacdfdfb7"
+  },
+  "inputs/profiles/cpu_overheads_kernel_only.csv": {
+    "rows": 36,
+    "sha256": "8d58bef3381e493e6a67553315f422c2218d52e4db99c7ea0850f86982f69e2d"
+  },
+  "inputs/profiles/kernel_gap.csv": {
+    "rows": 8,
+    "sha256": "65566d2c6c8ae5a3469cb7f2c2042ef33f28486b9701482d6ee147a00c0dc1d2"
+  },
+  "inputs/profiles/linear_op_kernel_only.csv": {
+    "rows": 60,
+    "sha256": "e0ebe123d70953d90bea6b44ebb98a4cd4736b19777972d381d010133d2ab0f3"
+  },
+  "inputs/requests.csv": {
+    "rows": 560,
+    "sha256": "2f38b4960d9d13bff46079e5c61f2faf5e7905ca7f59b23cd7221936ed7de181"
+  },
+  "reference/ffn.csv": {
+    "rows": 6,
+    "sha256": "999f3df89ec0a0cff8aa1f918d3f0bfd37d590ee513eb2ee495750b2117fedac"
+  },
+  "reference/pair_grouped.csv": {
+    "rows": 3,
+    "sha256": "2377734d51b18658b1dfd11339fb1452d7b1426caf7d03177238d2880fac443e"
+  },
+  "reference/pair_rounds.csv": {
+    "rows": 15,
+    "sha256": "c4356ebc7231478934c8c5b6f2b248287084f24c72b6da6f3e4de04bd2eee904"
+  },
+  "reference/pd_grouped.csv": {
+    "rows": 3,
+    "sha256": "41485192cf916a81dddbbbc4d59399790cf7ead2f33ba0bb8c89f9042939b2fe"
+  },
+  "reference/pd_rounds.csv": {
+    "rows": 15,
+    "sha256": "f9c4d91f385b82c377faa399dee4ac8dcd995b5f2339b450fbd740b83b0dafb8"
+  },
+  "reference/sweep.csv": {
+    "rows": 3,
+    "sha256": "f01d54dc3304e545e5b2cdb20d00699de1d5db02092d8dcc6c4eb79d685ffff1"
+  }
+}
