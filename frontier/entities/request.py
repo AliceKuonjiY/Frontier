@@ -156,6 +156,7 @@ class Request(BaseEntity):
         self._num_recomputed_tokens: Optional[int] = None
         self._preempted_step: Optional[PreemptedStep] = None
         self._completed = False
+        self._completion_observer = None
         self._is_prefill_complete = False
 
         self._num_restarts = 0
@@ -485,6 +486,11 @@ class Request(BaseEntity):
     @property
     def completed(self) -> bool:
         return self._completed
+
+    def set_completion_observer(self, observer) -> None:
+        """Register an optional completion callback for analysis tooling."""
+
+        self._completion_observer = observer
 
     @property
     def num_restarts(self) -> int:
@@ -1501,8 +1507,11 @@ class Request(BaseEntity):
             decode_tokens_after >= self._num_decode_tokens
             or self._num_processed_tokens == self.total_tokens
         ):
+            was_completed = self._completed
             self._completed_at = time
             self._completed = True
+            if not was_completed and self._completion_observer is not None:
+                self._completion_observer(self, time)
             logger.info(
                 f"[TOKEN-ROLLOUT-COMPLETE] req={self._id} completed_at={self._completed_at}, total_tokens={self.total_tokens}"
             )

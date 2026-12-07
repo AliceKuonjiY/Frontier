@@ -44,6 +44,7 @@ from frontier.analysis.event_dag import (  # noqa: E402
     duration_overrides_from_case,
     record_simulation,
     replay_event_dag,
+    simulation_fingerprint,
     sweep_event_dag,
     write_sweep_csv,
     write_sweep_pareto_html,
@@ -132,6 +133,13 @@ def _compressed_is_stale(
     ):
         return False
     return dag_path.stat().st_mtime > compressed_path.stat().st_mtime
+
+
+def _fingerprint_matches(
+    metadata: Mapping[str, Any],
+    expected: str,
+) -> bool:
+    return metadata.get("simulation_fingerprint") == expected
 
 
 def _option_value(args: Sequence[str], flag: str) -> str | None:
@@ -376,6 +384,10 @@ def compare_case_to_reference(
         duration_overrides_from_case(case),
     )
     return compare_replay_to_reference(baseline, replay, reference)
+
+
+def _format_error_ms(value: Any) -> str:
+    return "n/a" if value is None else f"{float(value):.6g}ms"
 
 
 def _within_tolerance(
@@ -645,6 +657,7 @@ def main() -> int:
                 str(args.dummy_execution_time_ms),
             ]
         )
+    baseline_fingerprint = simulation_fingerprint(frontier_args)
     cases = _load_cases(args.cases_file)
 
     reference_cases: list[tuple[str, Mapping[str, Any]]] = []
@@ -729,8 +742,19 @@ def main() -> int:
         ):
             from frontier.analysis.event_dag_motifs import CompressedEventDAG
 
-            compressed = CompressedEventDAG.load(compressed_path)
-            reused = True
+            candidate = CompressedEventDAG.load(compressed_path)
+            if not _fingerprint_matches(
+                candidate.metadata,
+                baseline_fingerprint,
+            ):
+                print(
+                    "[reuse] compressed graph was recorded with a different "
+                    "configuration; re-recording",
+                    flush=True,
+                )
+            else:
+                compressed = candidate
+                reused = True
         elif dag_path.exists():
             if compressed_is_stale:
                 print(
@@ -738,10 +762,21 @@ def main() -> int:
                     "using the full DAG",
                     flush=True,
                 )
-            dag = EventDAG.load(dag_path)
-            compressed = dag
-            compressed_path = None
-            reused = True
+            candidate_dag = EventDAG.load(dag_path)
+            if not _fingerprint_matches(
+                candidate_dag.metadata,
+                baseline_fingerprint,
+            ):
+                print(
+                    "[reuse] event_dag.json was recorded with a different "
+                    "configuration; re-recording",
+                    flush=True,
+                )
+            else:
+                dag = candidate_dag
+                compressed = dag
+                compressed_path = None
+                reused = True
     if not reused:
         dag = record_simulation(
             config,
@@ -750,6 +785,8 @@ def main() -> int:
                 "sys_arch": getattr(config, "sys_arch", None),
                 "simulation_mode": getattr(config, "simulation_mode", None),
                 "model_name": "Qwen3-4B",
+                "case": experiment.name,
+                "simulation_fingerprint": baseline_fingerprint,
             },
         )
         dag.save(dag_path)
@@ -811,18 +848,34 @@ def main() -> int:
                         "case has no reference_args mapping; add a non-empty "
                         "'reference_args' list"
                     )
+                reference_command_args = _reference_command(
+                    frontier_args,
+                    reference_args,
+                    reference_dir,
+                    f"{experiment.name}__ref__{_safe_name(name)}",
+                )
+                expected_reference_fingerprint = simulation_fingerprint(
+                    reference_command_args
+                )
+                reference = None
                 if args.reuse_reference and reference_dag_path.exists():
-                    print(
-                        f"[reference] reuse {name}: {reference_dag_path}",
-                        flush=True,
-                    )
-                else:
-                    reference_command_args = _reference_command(
-                        frontier_args,
-                        reference_args,
-                        reference_dir,
-                        f"{experiment.name}__ref__{_safe_name(name)}",
-                    )
+                    candidate = EventDAG.load(reference_dag_path)
+                    if not _fingerprint_matches(
+                        candidate.metadata,
+                        expected_reference_fingerprint,
+                    ):
+                        print(
+                            "[reference] existing reference was recorded with "
+                            f"a different configuration; re-recording {name}",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            f"[reference] reuse {name}: {reference_dag_path}",
+                            flush=True,
+                        )
+                        reference = candidate
+                if reference is None:
                     print(
                         f"[reference] recording {name} with a full simulation",
                         flush=True,
@@ -837,11 +890,40 @@ def main() -> int:
                             "reference simulation failed with exit code "
                             f"{returncode}; see {log_path}"
                         )
-                reference = EventDAG.load(reference_dag_path)
+                    reference = EventDAG.load(reference_dag_path)
+                    if not _fingerprint_matches(
+                        reference.metadata,
+                        expected_reference_fingerprint,
+                    ):
+                        raise RuntimeError(
+                            "reference fingerprint mismatch after recording: "
+                            f"expected={expected_reference_fingerprint}, "
+                            f"actual={reference.metadata.get('simulation_fingerprint')}"
+                        )
                 comparison = compare_case_to_reference(dag, case, reference)
                 within_tolerance = _within_tolerance(
                     comparison,
                     args.reference_tolerance_ms,
+                )
+                event_error_text = _format_error_ms(
+                    comparison.get("max_event_time_error_ms")
+                )
+                completion_error_text = _format_error_ms(
+                    comparison.get("max_request_completion_error_ms")
+                )
+                end_error_text = _format_error_ms(
+                    comparison.get("simulation_end_error_ms")
+                )
+                print(
+                    f"[reference] {name}: "
+                    f"event_id_aligned={comparison['event_id_aligned']} "
+                    f"event_type_counts_equal="
+                    f"{comparison['event_type_counts_equal']} "
+                    f"max_event_error={event_error_text} "
+                    f"max_completion_error={completion_error_text} "
+                    f"end_error={end_error_text} "
+                    f"within_tolerance={within_tolerance}",
+                    flush=True,
                 )
                 validation_results.append(
                     {
@@ -852,22 +934,6 @@ def main() -> int:
                         "within_tolerance": within_tolerance,
                         "error": None,
                     }
-                )
-                event_error = comparison.get("max_event_time_error_ms")
-                event_error_text = (
-                    "n/a" if event_error is None else f"{event_error:.6g}ms"
-                )
-                print(
-                    f"[reference] {name}: "
-                    f"event_id_aligned={comparison['event_id_aligned']} "
-                    f"event_type_counts_equal="
-                    f"{comparison['event_type_counts_equal']} "
-                    f"max_event_error={event_error_text} "
-                    "max_completion_error="
-                    f"{comparison['max_request_completion_error_ms']:.6g}ms "
-                    f"end_error={comparison['simulation_end_error_ms']:.6g}ms "
-                    f"within_tolerance={within_tolerance}",
-                    flush=True,
                 )
             except Exception as exc:
                 validation_results.append(

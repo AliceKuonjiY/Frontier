@@ -21,6 +21,8 @@ from examples.run_experiments.event_dag_sweep import (
     _reference_command,
     _run_reference_record,
     _select_reference_cases,
+    _fingerprint_matches,
+    _format_error_ms,
     _within_tolerance,
     _write_sweep_html_if_available,
     compare_case_to_reference,
@@ -31,6 +33,7 @@ from frontier.analysis.event_dag import (
     EventEdge,
     EventNode,
     duration_overrides_from_case,
+    simulation_fingerprint,
 )
 
 
@@ -332,6 +335,8 @@ def test_within_tolerance_requires_full_request_coverage() -> None:
         missing,
     )
     assert missing_comparison["request_ids_missing_in_reference"] == [8]
+    assert missing_comparison["common_request_count"] == 1
+    assert missing_comparison["common_completed_request_count"] == 1
     assert _within_tolerance(missing_comparison, 1e-3) is False
 
     extra = _two_request_dag()
@@ -541,3 +546,56 @@ def test_public_duration_overrides_wrapper() -> None:
         "M2NTransferEndEvent",
         1.0,
     ) == pytest.approx(1.0005)
+
+
+def test_format_error_ms_handles_missing_values() -> None:
+    assert _format_error_ms(None) == "n/a"
+    assert _format_error_ms(0.0) == "0ms"
+    assert _format_error_ms(1.25) == "1.25ms"
+
+
+def test_simulation_fingerprint_tracks_config_not_output_paths() -> None:
+    base = [
+        "--simulation_mode", "offline",
+        "--metrics_config_output_dir", "/tmp/a",
+        "--metrics_config_cache_dir", "/tmp/cache-a",
+        "--metrics_config_run_id", "run-a",
+        "--random_forrest_execution_time_predictor_config_dummy_execution_time_ms",
+        "1.0",
+    ]
+    other_paths = [
+        "--simulation_mode", "offline",
+        "--metrics_config_output_dir", "/tmp/b",
+        "--metrics_config_cache_dir", "/tmp/cache-b",
+        "--metrics_config_run_id", "run-b",
+        "--random_forrest_execution_time_predictor_config_dummy_execution_time_ms",
+        "1.0",
+    ]
+    changed_dummy = list(other_paths)
+    changed_dummy[-1] = "2.0"
+
+    assert simulation_fingerprint(base) == simulation_fingerprint(other_paths)
+    assert simulation_fingerprint(base) != simulation_fingerprint(changed_dummy)
+
+
+def test_fingerprint_matches_requires_an_exact_recorded_hash() -> None:
+    assert _fingerprint_matches({"simulation_fingerprint": "abc"}, "abc")
+    assert not _fingerprint_matches({}, "abc")
+    assert not _fingerprint_matches({"simulation_fingerprint": "old"}, "abc")
+
+
+def test_within_tolerance_rejects_missing_completion_error() -> None:
+    comparison = {
+        "event_type_counts_equal": True,
+        "event_id_aligned": False,
+        "baseline_request_count": 1,
+        "reference_request_count": 1,
+        "baseline_completed_request_count": 1,
+        "reference_completed_request_count": 1,
+        "common_completed_request_count": 0,
+        "request_completion_status_mismatch_count": 1,
+        "max_request_completion_error_ms": None,
+        "simulation_end_error_ms": 0.0,
+    }
+
+    assert _within_tolerance(comparison, 1e-3) is False

@@ -13,13 +13,14 @@ Usage::
 
     python -m frontier.analysis.event_dag replay --graph run.json \
         --scale-parent ReplicaStageScheduleEvent=1.2 \
-        --add-edge KVCacheTransferStartEvent->KVCacheTransferEndEvent=0.0045
+        --add-edge-ms KVCacheTransferStartEvent->KVCacheTransferEndEvent=4.5
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import statistics
@@ -30,6 +31,42 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 SCHEMA_VERSION = 1
 _EVENT_TIME_EPS = 1e-9
+
+# These flags choose where artifacts are written, not what the simulation
+# computes.  They are excluded from the reuse fingerprint so a baseline and
+# its reference run share the same base configuration hash.
+_FINGERPRINT_IGNORED_VALUE_FLAGS = {
+    "--metrics_config_output_dir",
+    "--metrics_config_cache_dir",
+    "--metrics_config_run_id",
+    "--log_level",
+}
+
+
+def simulation_fingerprint(frontier_args: Sequence[str]) -> str:
+    """Return a stable hash of the simulation-affecting Frontier arguments."""
+
+    normalized: List[str] = []
+    tokens = [str(token) for token in frontier_args]
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token in _FINGERPRINT_IGNORED_VALUE_FLAGS:
+            index += 2
+            continue
+        if token.startswith("--") and "=" in token:
+            flag, _value = token.split("=", 1)
+            if flag in _FINGERPRINT_IGNORED_VALUE_FLAGS:
+                index += 1
+                continue
+        normalized.append(token)
+        index += 1
+    payload = json.dumps(
+        normalized,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _jsonable(value: Any, depth: int = 0) -> Any:
@@ -127,7 +164,10 @@ def _int_or_none(value: Any) -> Optional[int]:
         return None
 
 
-def _event_resource_scope(event: Any) -> Optional[Tuple[Any, ...]]:
+def _event_resource_scope(
+    event: Any,
+    details: Optional[Mapping[str, Any]] = None,
+) -> Optional[Tuple[Any, ...]]:
     """Return the execution scope an event occupies, when it has one.
 
     Scope keys intentionally include only durable execution identity (cluster,
@@ -136,7 +176,8 @@ def _event_resource_scope(event: Any) -> Optional[Tuple[Any, ...]]:
     predecessor even when the scheduler queue had no explicit causal edge.
     """
 
-    details = _event_details(event)
+    if details is None:
+        details = _event_details(event)
     target_cluster = details.get("target_cluster_type")
     target_replica = _int_or_none(details.get("target_execution_replica_id"))
     if target_cluster and target_replica is not None:
@@ -403,48 +444,62 @@ class EventDAGRecorder:
         self._completion_events: Dict[int, int] = {}
         self._unhandled_event_ids: set[int] = set()
         self._simulator: Any = None
+        self._current_event_id: Optional[int] = None
         self.metadata: Dict[str, Any] = dict(metadata or {})
 
     def attach_simulator(self, simulator: Any) -> None:
-        """Attach the running simulator so completion transitions can be seen."""
+        """Attach the running simulator and subscribe to completion transitions."""
 
         self._simulator = simulator
+        for request in getattr(simulator, "_all_requests", ()) or ():
+            setter = getattr(request, "set_completion_observer", None)
+            if callable(setter):
+                setter(self._on_request_completed)
 
-    def _record_completed_requests(self, event_id: int) -> None:
-        """Assign requests that just completed to the event that applied them."""
+    def begin_event(self, event: Any) -> None:
+        """Remember which event is currently being handled."""
 
-        if self._simulator is None:
+        self._current_event_id = int(event.id)
+
+    def _on_request_completed(self, request: Any, _time: float) -> None:
+        """Bind a request completion to the event that applied it."""
+
+        if self._current_event_id is None:
             return
-        for request in getattr(self._simulator, "_all_requests", ()) or ():
-            request_id = int(request.id)
-            if request_id in self._completion_events:
-                continue
-            if bool(getattr(request, "completed", False)):
-                self._completion_events[request_id] = int(event_id)
+        self._completion_events[int(request.id)] = self._current_event_id
 
-    def _record_node(self, event: Any, *, refresh_details: bool = False) -> None:
+    def _record_node(
+        self,
+        event: Any,
+        *,
+        refresh_details: bool = False,
+    ) -> Mapping[str, Any]:
         event_id = int(event.id)
         if event_id in self._nodes:
             if refresh_details:
                 previous = self._nodes[event_id]
+                details = _event_details(event)
                 self._nodes[event_id] = EventNode(
                     id=previous.id,
                     type=previous.type,
                     time=previous.time,
                     target=previous.target,
-                    details=_event_details(event),
+                    details=details,
                     order=previous.order,
                 )
-            return
+                return details
+            return self._nodes[event_id].details
+        details = _event_details(event)
         self._nodes[event_id] = EventNode(
             id=event_id,
             type=type(event).__name__,
             time=float(event.time),
             target=getattr(event.get_target_cluster(), "name", None),
-            details=_event_details(event),
+            details=details,
             order=self._next_order,
         )
         self._next_order += 1
+        return details
 
     def record_roots(self, event_queue: Iterable[Any]) -> None:
         for _priority, event in event_queue:
@@ -456,24 +511,29 @@ class EventDAGRecorder:
 
     def record_event(self, event: Any, children: Optional[Sequence[Any]]) -> None:
         event_id = int(event.id)
-        self._record_node(event, refresh_details=True)
+        details = self._record_node(event, refresh_details=True)
         self._unhandled_event_ids.discard(event_id)
-        self._record_resource_edge(event)
+        self._record_resource_edge(event, details=details)
         for child in children or ():
             self._record_node(child)
-            key = (event_id, int(child.id))
+            child_id = int(child.id)
+            # Every event returned by a handler is queued, not handled yet.
+            # A time-limit or checkpoint stop can leave it in the queue; keep
+            # it out of replay's handled order and end time until record_event
+            # sees the actual handler dispatch.
+            self._unhandled_event_ids.add(child_id)
+            key = (event_id, child_id)
             if key in self._edge_keys:
                 continue
             self._edge_keys.add(key)
             self._edges.append(
                 EventEdge(
                     parent=event_id,
-                    child=int(child.id),
+                    child=child_id,
                     delay=float(child.time) - float(event.time),
                     kind="causal",
                 )
             )
-        self._record_completed_requests(event_id)
 
     def record_promoted_events(
         self,
@@ -505,24 +565,27 @@ class EventDAGRecorder:
             if key in self._edge_keys:
                 continue
             self._edge_keys.add(key)
-            edge_delay = (
-                float(delay)
-                if delay is not None
-                else float(child.time) - float(parent_event.time)
-            )
+            edge_delay = float(delay) if delay is not None else 0.0
             self._edges.append(
                 EventEdge(
                     parent=parent_id,
                     child=child_id,
                     delay=edge_delay,
-                    kind="causal",
+                    # The promotion anchor is a queue-drain trigger, not a
+                    # physical duration.  Resource kind keeps duration
+                    # overrides from injecting a fake wait here.
+                    kind="resource",
                 )
             )
 
-    def _record_resource_edge(self, event: Any) -> None:
+    def _record_resource_edge(
+        self,
+        event: Any,
+        details: Optional[Mapping[str, Any]] = None,
+    ) -> None:
         if not self._record_resource_edges:
             return
-        scope = _event_resource_scope(event)
+        scope = _event_resource_scope(event, details=details)
         if scope is None:
             return
         current_id = int(event.id)
@@ -641,6 +704,8 @@ class ReplayResult:
     order_changed: bool
     first_order_change: Optional[Tuple[int, int]]
     baseline_valid: bool
+    resource_order_conflict: bool = False
+    first_resource_order_change: Optional[Tuple[int, int]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -650,6 +715,12 @@ class ReplayResult:
                 None
                 if self.first_order_change is None
                 else list(self.first_order_change)
+            ),
+            "resource_order_conflict": self.resource_order_conflict,
+            "first_resource_order_change": (
+                None
+                if self.first_resource_order_change is None
+                else list(self.first_resource_order_change)
             ),
             "baseline_valid": self.baseline_valid,
             "request_completions": {
@@ -804,26 +875,44 @@ def replay_event_dag(
     for edge in dag.edges:
         incoming[edge.child].append(edge)
 
-    def compute_times(applied_overrides: DurationOverrides) -> Tuple[Dict[int, float], Optional[Tuple[int, float, float]]]:
+    def compute_times(
+        applied_overrides: DurationOverrides,
+        *,
+        include_resource: bool = True,
+    ) -> Tuple[Dict[int, float], Optional[Tuple[int, float, float]]]:
         times: Dict[int, float] = {}
         mismatch: Optional[Tuple[int, float, float]] = None
+        root_ids = set(dag.roots)
         for node_id in order:
             node = dag.nodes[node_id]
-            edges = incoming[node_id]
-            if not edges:
+            all_edges = incoming[node_id]
+            causal_edges = [
+                edge for edge in all_edges if edge.kind == "causal"
+            ]
+            if node_id in root_ids:
+                # Initial queue events carry their own scheduled time.  A
+                # resource edge from another root must not replace it.
                 new_time = node.time
             else:
-                new_time = max(
-                    times[edge.parent]
-                    + _replay_edge_delay(
-                        dag.nodes[edge.parent].type,
-                        node.type,
-                        edge.delay,
-                        edge.kind,
-                        applied_overrides,
-                    )
-                    for edge in edges
+                edges = (
+                    all_edges
+                    if include_resource
+                    else causal_edges
                 )
+                if not edges:
+                    new_time = node.time
+                else:
+                    new_time = max(
+                        times[edge.parent]
+                        + _replay_edge_delay(
+                            dag.nodes[edge.parent].type,
+                            node.type,
+                            edge.delay,
+                            edge.kind,
+                            applied_overrides,
+                        )
+                        for edge in edges
+                    )
             times[node_id] = new_time
             if mismatch is None and abs(new_time - node.time) > _EVENT_TIME_EPS:
                 mismatch = (node_id, node.time, new_time)
@@ -889,6 +978,22 @@ def replay_event_dag(
                 first_order_change = (original_id, replayed_id)
                 break
 
+    # Resource edges encode an order, not a duration.  A duration change can
+    # make an event causally ready after a later event on the same scope; the
+    # real queue would then run the later event first.  Detect that conflict
+    # before resource constraints hide it.
+    causal_times, _ = compute_times(overrides, include_resource=False)
+    causal_order = sorted(
+        handled_ids,
+        key=lambda node_id: (round(causal_times[node_id], 9), node_id),
+    )
+    first_resource_order_change = None
+    if original_order != causal_order:
+        for original_id, replayed_id in zip(original_order, causal_order):
+            if original_id != replayed_id:
+                first_resource_order_change = (original_id, replayed_id)
+                break
+
     completions = _request_completion_times(dag, event_times, handled_ids)
     e2e: Dict[int, Optional[float]] = {}
     for request_id, arrival in dag.request_arrivals.items():
@@ -905,9 +1010,14 @@ def replay_event_dag(
             (event_times[node_id] for node_id in handled_ids),
             default=0.0,
         ),
-        order_changed=first_order_change is not None,
+        order_changed=(
+            first_order_change is not None
+            or first_resource_order_change is not None
+        ),
         first_order_change=first_order_change,
-        baseline_valid=True,
+        resource_order_conflict=first_resource_order_change is not None,
+        first_resource_order_change=first_resource_order_change,
+        baseline_valid=bool(validate_baseline),
     )
 
 
@@ -1099,8 +1209,15 @@ def compare_replay_to_reference(
     )
     reference_end = reference.metadata.get("simulation_time")
     if reference_end is None:
+        reference_unhandled = {
+            int(value) for value in reference.unhandled_event_ids
+        }
         reference_end = max(
-            (node.time for node in reference.nodes.values()),
+            (
+                node.time
+                for node_id, node in reference.nodes.items()
+                if node_id not in reference_unhandled
+            ),
             default=0.0,
         )
 
@@ -1134,7 +1251,9 @@ def compare_replay_to_reference(
             else abs(max_request_error[1]) * 1e3
         ),
         "max_request_completion_error_request_id": max_request_error[0],
-        "common_request_count": len(common_requests),
+        "common_request_count": len(
+            baseline_request_ids & reference_request_ids
+        ),
         "common_completed_request_count": len(common_requests),
         "baseline_request_count": len(baseline.request_arrivals),
         "reference_request_count": len(reference.request_arrivals),
@@ -1387,6 +1506,7 @@ def _record_cli(args: argparse.Namespace) -> int:
             "sys_arch": getattr(config, "sys_arch", None),
             "simulation_mode": getattr(config, "simulation_mode", None),
             "model_name": getattr(replica_config, "model_name", None),
+            "simulation_fingerprint": simulation_fingerprint(frontier_args),
         },
         record_resource_edges=not args.no_resource_edges,
     )

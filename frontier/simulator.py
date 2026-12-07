@@ -638,6 +638,8 @@ class Simulator:
                         details=event_details,
                     )
 
+                if self._event_dag_recorder is not None:
+                    self._event_dag_recorder.begin_event(event)
                 event_start = time_module.perf_counter()
                 try:
                     new_events = event.handle_event(

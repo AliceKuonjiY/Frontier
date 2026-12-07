@@ -648,7 +648,7 @@ def test_record_promoted_events_adds_explicit_dependency() -> None:
     recorder.record_promoted_events(parent, [promoted])
 
     dag = recorder.finalize()
-    assert EventEdge(1, 2, 0.0, "causal") in dag.edges
+    assert EventEdge(1, 2, 0.0, "resource") in dag.edges
     assert dag.unhandled_event_ids == [2]
 
     recorder.record_event(promoted, [])
@@ -672,10 +672,15 @@ def test_recorder_maps_completion_to_the_event_that_applied_it() -> None:
             return {"event_type": self._event_type}
 
     class FakeRequest:
-        id = 7
-        arrived_at = 0.0
-        completed = False
-        completed_at = 0.0
+        def __init__(self):
+            self.id = 7
+            self.arrived_at = 0.0
+            self.completed = False
+            self.completed_at = 0.0
+            self.observer = None
+
+        def set_completion_observer(self, observer):
+            self.observer = observer
 
     class FakeSimulator:
         _all_requests = [FakeRequest()]
@@ -692,9 +697,12 @@ def test_recorder_maps_completion_to_the_event_that_applied_it() -> None:
 
     first = FakeEvent(1, "GlobalBatchEndEvent", 1.0)
     second = FakeEvent(2, "ReplicaScheduleEvent", 2.0)
+    recorder.begin_event(first)
     recorder.record_event(first, [])
+    recorder.begin_event(second)
     request.completed = True
     request.completed_at = 2.0
+    request.observer(request, 2.0)
     recorder.record_event(second, [])
 
     dag = recorder.finalize(simulator)
@@ -758,3 +766,98 @@ def test_compressed_replay_uses_completion_event_mapping() -> None:
         ),
     )
     assert delayed.request_completions[7] == pytest.approx(2.1)
+
+
+def test_resource_order_conflict_is_reported_before_resource_constraints() -> None:
+    dag = EventDAG(
+        nodes={
+            1: _node(1, "ParentEvent", 0.0, order=0),
+            2: _node(2, "AEvent", 1.0, order=1),
+            3: _node(3, "BEvent", 2.0, order=2),
+        },
+        edges=[
+            EventEdge(1, 2, 1.0, "causal"),
+            EventEdge(2, 3, 0.0, "resource"),
+        ],
+        roots=[1, 3],
+        request_arrivals={},
+        request_completions={},
+    )
+    overrides = DurationOverrides(
+        add_edge_ms={("ParentEvent", "AEvent"): 2000.0}
+    )
+
+    baseline = replay_event_dag(dag)
+    assert baseline.resource_order_conflict is False
+
+    delayed = replay_event_dag(dag, overrides)
+    assert delayed.event_times[2] == pytest.approx(3.0)
+    # B is an initial queue event with its own time; the resource edge from A
+    # must not replace it.  The real queue would run B before delayed A.
+    assert delayed.event_times[3] == pytest.approx(2.0)
+    assert delayed.resource_order_conflict is True
+    assert delayed.first_resource_order_change == (2, 3)
+    assert delayed.order_changed is True
+
+    compressed = compress_event_dag(dag, motif_size=2, min_occurrences=2)
+    compressed_delayed = replay_compressed_event_dag(compressed, overrides)
+    assert compressed_delayed.resource_order_conflict is True
+    assert compressed_delayed.first_resource_order_change == (2, 3)
+
+
+def test_child_events_remain_unhandled_until_dispatched() -> None:
+    from frontier.analysis.event_dag import EventDAGRecorder
+
+    class FakeEvent:
+        def __init__(self, event_id: int, event_type: str, time: float) -> None:
+            self.id = event_id
+            self.time = time
+            self._event_type = event_type
+
+        def get_target_cluster(self):
+            return None
+
+        def to_dict(self):
+            return {"event_type": self._event_type}
+
+    recorder = EventDAGRecorder()
+    parent = FakeEvent(1, "ParentEvent", 0.0)
+    child = FakeEvent(2, "ChildEvent", 10.0)
+
+    recorder.record_event(parent, [child])
+    pending = recorder.finalize()
+    assert pending.unhandled_event_ids == [2]
+    assert replay_event_dag(pending).simulation_end_time == pytest.approx(0.0)
+
+    recorder.record_event(child, [])
+    handled = recorder.finalize()
+    assert handled.unhandled_event_ids == []
+    assert replay_event_dag(handled).simulation_end_time == pytest.approx(10.0)
+
+
+def test_skipped_baseline_validation_is_reported() -> None:
+    dag = _chain_dag()
+    assert replay_event_dag(dag, validate_baseline=False).baseline_valid is False
+
+    compressed = compress_event_dag(dag, motif_size=2, min_occurrences=2)
+    assert (
+        replay_compressed_event_dag(
+            compressed,
+            validate_baseline=False,
+        ).baseline_valid
+        is False
+    )
+
+
+def test_compare_reference_end_fallback_excludes_unhandled_events() -> None:
+    baseline = _chain_dag()
+    reference = copy.deepcopy(baseline)
+    reference.metadata.pop("simulation_time", None)
+    reference.nodes[99] = _node(99, "QueuedEvent", 100.0, order=99)
+    reference.unhandled_event_ids = [99]
+
+    result = replay_event_dag(baseline)
+    comparison = compare_replay_to_reference(baseline, result, reference)
+
+    assert comparison["reference_simulation_end_time"] == pytest.approx(3.5)
+    assert comparison["simulation_end_error_ms"] == pytest.approx(0.0)

@@ -21,6 +21,7 @@ __all__ = [
     "record_simulation",
     "replay_compressed_event_dag",
     "replay_event_dag",
+    "simulation_fingerprint",
     "summarize_sweep_results",
     "write_sweep_csv",
     "write_sweep_pareto_html",

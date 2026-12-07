@@ -156,6 +156,9 @@ first_order_change = (原节点, 新节点)
 
 这只是警告，不是重新调度。它表示原来的事件处理顺序可能已经失效。
 
+replay 还会单独检查资源边是否掩盖了换序：如果忽略资源边后的因果就绪顺序
+与原顺序不同，`resource_order_conflict=true`，`order_changed` 也会变为 true。
+
 ## 命令速查
 
 | 命令       | 作用                                        |

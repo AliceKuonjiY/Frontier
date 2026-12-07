@@ -682,6 +682,15 @@ after  = sorted(nodes, key=(round(time, 9), id))
 }
 ```
 
+资源边还会单独检查“因果就绪顺序”和原资源顺序是否冲突：
+
+- 计算忽略 resource 边的 causal-only 时间；
+- 按 `(causal_time, id)` 得到真实队列可能采用的顺序；
+- 如果与 baseline 顺序不同，设置 `resource_order_conflict=true`；
+- `order_changed` 也会变为 true。
+
+这样即使完整的 resource 约束把子事件推迟、最终排序看起来没变，也能发现资源边掩盖了换序。
+
 这是警告，不是重新调度。它表示原来的处理顺序可能已经失效，应该用 `compare` 或完整仿真验证。
 
 ### 6.7 ReplayResult 字段
@@ -693,6 +702,8 @@ after  = sorted(nodes, key=(round(time, 9), id))
   "simulation_end_time": 1.2,
   "order_changed": false,
   "first_order_change": null,
+  "resource_order_conflict": false,
+  "first_resource_order_change": null,
   "baseline_valid": true,
   "request_completions": {"0": 1.1},
   "request_e2e": {"0": 1.1},
@@ -700,15 +711,20 @@ after  = sorted(nodes, key=(round(time, 9), id))
 }
 ```
 
-| 字段                  | 说明                  |
-| --------------------- | --------------------- |
-| `event_times`         | 所有事件的重放时间    |
-| `request_completions` | 每个请求的完成时间    |
-| `request_e2e`         | 每个请求的端到端时间  |
-| `simulation_end_time` | 最大事件时间          |
-| `order_changed`       | 顺序是否变化          |
-| `first_order_change`  | 第一个变化的位置      |
-| `baseline_valid`      | baseline 自检是否通过 |
+| 字段                          | 说明                                      |
+| ----------------------------- | ----------------------------------------- |
+| `event_times`                 | 所有事件的重放时间                        |
+| `request_completions`         | 每个请求的完成时间                        |
+| `request_e2e`                 | 每个请求的端到端时间                      |
+| `simulation_end_time`         | 已处理事件的最大时间                      |
+| `order_changed`               | 完整顺序或资源顺序是否变化                |
+| `first_order_change`          | 完整重放顺序的第一个变化                  |
+| `resource_order_conflict`     | 因果就绪顺序是否与资源顺序冲突            |
+| `first_resource_order_change` | 资源顺序冲突的第一个位置                  |
+| `baseline_valid`              | 是否执行并通过 baseline 自检              |
+
+`baseline_valid` 只在真正执行了 baseline 自检时为 true；使用
+`--no-validate-baseline` 时返回 false。
 
 `event_times` 可能很大。CLI 会同时打印到 stdout；建议使用 `--out` 并重定向 stdout：
 
@@ -808,8 +824,8 @@ python -m frontier.analysis.event_dag compare \
 | `event_time_error_by_id_event_id`         | 原始 id 对齐误差对应的事件 id               |
 | `max_request_completion_error_ms`         | 逐请求完成时间最大误差；无交集时为 `null`   |
 | `max_request_completion_error_request_id` | 最大完成误差对应的请求 id                   |
-| `common_request_count`                    | 两边都完成的公共请求数                      |
-| `common_completed_request_count`          | 同 `common_request_count`                   |
+| `common_request_count`                    | 双方共同出现的请求数（交集）                |
+| `common_completed_request_count`          | 双方都完成的公共请求数                      |
 | `baseline_request_count`                  | baseline 请求总数                           |
 | `reference_request_count`                 | reference 请求总数                          |
 | `baseline_completed_request_count`        | baseline 已完成请求数                       |
@@ -838,6 +854,10 @@ simulation_end_error_ms ≈ 0
 
 这是最强的验证结果：逐事件、逐请求、结束时间都对上了。`event_id_aligned`
 不仅要求 id 和类型一致，也要求 replica、lane、layer、请求身份等语义字段一致。
+
+如果 `resource_order_conflict=true`，说明忽略 resource 边后的因果顺序已经与原
+资源顺序不同。即使完整的 resource 约束把子事件推迟、最终 id 排序看起来没变，
+也应该用完整仿真复核。
 
 #### 情况 B：id 不对齐，但类型计数一致，请求/结束误差很小
 
@@ -1158,6 +1178,13 @@ python -m examples.run_experiments.event_dag_sweep \
 | `--fail-on-reference-mismatch` | 关             | 超差时返回非零              |
 | `--no-html`                    | 关             | 跳过 Pareto HTML，不要求 plotly |
 | `--dry-run`                    | 关             | 只打印命令，不执行          |
+
+复用校验：
+
+- baseline DAG 的 `metadata.simulation_fingerprint` 必须与当前 Frontier 参数一致；
+- reference DAG 的指纹还必须包含最终应用的 `reference_args`；
+- 指纹不一致或旧文件没有指纹时，harness 会重新录制，而不是复用旧负载；
+- 输出路径、run id、log level 不参与指纹。
 
 ### 9.4 默认 sweep cases
 
@@ -1793,6 +1820,8 @@ overrides = duration_overrides_from_case({
   "simulation_end_time": 1.2,
   "order_changed": false,
   "first_order_change": null,
+  "resource_order_conflict": false,
+  "first_resource_order_change": null,
   "baseline_valid": true,
   "request_completions": {"0": 1.1},
   "request_e2e": {"0": 1.1},
@@ -1999,8 +2028,9 @@ PD-AF 的 overlapped A/F pipeline 尤其需要验证。
 
 ### 14.10 `--time_limit` 截断
 
-`--time_limit` 到达时，队列里可能还有未处理事件。录制器会把这些事件记录到
-`unhandled_event_ids`，replay 不会把它们计入结束时间和顺序判断。
+`--time_limit` 到达时，队列里可能还有未处理事件。录制器会把初始事件、
+PD-AF 补调度事件，以及处理器返回但尚未执行的普通子事件都记录到
+`unhandled_event_ids`；replay 不会把它们计入结束时间和顺序判断。
 
 但截断运行的 DAG 只代表已经处理的部分：
 
@@ -2204,6 +2234,17 @@ pip install plotly
 
 这些是队列中未处理的事件，记录在 `unhandled_event_ids`。replay 不会把它们
 计入结束时间和顺序判断，但也不代表它们已经被执行。
+
+### Q18: 修改 `--dummy-execution-time-ms` 后还能 `--reuse-graph` 吗？
+
+不能继续复用旧图。harness 会在 DAG 的 `metadata.simulation_fingerprint` 中
+保存仿真参数指纹；参数变化后指纹不一致，会自动重新录制 baseline/reference。
+旧版本录制的 DAG 没有指纹，也会被重新录制。
+
+### Q19: `baseline_valid=false` 是什么意思？
+
+表示本次 replay 没有执行 baseline 自检（使用了 `--no-validate-baseline`），
+而不是“自检失败”。如果自检失败，命令会直接抛出 `baseline replay mismatch`。
 
 ---
 

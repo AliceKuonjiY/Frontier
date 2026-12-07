@@ -882,25 +882,35 @@ def replay_compressed_event_dag(
 
     def compute_times(
         applied_overrides: DurationOverrides,
+        *,
+        include_resource: bool = True,
     ) -> Tuple[Dict[int, float], Optional[Tuple[int, float, float]]]:
         times: Dict[int, float] = {}
         mismatch: Optional[Tuple[int, float, float]] = None
+        root_ids = set(compressed.roots)
         for node_id in order:
-            parents = incoming[node_id]
-            if not parents:
+            all_parents = incoming[node_id]
+            causal_parents = [
+                parent for parent in all_parents if parent[2] == "causal"
+            ]
+            if node_id in root_ids:
                 new_time = baseline_times[node_id]
             else:
-                new_time = max(
-                    times[parent]
-                    + _replay_edge_delay(
-                        types[parent],
-                        types[node_id],
-                        delay,
-                        kind,
-                        applied_overrides,
+                parents = all_parents if include_resource else causal_parents
+                if not parents:
+                    new_time = baseline_times[node_id]
+                else:
+                    new_time = max(
+                        times[parent]
+                        + _replay_edge_delay(
+                            types[parent],
+                            types[node_id],
+                            delay,
+                            kind,
+                            applied_overrides,
+                        )
+                        for parent, delay, kind in parents
                     )
-                    for parent, delay, kind in parents
-                )
             times[node_id] = new_time
             if (
                 mismatch is None
@@ -990,6 +1000,18 @@ def replay_compressed_event_dag(
                 first_order_change = (original_id, replayed_id)
                 break
 
+    causal_times, _ = compute_times(overrides, include_resource=False)
+    causal_order = sorted(
+        handled_ids,
+        key=lambda node_id: (round(causal_times[node_id], 9), node_id),
+    )
+    first_resource_order_change = None
+    if original_order != causal_order:
+        for original_id, replayed_id in zip(original_order, causal_order):
+            if original_id != replayed_id:
+                first_resource_order_change = (original_id, replayed_id)
+                break
+
     completions = completion_times(event_times)
     e2e: Dict[int, Optional[float]] = {}
     for request_id, arrival in compressed.request_arrivals.items():
@@ -1006,7 +1028,12 @@ def replay_compressed_event_dag(
             (event_times[node_id] for node_id in handled_ids),
             default=0.0,
         ),
-        order_changed=first_order_change is not None,
+        order_changed=(
+            first_order_change is not None
+            or first_resource_order_change is not None
+        ),
         first_order_change=first_order_change,
-        baseline_valid=True,
+        resource_order_conflict=first_resource_order_change is not None,
+        first_resource_order_change=first_resource_order_change,
+        baseline_valid=bool(validate_baseline),
     )
