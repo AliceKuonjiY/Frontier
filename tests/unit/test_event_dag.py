@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import csv
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -324,3 +325,436 @@ def test_order_change_is_reported() -> None:
     assert result.event_times[3] == pytest.approx(20.0)
     assert result.order_changed is True
     assert result.first_order_change == (3, 4)
+
+
+def test_resource_edges_ignore_duration_overrides_and_keep_kind() -> None:
+    nodes = {}
+    edges = []
+    for group in range(4):
+        start = group * 2 + 1
+        end = start + 1
+        time = float(group * 10)
+        nodes[start] = _node(start, "ResourceStartEvent", time, order=start)
+        nodes[end] = _node(end, "ResourceEndEvent", time, order=end)
+        edges.append(EventEdge(start, end, 0.0, "resource"))
+        if group:
+            edges.append(EventEdge(start - 1, start, 10.0, "causal"))
+    dag = EventDAG(
+        nodes=nodes,
+        edges=edges,
+        roots=[1],
+        request_arrivals={},
+        request_completions={},
+    )
+
+    full = replay_event_dag(
+        dag,
+        DurationOverrides(add_all_ms=100.0),
+        validate_baseline=False,
+    )
+    for group in range(4):
+        start = group * 2 + 1
+        end = start + 1
+        assert full.event_times[start] == pytest.approx(full.event_times[end])
+
+    compressed = compress_event_dag(
+        dag,
+        motif_size=2,
+        min_occurrences=4,
+    )
+    assert compressed.motifs
+    assert compressed.instances
+    assert any(
+        edge.kind == "resource"
+        for motif in compressed.motifs
+        for edge in motif.internal_edges
+    )
+    compressed_result = replay_compressed_event_dag(
+        compressed,
+        DurationOverrides(add_all_ms=100.0),
+        validate_baseline=False,
+    )
+    for group in range(4):
+        start = group * 2 + 1
+        end = start + 1
+        assert compressed_result.event_times[start] == pytest.approx(
+            compressed_result.event_times[end]
+        )
+
+
+def test_negative_causal_delay_is_rejected() -> None:
+    with pytest.raises(ValueError, match="negative causal edge delay"):
+        replay_event_dag(
+            _chain_dag(),
+            DurationOverrides(add_all_ms=-100000.0),
+        )
+
+
+def _completion_mapping_dag() -> EventDAG:
+    nodes = {
+        1: _node(1, "GlobalScheduleEvent", 0.0, order=0),
+        2: _node(
+            2,
+            "GlobalBatchEndEvent",
+            1.0,
+            order=1,
+            request_ids=[7],
+        ),
+        3: _node(3, "ReplicaScheduleEvent", 2.0, order=2),
+    }
+    return EventDAG(
+        nodes=nodes,
+        edges=[EventEdge(1, 2, 1.0), EventEdge(2, 3, 1.0)],
+        roots=[1],
+        request_arrivals={7: 0.0},
+        request_completions={7: 2.0},
+        request_completion_events={7: 3},
+    )
+
+
+def test_completion_uses_the_event_that_applied_the_output() -> None:
+    dag = _completion_mapping_dag()
+
+    baseline = replay_event_dag(dag)
+    assert baseline.request_completions[7] == pytest.approx(2.0)
+    assert baseline.request_e2e[7] == pytest.approx(2.0)
+
+    delayed = replay_event_dag(
+        dag,
+        DurationOverrides(
+            add_edge_ms={("GlobalBatchEndEvent", "ReplicaScheduleEvent"): 100.0}
+        ),
+    )
+    assert delayed.request_completions[7] == pytest.approx(2.1)
+    assert delayed.simulation_end_time == pytest.approx(2.1)
+
+
+def test_baseline_completion_mismatch_is_rejected() -> None:
+    dag = _completion_mapping_dag()
+    dag.request_completion_events = {7: 2}
+
+    with pytest.raises(ValueError, match="baseline completion mismatch"):
+        replay_event_dag(dag)
+
+
+def test_incomplete_request_stays_incomplete() -> None:
+    dag = _completion_mapping_dag()
+    dag.request_completions = {7: None}
+    dag.request_completion_events = {}
+
+    result = replay_event_dag(dag)
+
+    assert result.request_completions[7] is None
+    assert result.request_e2e[7] is None
+
+
+def test_finalize_does_not_access_completed_at_for_pending_request() -> None:
+    class FakeRequest:
+        id = 7
+        arrived_at = 0.0
+        completed = False
+
+        @property
+        def completed_at(self):
+            raise AssertionError("completed_at must not be read for pending requests")
+
+    class FakeSimulator:
+        _all_requests = [FakeRequest()]
+        _time = 10.0
+        _config = SimpleNamespace(
+            sys_arch="co-location",
+            simulation_mode="offline",
+        )
+
+    from frontier.analysis.event_dag import EventDAGRecorder
+
+    dag = EventDAGRecorder().finalize(FakeSimulator())
+
+    assert dag.request_completions[7] is None
+
+
+def test_unhandled_events_are_excluded_from_end_time() -> None:
+    nodes = {
+        1: _node(1, "HandledEvent", 0.0, order=0),
+        2: _node(2, "QueuedArrivalEvent", 100.0, order=1),
+    }
+    dag = EventDAG(
+        nodes=nodes,
+        edges=[],
+        roots=[1, 2],
+        request_arrivals={},
+        request_completions={},
+        unhandled_event_ids=[2],
+    )
+
+    result = replay_event_dag(dag)
+
+    assert result.simulation_end_time == pytest.approx(0.0)
+
+
+def test_same_type_events_with_different_identity_are_not_id_aligned() -> None:
+    baseline = EventDAG(
+        nodes={
+            1: _node(1, "GlobalScheduleEvent", 0.0, order=0),
+            2: EventNode(
+                2,
+                "M2NTransferStartEvent",
+                1.0,
+                "DECODE_ATTN",
+                {"replica_id": 0, "request_ids": [7]},
+                1,
+            ),
+            3: _node(
+                3,
+                "GlobalBatchEndEvent",
+                1.0,
+                order=2,
+                request_ids=[7],
+            ),
+        },
+        edges=[EventEdge(1, 2, 1.0), EventEdge(2, 3, 0.0)],
+        roots=[1],
+        request_arrivals={7: 0.0},
+        request_completions={7: 1.0},
+        request_completion_events={7: 3},
+    )
+    reference = copy.deepcopy(baseline)
+    reference.nodes[2] = EventNode(
+        2,
+        "M2NTransferStartEvent",
+        1.0,
+        "DECODE_ATTN",
+        {"replica_id": 1, "request_ids": [7]},
+        1,
+    )
+
+    result = replay_event_dag(baseline)
+    comparison = compare_replay_to_reference(baseline, result, reference)
+
+    assert comparison["structure_equal"] is True
+    assert comparison["event_id_aligned"] is False
+    assert comparison["event_identity_mismatch_count"] == 1
+    assert comparison["max_event_time_error_ms"] is None
+    assert comparison["max_request_completion_error_ms"] == pytest.approx(0.0)
+
+
+def test_compare_without_common_requests_reports_no_completion_error() -> None:
+    baseline = EventDAG(
+        nodes={
+            1: _node(
+                1,
+                "GlobalBatchEndEvent",
+                1.0,
+                order=0,
+                request_ids=[1],
+            )
+        },
+        edges=[],
+        roots=[1],
+        request_arrivals={1: 0.0},
+        request_completions={1: 1.0},
+        request_completion_events={1: 1},
+    )
+    reference = EventDAG(
+        nodes={
+            1: _node(
+                1,
+                "GlobalBatchEndEvent",
+                1.0,
+                order=0,
+                request_ids=[2],
+            )
+        },
+        edges=[],
+        roots=[1],
+        request_arrivals={2: 0.0},
+        request_completions={2: 1.0},
+        request_completion_events={2: 1},
+    )
+
+    result = replay_event_dag(baseline)
+    comparison = compare_replay_to_reference(baseline, result, reference)
+
+    assert comparison["common_request_count"] == 0
+    assert comparison["max_request_completion_error_ms"] is None
+    assert comparison["request_ids_missing_in_reference"] == [1]
+    assert comparison["request_ids_extra_in_reference"] == [2]
+
+
+def test_compressed_validation_rejects_bad_payloads() -> None:
+    from frontier.analysis.event_dag_motifs import CompressedEventDAG
+
+    dag = _repeated_motif_dag()
+    compressed = compress_event_dag(dag, motif_size=3, min_occurrences=3)
+
+    bad_schema = compressed.to_dict()
+    bad_schema["schema_version"] = 999
+    with pytest.raises(ValueError, match="schema_version"):
+        CompressedEventDAG.from_dict(bad_schema)
+
+    bad_motif = compressed.to_dict()
+    bad_motif["instances"][0]["motif_index"] = 999
+    with pytest.raises(ValueError, match="missing motif_index"):
+        CompressedEventDAG.from_dict(bad_motif)
+
+    duplicate = compressed.to_dict()
+    node_id = duplicate["instances"][0]["node_ids"][0]
+    duplicate["loose_nodes"].append(
+        {
+            "id": node_id,
+            "type": "DuplicateEvent",
+            "time": 0.0,
+            "target": "MONOLITHIC",
+            "details": {},
+            "order": 999,
+        }
+    )
+    with pytest.raises(ValueError, match="duplicate node id"):
+        CompressedEventDAG.from_dict(duplicate)
+
+    bad_edge = compressed.to_dict()
+    bad_edge["loose_edges"].append(
+        {
+            "parent": 999,
+            "child": duplicate["instances"][0]["node_ids"][0],
+            "delay": 0.0,
+            "kind": "causal",
+        }
+    )
+    with pytest.raises(ValueError, match="missing node"):
+        CompressedEventDAG.from_dict(bad_edge)
+
+
+def test_record_promoted_events_adds_explicit_dependency() -> None:
+    from frontier.analysis.event_dag import EventDAGRecorder
+
+    class FakeEvent:
+        def __init__(self, event_id: int, event_type: str, time: float) -> None:
+            self.id = event_id
+            self.time = time
+            self._event_type = event_type
+
+        def get_target_cluster(self):
+            return None
+
+        def to_dict(self):
+            return {"event_type": self._event_type}
+
+    recorder = EventDAGRecorder()
+    parent = FakeEvent(1, "ParentEvent", 0.0)
+    promoted = FakeEvent(2, "ClusterScheduleEvent", 0.0)
+
+    recorder.record_event(parent, [])
+    recorder.record_promoted_events(parent, [promoted])
+
+    dag = recorder.finalize()
+    assert EventEdge(1, 2, 0.0, "causal") in dag.edges
+    assert dag.unhandled_event_ids == [2]
+
+    recorder.record_event(promoted, [])
+    handled_dag = recorder.finalize()
+    assert handled_dag.unhandled_event_ids == []
+
+
+def test_recorder_maps_completion_to_the_event_that_applied_it() -> None:
+    from frontier.analysis.event_dag import EventDAGRecorder
+
+    class FakeEvent:
+        def __init__(self, event_id: int, event_type: str, time: float) -> None:
+            self.id = event_id
+            self.time = time
+            self._event_type = event_type
+
+        def get_target_cluster(self):
+            return None
+
+        def to_dict(self):
+            return {"event_type": self._event_type}
+
+    class FakeRequest:
+        id = 7
+        arrived_at = 0.0
+        completed = False
+        completed_at = 0.0
+
+    class FakeSimulator:
+        _all_requests = [FakeRequest()]
+        _time = 2.0
+        _config = SimpleNamespace(
+            sys_arch="pd-af-disaggregation",
+            simulation_mode="offline",
+        )
+
+    simulator = FakeSimulator()
+    request = simulator._all_requests[0]
+    recorder = EventDAGRecorder()
+    recorder.attach_simulator(simulator)
+
+    first = FakeEvent(1, "GlobalBatchEndEvent", 1.0)
+    second = FakeEvent(2, "ReplicaScheduleEvent", 2.0)
+    recorder.record_event(first, [])
+    request.completed = True
+    request.completed_at = 2.0
+    recorder.record_event(second, [])
+
+    dag = recorder.finalize(simulator)
+
+    assert dag.request_completion_events == {7: 2}
+    assert dag.request_completions == {7: 2.0}
+
+
+def test_terminal_pdaf_promotion_returns_injected_events() -> None:
+    from collections import deque
+
+    from frontier.simulator import Simulator
+    from frontier.types import ClusterType
+
+    class FakeDecodeFfnScheduler:
+        _m2n_waiting_by_layer = {}
+        _m2n_ready_groups = deque([object(), object()])
+
+        def _promote_incomplete_m2n_groups_with_idle_lanes(self, logger):
+            return 0
+
+    class FakeSimulator:
+        _global_scheduler = SimpleNamespace(
+            _cluster_schedulers={
+                ClusterType.DECODE_FFN: FakeDecodeFfnScheduler(),
+            }
+        )
+        _time = 5.0
+        _event_queue = []
+        _event_dag_recorder = None
+
+        def _add_event(self, event):
+            self._event_queue.append(event)
+
+    simulator = FakeSimulator()
+    events = Simulator._try_promote_terminal_pdaf_scheduler_work(simulator)
+
+    assert len(events) == 2
+    assert len(simulator._event_queue) == 2
+    assert all(
+        event.__class__.__name__ == "ClusterScheduleEvent"
+        for event in events
+    )
+
+
+def test_compressed_replay_uses_completion_event_mapping() -> None:
+    dag = _completion_mapping_dag()
+    compressed = compress_event_dag(
+        dag,
+        motif_size=2,
+        min_occurrences=2,
+    )
+
+    baseline = replay_compressed_event_dag(compressed)
+    assert baseline.request_completions[7] == pytest.approx(2.0)
+
+    delayed = replay_compressed_event_dag(
+        compressed,
+        DurationOverrides(
+            add_edge_ms={("GlobalBatchEndEvent", "ReplicaScheduleEvent"): 100.0}
+        ),
+    )
+    assert delayed.request_completions[7] == pytest.approx(2.1)

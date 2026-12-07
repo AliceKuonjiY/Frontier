@@ -224,6 +224,8 @@ record baseline
 | 压缩 DAG replay 单 case（已加载） |  约 0.66s |
 | 命令行单次 replay，全量 DAG       |  约 2.64s |
 | 命令行单次 replay，压缩 DAG       |  约 1.24s |
+| 纯压缩，81.8k 节点                |  约 1.4s |
+| 压缩 CLI（含加载/保存）           |  约 3.6s |
 | 7 case sweep，端到端              |     约 7s |
 | 一次完整仿真（2 请求 dummy）      | 约 17–22s |
 
@@ -235,6 +237,6 @@ record baseline
 - 只支持 duration-only 变化，不重新调度。
 - 资源顺序如果没有被因果边编码，replay 可能不准确；PD-AF 这类 overlap 场景尤其需要 reference 验证。
 - `--add-all-ms` 会给每条边都加延迟，对有多个子节点的事件可能重复计数；优先使用 parent 或 edge override。
-- 压缩本身可能很慢；大图如果只是做 sweep，建议使用 `--no-compress`。
+- 压缩已改为邻接表扫描，81.8k 节点约 1.4s；更大的图或只想 sweep 时仍可使用 `--no-compress`。
 - `--validate-reference` 会重跑完整仿真，每个 case 约几十秒到几分钟，不是快速路径。
 - 任何用于决策的结果，都建议先用 `compare` 或 `--validate-reference` 确认误差。

@@ -320,21 +320,35 @@ python -m frontier.analysis.event_dag record \
   ],
   "roots": [1],
   "request_arrivals": {"0": 0.0},
-  "request_completions": {"0": 1.2}
+  "request_completions": {"0": 1.2},
+  "request_completion_events": {"0": 14},
+  "unhandled_event_ids": []
 }
 ```
 
 字段说明：
 
-| 字段                  | 说明                                    |
-| --------------------- | --------------------------------------- |
-| `schema_version`      | DAG 格式版本，当前为 1                  |
-| `metadata`            | 仿真元数据                              |
-| `nodes`               | 事件节点                                |
-| `edges`               | 因果边和资源边                          |
-| `roots`               | 初始事件 id                             |
-| `request_arrivals`    | 每个请求的到达时间                      |
-| `request_completions` | 每个请求的完成时间；未完成可能为 `null` |
+| 字段                        | 说明                                         |
+| --------------------------- | -------------------------------------------- |
+| `schema_version`            | DAG 格式版本，当前为 1                       |
+| `metadata`                  | 仿真元数据                                   |
+| `nodes`                     | 事件节点                                     |
+| `edges`                     | 因果边和资源边                               |
+| `roots`                     | 初始事件 id                                  |
+| `request_arrivals`          | 每个请求的到达时间                           |
+| `request_completions`       | 每个请求的完成时间；未完成可能为 `null`      |
+| `request_completion_events` | 请求 -> 实际应用完成状态的事件 id            |
+| `unhandled_event_ids`       | 已入队但未处理的事件 id；不计入 replay 结束时间 |
+
+`request_completion_events` 用于 vLLM DP sync：
+
+- `GlobalBatchEndEvent` 可能只是把输出暂存；
+- 真正应用输出、把 `request.completed` 置为 true 的可能是后续的
+  `ReplicaScheduleEvent`；
+- 记录器在每次事件处理后扫描请求完成状态，把完成映射到真正处理该事件上。
+
+`unhandled_event_ids` 用于 `--time_limit` 截断：仍在队列中的事件不会参与
+replay 的结束时间和顺序判断。
 
 `kind` 只有两种：
 
@@ -443,29 +457,31 @@ python -m frontier.analysis.event_dag compress \
 
 ### 5.4 输出统计
 
-`compress` 会打印：
+`compress` 会打印轻量统计和实际文件大小：
 
 ```json
 {
   "original_nodes": 81800,
   "original_edges": 126981,
   "motifs": 13,
-  "instances": 4525,
-  "loose_nodes": 350,
-  "loose_edges": 42648,
+  "instances": 4526,
+  "loose_nodes": 332,
+  "loose_edges": 42629,
   "expanded_nodes": 81800,
   "expanded_edges": 126981,
-  "original_json_bytes": 39527820,
-  "compressed_json_bytes": 12285637,
-  "compression_ratio": 0.31080988023118905
+  "original_file_bytes": 56714002,
+  "compressed_file_bytes": 20328563,
+  "file_compression_ratio": 0.3584399316415724
 }
 ```
 
 说明：
 
-- `original_json_bytes` / `compressed_json_bytes` 是无缩进 JSON 的字节数；
-- 实际保存文件带缩进，所以文件大小会更大；
-- Qwen PD-AF 实测：完整文件约 56.7MB，压缩文件约 20.3MB，文件比约 35.9%。
+- `compress` CLI 不再为了打印精确 JSON 字节数而展开整图；
+- `original_file_bytes` / `compressed_file_bytes` 是实际保存文件大小；
+- Qwen PD-AF 实测：完整文件约 56.7MB，压缩文件约 20.3MB，文件比约 35.8%；
+- 需要无缩进 JSON 字节数时，使用 Python API 的
+  `compressed.compression_stats()`；该调用会展开并序列化，较慢。
 
 ### 5.5 展开命令
 
@@ -475,7 +491,9 @@ python -m frontier.analysis.event_dag expand \
   --out /tmp/run_dag_expanded.json
 ```
 
-展开是无损的：节点、边、details、时间戳都会恢复。
+展开在浮点容差内是无损的：节点、边、details、时间戳都会恢复。由于实例时间
+按 `base_time + relative_times` 重建，个别时间戳可能有约 `1e-16` 量级的
+浮点差异；`structure_equal` 和 replay 基线容差都是 `1e-9`。
 
 `EventDAG.load()` 也会自动识别并展开压缩文件：
 
@@ -485,21 +503,26 @@ from frontier.analysis.event_dag import EventDAG
 dag = EventDAG.load("/tmp/run_dag_motifs.json")  # 自动展开
 ```
 
-### 5.6 计算耗时警告
+### 5.6 计算耗时
 
-当前压缩实现对每个窗口扫描全部边，复杂度约为：
+当前压缩实现预先构建节点出边邻接表，每个窗口只扫描窗口内节点的出边，
+并用实例内部边集合过滤 loose edges。复杂度约为：
 
 ```text
-O(窗口数 × 边数)
+O(窗口数 × 窗口平均出边数 + |E| + 实例内部边数)
 ```
 
-在 Qwen3-4B/HPP2 PD-AF、81,800 节点、126,981 条边、`motif-size=18` 的图上，本机一次实测（含保存和统计输出）约 29 分钟。
+不再是旧实现的 `O(窗口数 × |E|)`。
 
-如果目的只是做 sweep，而不是减小文件或测试压缩 replay，建议直接使用：
+Qwen3-4B/HPP2 PD-AF、81,800 节点、126,981 条边、`motif-size=18`：
 
-```bash
---no-compress
+```text
+纯压缩       约 1.4s
+压缩 CLI     约 3.6s（含加载、保存和统计）
 ```
+
+旧实现对同一张图曾需要约 29 分钟。当前版本不需要为了压缩而避开默认配置；
+如果目的只是做 sweep，仍然可以使用 `--no-compress` 跳过压缩文件。
 
 ### 5.7 什么时候值得压缩
 
@@ -770,21 +793,31 @@ python -m frontier.analysis.event_dag compare \
 | 字段                                      | 说明                                        |
 | ----------------------------------------- | ------------------------------------------- |
 | `structure_equal`                         | 节点 id、类型、边和边类型是否完全一致       |
-| `event_id_aligned`                        | 节点 id 集合和节点类型是否对齐              |
+| `event_id_aligned`                        | id、类型和语义身份字段是否都对齐            |
+| `event_alignment`                         | `event_id` 或 `request_level`                |
 | `event_type_counts_equal`                 | 事件类型计数是否一致                        |
 | `event_type_mismatch_count`               | 相同 id 但类型不同的节点数                  |
+| `event_identity_mismatch_count`           | 相同 id 但 replica/lane/layer/请求身份不同的节点数 |
 | `node_count_delta`                        | reference 节点数 - baseline 节点数          |
 | `edge_count_delta`                        | reference 边数 - baseline 边数              |
 | `nodes_missing_in_reference`              | baseline 有、reference 没有的节点           |
 | `nodes_extra_in_reference`                | reference 有、baseline 没有的节点           |
-| `max_event_time_error_ms`                 | 逐事件时间最大绝对误差；仅 id 对齐时有意义  |
+| `max_event_time_error_ms`                 | 逐事件时间最大绝对误差；仅语义对齐时有意义  |
 | `max_event_time_error_event_id`           | 最大误差对应的事件 id                       |
-| `event_time_error_by_id_ms`               | id 不对齐时保留的原始 id 对齐误差，仅调试用 |
+| `event_time_error_by_id_ms`               | 不对齐时保留的原始 id 对齐误差，仅调试用    |
 | `event_time_error_by_id_event_id`         | 原始 id 对齐误差对应的事件 id               |
-| `max_request_completion_error_ms`         | 逐请求完成时间最大误差                      |
+| `max_request_completion_error_ms`         | 逐请求完成时间最大误差；无交集时为 `null`   |
 | `max_request_completion_error_request_id` | 最大完成误差对应的请求 id                   |
-| `common_request_count`                    | 两边都有完成时间的请求数                    |
-| `baseline_request_count`                  | baseline 请求数                             |
+| `common_request_count`                    | 两边都完成的公共请求数                      |
+| `common_completed_request_count`          | 同 `common_request_count`                   |
+| `baseline_request_count`                  | baseline 请求总数                           |
+| `reference_request_count`                 | reference 请求总数                          |
+| `baseline_completed_request_count`        | baseline 已完成请求数                       |
+| `reference_completed_request_count`       | reference 已完成请求数                      |
+| `request_ids_missing_in_reference`        | baseline 有、reference 没有的请求 id        |
+| `request_ids_extra_in_reference`          | reference 有、baseline 没有的请求 id        |
+| `request_completion_status_mismatches`    | 一侧完成、另一侧未完成的请求 id             |
+| `request_completion_status_mismatch_count`| 完成状态不一致的请求数                      |
 | `request_completion_errors_ms`            | 每个请求的完成误差                          |
 | `replay_simulation_end_time`              | replay 的结束时间                           |
 | `reference_simulation_end_time`           | reference 的结束时间                        |
@@ -803,7 +836,8 @@ max_request_completion_error_ms ≈ 0
 simulation_end_error_ms ≈ 0
 ```
 
-这是最强的验证结果：逐事件、逐请求、结束时间都对上了。
+这是最强的验证结果：逐事件、逐请求、结束时间都对上了。`event_id_aligned`
+不仅要求 id 和类型一致，也要求 replica、lane、layer、请求身份等语义字段一致。
 
 #### 情况 B：id 不对齐，但类型计数一致，请求/结束误差很小
 
@@ -847,6 +881,27 @@ simulation_end_error_ms 很大
 - 是否只改了 duration，没有改其他配置；
 - resource edge 是否足够；
 - 是否存在 PD-AF overlap 顺序变化。
+
+#### 情况 E：reference 请求不完整
+
+```text
+baseline_request_count != reference_request_count
+或 baseline_completed_request_count != reference_completed_request_count
+或 request_completion_status_mismatch_count > 0
+```
+
+说明 reference 仿真没有完成全部请求，或者请求 id 对不上。此时完成误差只覆盖
+少数请求，不能作为通过依据。Qwen harness 的 `_within_tolerance()` 要求：
+
+```text
+baseline_request_count
+== reference_request_count
+== baseline_completed_request_count
+== reference_completed_request_count
+== common_completed_request_count
+```
+
+并且没有缺失/额外请求，没有完成状态不一致。
 
 ### 7.6 实测示例
 
@@ -1101,6 +1156,7 @@ python -m examples.run_experiments.event_dag_sweep \
 | `--reuse-reference`            | 关             | 复用已有 reference DAG      |
 | `--reference-tolerance-ms MS`  | 1e-3           | reference 通过/失败容差     |
 | `--fail-on-reference-mismatch` | 关             | 超差时返回非零              |
+| `--no-html`                    | 关             | 跳过 Pareto HTML，不要求 plotly |
 | `--dry-run`                    | 关             | 只打印命令，不执行          |
 
 ### 9.4 默认 sweep cases
@@ -1230,7 +1286,15 @@ add_edge_ms["M2NTransferStartEvent->M2NTransferEndEvent"]
 映射公式：
 
 ```text
-新 latency = experiment.m2n_latency_ms + add_ms
+新 latency = 当前命令中的 analytical M2N latency + add_ms
+```
+
+当前值直接从 `frontier_args` 里的
+`--analytical_m2_n_transfer_config_network_latency_ms` 读取，不再依赖
+`Experiment` 字段或硬编码常量。映射还要求：
+
+```text
+--m2n_transfer_config_type analytical
 ```
 
 注意：`build_command()` 默认传入：
@@ -1251,8 +1315,17 @@ add_edge_ms["KVCacheTransferStartEvent->KVCacheTransferEndEvent"]
 映射公式：
 
 ```text
-新 latency = 0.0208 + add_ms
+新 latency = 当前命令中的 analytical KV latency + add_ms
 ```
+
+当前值直接从 `frontier_args` 里的
+`--analytical_kv_cache_transfer_config_network_latency_ms` 读取，并要求：
+
+```text
+--kv_cache_transfer_config_type analytical
+```
+
+这样 `run_pdaf_experiments.py` 调整 KV 基线时，reference 映射不会静默漂移。
 
 #### 不能自动映射的 case
 
@@ -1309,20 +1382,41 @@ add_edge_ms["KVCacheTransferStartEvent->KVCacheTransferEndEvent"]
 
 ```text
 name,status,within_tolerance,structure_equal,event_id_aligned,
-event_type_counts_equal,event_type_mismatch_count,node_count_delta,
-edge_count_delta,max_event_time_error_ms,max_event_time_error_event_id,
+event_alignment,event_type_counts_equal,event_type_mismatch_count,
+event_identity_mismatch_count,node_count_delta,edge_count_delta,
+max_event_time_error_ms,max_event_time_error_event_id,
 max_request_completion_error_ms,max_request_completion_error_request_id,
-common_request_count,baseline_request_count,simulation_end_error_ms,
-order_changed,reference_graph,error
+common_request_count,common_completed_request_count,baseline_request_count,
+reference_request_count,baseline_completed_request_count,
+reference_completed_request_count,request_completion_status_mismatch_count,
+requests_missing_in_reference_count,requests_extra_in_reference_count,
+simulation_end_error_ms,order_changed,reference_graph,error
 ```
 
 `within_tolerance` 判定：
 
 1. `event_type_counts_equal` 必须为 true；
-2. 如果 `event_id_aligned` 为 true，`max_event_time_error_ms <= tolerance`；
-3. 如果 baseline 有请求，`common_request_count > 0`；
-4. `max_request_completion_error_ms <= tolerance`；
-5. `|simulation_end_error_ms| <= tolerance`。
+2. 如果 `event_id_aligned` 为 true，`max_event_time_error_ms` 必须存在且
+   `<= tolerance`；
+3. 请求集合和完成状态必须完整一致：
+
+   ```text
+   baseline_request_count
+   == reference_request_count
+   == baseline_completed_request_count
+   == reference_completed_request_count
+   == common_completed_request_count
+   > 0
+   ```
+
+4. `request_ids_missing_in_reference` 和
+   `request_ids_extra_in_reference` 必须为空；
+5. `request_completion_status_mismatch_count == 0`；
+6. `max_request_completion_error_ms` 必须存在且 `<= tolerance`；
+7. `|simulation_end_error_ms| <= tolerance`。
+
+只要 reference 只完成了一部分请求，上述条件就会失败，不会因为少数公共请求
+误差很小而误判通过。
 
 退出码：
 
@@ -1348,14 +1442,20 @@ simulation_end_error_ms ≈ 0
 - 不要看 `max_event_time_error_ms`，它被刻意置空；
 - `event_time_error_by_id_ms` 只是调试值，不是有效误差；
 - 用 `event_type_counts_equal`、完成误差、结束时间误差判断；
-- 用 `event_type_mismatch_count`、`node_count_delta`、`edge_count_delta` 观察结构差异。
+- 用 `event_type_mismatch_count`、`event_identity_mismatch_count`、
+  `node_count_delta`、`edge_count_delta` 观察结构差异。
+- 即使两个同类事件交换了 id，只要 replica/lane/layer/请求身份不同，
+  `event_id_aligned` 也会是 false，不会拿不同事件的时间相减。
 
-实测：
+实测（旧 2 请求 DAG）：
 
 | Case      | event id 对齐 | 类型计数一致 | 完成误差     |      结束误差 |
 | --------- | ------------- | ------------ | ------------ | ------------: |
 | M2N +20us | 否            | 是           | `4.28e-9 ms` | `-4.28e-9 ms` |
 | KV +100us | 否            | 是           | `0.0 ms`     |      `0.0 ms` |
+
+重新录制的 1 请求 PD-AF DAG 在 M2N +20us 下 `event_id_aligned=true`，
+`structure_equal=true`，逐事件误差 `4.28e-9 ms`，完成误差 `4.28e-9 ms`。
 
 ### 9.10 dry-run
 
@@ -1633,7 +1733,9 @@ overrides = duration_overrides_from_case({
   ],
   "roots": [1],
   "request_arrivals": {"0": 0.0},
-  "request_completions": {"0": 1.2}
+  "request_completions": {"0": 1.2},
+  "request_completion_events": {"0": 1},
+  "unhandled_event_ids": []
 }
 ```
 
@@ -1675,6 +1777,8 @@ overrides = duration_overrides_from_case({
   "roots": [1],
   "request_arrivals": {"0": 0.0},
   "request_completions": {"0": 1.2},
+  "request_completion_events": {"0": 10},
+  "unhandled_event_ids": [],
   "original_node_count": 2,
   "original_edge_count": 1
 }
@@ -1712,11 +1816,15 @@ overrides = duration_overrides_from_case({
 
 ```text
 name,status,within_tolerance,structure_equal,event_id_aligned,
-event_type_counts_equal,event_type_mismatch_count,node_count_delta,
-edge_count_delta,max_event_time_error_ms,max_event_time_error_event_id,
+event_alignment,event_type_counts_equal,event_type_mismatch_count,
+event_identity_mismatch_count,node_count_delta,edge_count_delta,
+max_event_time_error_ms,max_event_time_error_event_id,
 max_request_completion_error_ms,max_request_completion_error_request_id,
-common_request_count,baseline_request_count,simulation_end_error_ms,
-order_changed,reference_graph,error
+common_request_count,common_completed_request_count,baseline_request_count,
+reference_request_count,baseline_completed_request_count,
+reference_completed_request_count,request_completion_status_mismatch_count,
+requests_missing_in_reference_count,requests_extra_in_reference_count,
+simulation_end_error_ms,order_changed,reference_graph,error
 ```
 
 ---
@@ -1757,6 +1865,8 @@ DAG：
 | ------------------------- | --------: |
 | 完整 DAG JSON 加载        |  约 1.05s |
 | 压缩 DAG JSON 加载        |  约 0.27s |
+| 纯压缩（motif-size=18）   |  约 1.4s |
+| 压缩 CLI（含加载/保存）   |  约 3.6s |
 | 压缩展开                  |  约 0.68s |
 | 完整 DAG replay（无自检） |  约 0.60s |
 | 完整 DAG replay（带自检） |  约 0.74s |
@@ -1797,6 +1907,7 @@ DAG：
 
 - 文件：56.7MB -> 20.3MB；
 - 加载：1.05s -> 0.27s；
+- 压缩：纯压缩约 1.4s，CLI 约 3.6s；
 - replay CPU：没有明显变快，甚至可能略慢；
 - sweep 端到端：当前实现两者接近，约 7s/7 cases。
 
@@ -1804,17 +1915,24 @@ DAG：
 
 ### 13.6 压缩耗时
 
-当前压缩实现会对每个窗口扫描全部边，复杂度约为 `O(窗口数 × 边数)`。大图压缩可能非常慢。
+当前压缩实现使用节点出边邻接表，复杂度约为：
+
+```text
+O(窗口数 × 窗口平均出边数 + |E| + 实例内部边数)
+```
 
 Qwen3-4B/HPP2 PD-AF、81,800 节点、126,981 边、`motif-size=18`：
 
 ```text
-约 29 分钟（本机一次实测，含保存和统计输出）
+纯压缩       约 1.4s
+压缩 CLI     约 3.6s（含加载、保存和统计）
 ```
+
+旧实现对同一张图约需 29 分钟。当前版本不再有该规模瓶颈。
 
 建议：
 
-- 只是 sweep：`--no-compress`；
+- 只是 sweep：`--no-compress` 仍然更快跳过压缩文件；
 - 需要压缩：先用小图调 `motif-size` / `min-occurrences`；
 - 压缩一次后复用压缩文件。
 
@@ -1878,6 +1996,27 @@ PD-AF 的 overlapped A/F pipeline 尤其需要验证。
 ### 14.9 predictor cache
 
 真实 `record` 需要 predictor cache。首次运行可能需要训练，耗时可能很长。`--dummy` 只适合结构冒烟，不适合数值结论。
+
+### 14.10 `--time_limit` 截断
+
+`--time_limit` 到达时，队列里可能还有未处理事件。录制器会把这些事件记录到
+`unhandled_event_ids`，replay 不会把它们计入结束时间和顺序判断。
+
+但截断运行的 DAG 只代表已经处理的部分：
+
+- 未完成请求保持 `None`；
+- 不要用它推断完整 workload 的吞吐或 E2E；
+- 如果需要完整结果，使用足够大的 time limit 或减少请求数。
+
+### 14.11 DP sync 完成时间
+
+vLLM DP sync 可能把 `GlobalBatchEndEvent` 的输出暂存到后续调度轮次才应用。
+录制器通过扫描 `request.completed` 把完成映射到真正应用输出的
+`ReplicaScheduleEvent`，而不是简单地取最后一个 `GlobalBatchEndEvent`。
+
+如果手工修改 DAG 或使用旧格式文件，没有 `request_completion_events` 时，
+replay 会回退到旧的“最后一个 GlobalBatchEndEvent”逻辑；此时 baseline 完成
+时间自检不会强制启用，建议重新 record。
 
 ---
 
@@ -1999,17 +2138,24 @@ Pareto HTML 需要 plotly：
 pip install plotly
 ```
 
-或者不使用 `--html`，只输出 JSON/CSV。
+或者使用 Qwen harness 的 `--no-html` 跳过 HTML，只输出 JSON/CSV；
+缺少 plotly 时 harness 会打印警告并继续 reference 验证，不会中断。
 
-### Q11: 压缩太慢
+### Q11: 压缩需要很久吗？
 
-使用：
+当前实现使用节点出边邻接表。Qwen3-4B/HPP2 PD-AF、81,800 节点、
+126,981 边、`motif-size=18` 的实测：
+
+```text
+纯压缩   约 1.4s
+压缩 CLI 约 3.6s
+```
+
+如果图更大或只是做 sweep，仍然可以使用：
 
 ```bash
 --no-compress
 ```
-
-或者增大 `--motif-size`、调整 `--min-occurrences`，先在小图上试。
 
 ### Q12: DAG 文件太大
 
@@ -2033,6 +2179,31 @@ pip install plotly
 - 检查顺序变化。
 
 所以加载快不等于 replay 快。
+
+### Q15: `event_identity_mismatch_count` 很大
+
+说明相同 event id 上的 replica、lane、layer、请求/批次身份等语义字段不一致。
+常见于 PD-AF 同类事件交换 id 或事件创建顺序变化。
+
+处理：
+
+- 如果 `event_type_counts_equal=true`，完成时间和结束时间误差很小，可以按
+  请求级结果判断；
+- 如果身份不一致且完成误差大，使用完整仿真；
+- 不要用 `event_time_error_by_id_ms` 作为有效误差。
+
+### Q16: `--reuse-graph` 用了旧负载
+
+如果同一输出目录先录制 128 请求，再用 `--no-compress` 录制 2 请求，旧
+`event_dag_motifs.json` 可能仍在。
+
+当前版本会在重新录制时删除旧压缩文件；复用前还会比较
+`event_dag.json` 和压缩文件的 mtime，压缩文件更旧时自动改用完整 DAG。
+
+### Q17: `--time_limit` 后 DAG 里还有事件
+
+这些是队列中未处理的事件，记录在 `unhandled_event_ids`。replay 不会把它们
+计入结束时间和顺序判断，但也不代表它们已经被执行。
 
 ---
 

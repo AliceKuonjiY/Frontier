@@ -22,9 +22,11 @@ from frontier.analysis.event_dag import (
     SCHEMA_VERSION,
     _EVENT_TIME_EPS,
     _jsonable,
+    _replay_edge_delay,
 )
 
 _DETAIL_DELETE = "__frontier_event_dag_delete__"
+_MOTIF_RELATIVE_TIME_EPS = 1e-12
 
 
 def _detail_diff(base: Mapping[str, Any], actual: Mapping[str, Any]) -> Dict[str, Any]:
@@ -157,12 +159,164 @@ class CompressedEventDAG:
     metadata: Dict[str, Any] = field(default_factory=dict)
     request_arrivals: Dict[int, float] = field(default_factory=dict)
     request_completions: Dict[int, Optional[float]] = field(default_factory=dict)
+    request_completion_events: Dict[int, int] = field(default_factory=dict)
+    unhandled_event_ids: List[int] = field(default_factory=list)
     original_node_count: int = 0
     original_edge_count: int = 0
     schema_version: int = SCHEMA_VERSION
     format: str = "frontier.event_dag.compressed"
 
+    def validate(self) -> None:
+        """Validate a compressed DAG before expansion or replay."""
+
+        if self.schema_version != SCHEMA_VERSION:
+            raise ValueError(
+                "Unsupported compressed EventDAG schema_version="
+                f"{self.schema_version!r}; expected {SCHEMA_VERSION}"
+            )
+        if not isinstance(self.motifs, list) or not isinstance(
+            self.instances, list
+        ):
+            raise ValueError("Compressed EventDAG motifs/instances must be lists")
+
+        node_ids: set[int] = set()
+
+        def add_node(node: EventNode) -> None:
+            if node.id in node_ids:
+                raise ValueError(
+                    f"Compressed EventDAG contains duplicate node id={node.id}"
+                )
+            if not math.isfinite(node.time):
+                raise ValueError(
+                    f"Compressed EventDAG node {node.id} has non-finite time"
+                )
+            node_ids.add(node.id)
+
+        for node in self.loose_nodes:
+            add_node(node)
+
+        for motif_index, motif in enumerate(self.motifs):
+            if len(motif.types) != len(motif.relative_times):
+                raise ValueError(
+                    f"Motif {motif_index} type/relative-time count mismatch"
+                )
+            if len(motif.types) != len(motif.details):
+                raise ValueError(
+                    f"Motif {motif_index} type/detail count mismatch"
+                )
+            if any(not math.isfinite(value) for value in motif.relative_times):
+                raise ValueError(
+                    f"Motif {motif_index} contains non-finite relative times"
+                )
+            for edge in motif.internal_edges:
+                if not (
+                    0 <= edge.parent_index < len(motif.types)
+                    and 0 <= edge.child_index < len(motif.types)
+                ):
+                    raise ValueError(
+                        f"Motif {motif_index} internal edge index out of range"
+                    )
+                if not math.isfinite(edge.delay):
+                    raise ValueError(
+                        f"Motif {motif_index} internal edge has non-finite delay"
+                    )
+                if edge.kind not in {"causal", "resource"}:
+                    raise ValueError(
+                        f"Motif {motif_index} internal edge has unknown kind "
+                        f"{edge.kind!r}"
+                    )
+
+        for instance in self.instances:
+            if not 0 <= instance.motif_index < len(self.motifs):
+                raise ValueError(
+                    "Motif instance references missing motif_index="
+                    f"{instance.motif_index}"
+                )
+            motif = self.motifs[instance.motif_index]
+            if len(instance.node_ids) != len(motif.types):
+                raise ValueError(
+                    "Motif instance node count does not match template"
+                )
+            relative_times = (
+                motif.relative_times
+                if instance.relative_times is None
+                else instance.relative_times
+            )
+            if len(relative_times) != len(motif.types):
+                raise ValueError(
+                    "Motif instance relative-time count mismatch"
+                )
+            if any(not math.isfinite(float(value)) for value in relative_times):
+                raise ValueError(
+                    "Motif instance contains non-finite relative times"
+                )
+            if not math.isfinite(float(instance.base_time)):
+                raise ValueError(
+                    "Motif instance contains a non-finite base time"
+                )
+            for local_index, node_id in enumerate(instance.node_ids):
+                if node_id in node_ids:
+                    raise ValueError(
+                        "Compressed EventDAG contains duplicate node id="
+                        f"{node_id}"
+                    )
+                node_ids.add(node_id)
+
+        for edge in self.loose_edges:
+            if edge.parent not in node_ids or edge.child not in node_ids:
+                raise ValueError(
+                    "Compressed EventDAG loose edge references a missing node: "
+                    f"{edge.parent} -> {edge.child}"
+                )
+            if not math.isfinite(edge.delay):
+                raise ValueError(
+                    "Compressed EventDAG loose edge has non-finite delay: "
+                    f"{edge.parent} -> {edge.child}"
+                )
+            if edge.kind not in {"causal", "resource"}:
+                raise ValueError(
+                    "Compressed EventDAG loose edge has unknown kind "
+                    f"{edge.kind!r}"
+                )
+        for root in self.roots:
+            if root not in node_ids:
+                raise ValueError(
+                    f"Compressed EventDAG root references a missing node: {root}"
+                )
+        unhandled = set()
+        for raw_node_id in self.unhandled_event_ids:
+            node_id = int(raw_node_id)
+            if node_id not in node_ids:
+                raise ValueError(
+                    "Compressed EventDAG unhandled_event_ids references a "
+                    f"missing node: {node_id}"
+                )
+            if node_id in unhandled:
+                raise ValueError(
+                    "Compressed EventDAG unhandled_event_ids contains duplicate "
+                    f"node {node_id}"
+                )
+            unhandled.add(node_id)
+        for request_id, raw_event_id in self.request_completion_events.items():
+            event_id = int(raw_event_id)
+            if int(request_id) not in self.request_arrivals:
+                raise ValueError(
+                    "Compressed EventDAG request_completion_events references "
+                    f"an unknown request: {request_id}"
+                )
+            if event_id not in node_ids:
+                raise ValueError(
+                    "Compressed EventDAG request_completion_events references "
+                    f"a missing event: request={request_id}, event={event_id}"
+                )
+            if event_id in unhandled:
+                raise ValueError(
+                    "Compressed EventDAG request_completion_events references "
+                    f"an unhandled event: request={request_id}, event={event_id}"
+                )
+
     def expand(self) -> EventDAG:
+        self.validate()
         nodes: Dict[int, EventNode] = {
             node.id: node for node in self.loose_nodes
         }
@@ -218,6 +372,8 @@ class CompressedEventDAG:
             metadata=dict(self.metadata),
             request_arrivals=dict(self.request_arrivals),
             request_completions=dict(self.request_completions),
+            request_completion_events=dict(self.request_completion_events),
+            unhandled_event_ids=list(self.unhandled_event_ids),
             schema_version=self.schema_version,
         )
         dag.validate()
@@ -308,6 +464,13 @@ class CompressedEventDAG:
             "request_completions": {
                 str(key): value for key, value in sorted(self.request_completions.items())
             },
+            "request_completion_events": {
+                str(key): int(value)
+                for key, value in sorted(self.request_completion_events.items())
+            },
+            "unhandled_event_ids": sorted(
+                int(value) for value in self.unhandled_event_ids
+            ),
             "original_node_count": int(self.original_node_count),
             "original_edge_count": int(self.original_edge_count),
         }
@@ -331,7 +494,12 @@ class CompressedEventDAG:
     def from_dict(cls, raw: Mapping[str, Any]) -> "CompressedEventDAG":
         if raw.get("format") != "frontier.event_dag.compressed":
             raise ValueError("Not a compressed EventDAG payload")
-        return cls(
+        if int(raw.get("schema_version", SCHEMA_VERSION)) != SCHEMA_VERSION:
+            raise ValueError(
+                "Unsupported compressed EventDAG schema_version="
+                f"{raw.get('schema_version')!r}; expected {SCHEMA_VERSION}"
+            )
+        compressed = cls(
             motifs=[MotifTemplate.from_dict(value) for value in raw.get("motifs", [])],
             instances=[
                 MotifInstance.from_dict(value) for value in raw.get("instances", [])
@@ -368,25 +536,44 @@ class CompressedEventDAG:
                 int(key): None if value is None else float(value)
                 for key, value in (raw.get("request_completions") or {}).items()
             },
+            request_completion_events={
+                int(key): int(value)
+                for key, value in (
+                    raw.get("request_completion_events") or {}
+                ).items()
+            },
+            unhandled_event_ids=[
+                int(value) for value in raw.get("unhandled_event_ids", [])
+            ],
             original_node_count=int(raw.get("original_node_count", 0)),
             original_edge_count=int(raw.get("original_edge_count", 0)),
             schema_version=int(raw.get("schema_version", SCHEMA_VERSION)),
         )
+        compressed.validate()
+        return compressed
 
 
 def _window_signature(
     dag: EventDAG,
     node_ids: Sequence[int],
+    outgoing: Optional[Mapping[int, Sequence[EventEdge]]] = None,
 ) -> Tuple[Any, ...]:
     index = {node_id: position for position, node_id in enumerate(node_ids)}
     internal_edges = []
-    node_id_set = set(node_ids)
-    for edge in dag.edges:
-        if edge.parent in node_id_set and edge.child in node_id_set:
+    if outgoing is None:
+        outgoing = {}
+        for edge in dag.edges:
+            outgoing.setdefault(edge.parent, []).append(edge)
+    for parent in node_ids:
+        parent_index = index[parent]
+        for edge in outgoing.get(parent, ()):
+            child_index = index.get(edge.child)
+            if child_index is None:
+                continue
             internal_edges.append(
                 (
-                    index[edge.parent],
-                    index[edge.child],
+                    parent_index,
+                    child_index,
                     float(edge.delay),
                     edge.kind,
                 )
@@ -422,6 +609,10 @@ def compress_event_dag(
     if min_occurrences < 2:
         raise ValueError("min_occurrences must be >= 2")
 
+    outgoing: Dict[int, List[EventEdge]] = {}
+    for edge in dag.edges:
+        outgoing.setdefault(edge.parent, []).append(edge)
+
     order = sorted(
         dag.nodes,
         key=lambda node_id: (round(dag.nodes[node_id].time, 9), node_id),
@@ -429,7 +620,7 @@ def compress_event_dag(
     signatures: Dict[Tuple[Any, ...], List[Tuple[int, ...]]] = {}
     for start in range(len(order) - motif_size + 1):
         node_ids = tuple(order[start:start + motif_size])
-        signature = _window_signature(dag, node_ids)
+        signature = _window_signature(dag, node_ids, outgoing)
         signatures.setdefault(signature, []).append(node_ids)
 
     candidates = [
@@ -445,12 +636,16 @@ def compress_event_dag(
     selected: List[Tuple[Tuple[Any, ...], List[Tuple[int, ...]]]] = []
     for signature, windows in candidates:
         chosen = []
+        candidate_used: set[int] = set()
         for window in windows:
             if used_node_ids.intersection(window):
                 continue
+            if candidate_used.intersection(window):
+                continue
             chosen.append(window)
-            used_node_ids.update(window)
+            candidate_used.update(window)
         if len(chosen) >= min_occurrences:
+            used_node_ids.update(candidate_used)
             selected.append((signature, chosen))
 
     if not selected:
@@ -463,6 +658,8 @@ def compress_event_dag(
             metadata=dict(dag.metadata),
             request_arrivals=dict(dag.request_arrivals),
             request_completions=dict(dag.request_completions),
+            request_completion_events=dict(dag.request_completion_events),
+            unhandled_event_ids=list(dag.unhandled_event_ids),
             original_node_count=len(dag.nodes),
             original_edge_count=len(dag.edges),
         )
@@ -477,13 +674,20 @@ def compress_event_dag(
         template_details = tuple(
             dict(dag.nodes[node_id].details) for node_id in first_window
         )
+        first_index = {
+            node_id: position
+            for position, node_id in enumerate(first_window)
+        }
         internal_edges = []
-        for edge in dag.edges:
-            if edge.parent in first_window and edge.child in first_window:
+        for parent in first_window:
+            for edge in outgoing.get(parent, ()):
+                child_index = first_index.get(edge.child)
+                if child_index is None:
+                    continue
                 internal_edges.append(
                     MotifInternalEdge(
-                        parent_index=first_window.index(edge.parent),
-                        child_index=first_window.index(edge.child),
+                        parent_index=first_index[parent],
+                        child_index=child_index,
                         delay=float(edge.delay),
                         kind=edge.kind,
                     )
@@ -501,7 +705,7 @@ def compress_event_dag(
             relative_override = (
                 None
                 if all(
-                    abs(left - right) <= _EVENT_TIME_EPS
+                    abs(left - right) <= _MOTIF_RELATIVE_TIME_EPS
                     for left, right in zip(relative_times, first_relative_times)
                 )
                 else relative_times
@@ -528,17 +732,20 @@ def compress_event_dag(
     loose_nodes = [
         node for node in dag.nodes.values() if node.id not in motif_node_ids
     ]
+    internal_edge_keys: set[Tuple[int, int]] = set()
+    for instance in instances:
+        template = motifs[instance.motif_index]
+        for edge in template.internal_edges:
+            internal_edge_keys.add(
+                (
+                    instance.node_ids[edge.parent_index],
+                    instance.node_ids[edge.child_index],
+                )
+            )
     loose_edges = [
         edge
         for edge in dag.edges
-        if not (
-            edge.parent in motif_node_ids
-            and edge.child in motif_node_ids
-            and any(
-                edge.parent in instance.node_ids and edge.child in instance.node_ids
-                for instance in instances
-            )
-        )
+        if (edge.parent, edge.child) not in internal_edge_keys
     ]
     return CompressedEventDAG(
         motifs=motifs,
@@ -549,6 +756,8 @@ def compress_event_dag(
         metadata=dict(dag.metadata),
         request_arrivals=dict(dag.request_arrivals),
         request_completions=dict(dag.request_completions),
+        request_completion_events=dict(dag.request_completion_events),
+        unhandled_event_ids=list(dag.unhandled_event_ids),
         original_node_count=len(dag.nodes),
         original_edge_count=len(dag.edges),
     )
@@ -560,13 +769,13 @@ def _compressed_node_views(
     Dict[int, str],
     Dict[int, float],
     Dict[int, int],
-    Dict[int, List[Tuple[int, float]]],
+    Dict[int, List[Tuple[int, float, str]]],
     Dict[int, Tuple[int, ...]],
 ]:
     types: Dict[int, str] = {}
     times: Dict[int, float] = {}
     orders: Dict[int, int] = {}
-    incoming: Dict[int, List[Tuple[int, float]]] = {}
+    incoming: Dict[int, List[Tuple[int, float, str]]] = {}
     completion_requests: Dict[int, Tuple[int, ...]] = {}
 
     def add_node(
@@ -619,10 +828,12 @@ def _compressed_node_views(
         for edge in template.internal_edges:
             parent = instance.node_ids[edge.parent_index]
             child = instance.node_ids[edge.child_index]
-            incoming[child].append((parent, float(edge.delay)))
+            incoming[child].append(
+                (parent, float(edge.delay), edge.kind)
+            )
 
     for edge in compressed.loose_edges:
-        incoming[edge.child].append((edge.parent, float(edge.delay)))
+        incoming[edge.child].append((edge.parent, float(edge.delay), edge.kind))
 
     return types, times, orders, incoming, completion_requests
 
@@ -635,6 +846,7 @@ def replay_compressed_event_dag(
 ) -> ReplayResult:
     """Replay a compressed DAG without materializing a full EventDAG."""
 
+    compressed.validate()
     overrides = overrides or DurationOverrides()
     overrides.validate()
     types, baseline_times, orders, incoming, completion_requests = (
@@ -642,6 +854,7 @@ def replay_compressed_event_dag(
     )
     if not types:
         raise ValueError("Compressed EventDAG contains no nodes")
+    handled_ids = set(types) - set(compressed.unhandled_event_ids)
 
     import heapq
 
@@ -655,7 +868,7 @@ def replay_compressed_event_dag(
     order: List[int] = []
     children: Dict[int, List[int]] = {node_id: [] for node_id in types}
     for child, parents in incoming.items():
-        for parent, _delay in parents:
+        for parent, _delay, _kind in parents:
             children.setdefault(parent, []).append(child)
     while ready:
         _ordinal, node_id = heapq.heappop(ready)
@@ -679,12 +892,14 @@ def replay_compressed_event_dag(
             else:
                 new_time = max(
                     times[parent]
-                    + applied_overrides.edge_delay(
+                    + _replay_edge_delay(
                         types[parent],
                         types[node_id],
                         delay,
+                        kind,
+                        applied_overrides,
                     )
-                    for parent, delay in parents
+                    for parent, delay, kind in parents
                 )
             times[node_id] = new_time
             if (
@@ -694,22 +909,78 @@ def replay_compressed_event_dag(
                 mismatch = (node_id, baseline_times[node_id], new_time)
         return times, mismatch
 
+    def completion_times(
+        times: Mapping[int, float],
+    ) -> Dict[int, Optional[float]]:
+        completions: Dict[int, Optional[float]] = {
+            request_id: None for request_id in compressed.request_arrivals
+        }
+        if compressed.request_completion_events:
+            for request_id, event_id in compressed.request_completion_events.items():
+                if request_id not in completions:
+                    continue
+                if compressed.request_completions.get(request_id) is None:
+                    continue
+                if event_id not in handled_ids or event_id not in times:
+                    continue
+                completions[request_id] = float(times[event_id])
+            return completions
+
+        for node_id, request_ids in completion_requests.items():
+            if node_id not in handled_ids:
+                continue
+            completion_time = float(times[node_id])
+            for request_id in request_ids:
+                if compressed.request_completions.get(request_id) is None:
+                    continue
+                current = completions.get(request_id)
+                if current is None or completion_time > current:
+                    completions[request_id] = completion_time
+        return completions
+
     if validate_baseline:
-        _, baseline_mismatch = compute_times(DurationOverrides())
+        baseline_times_result, baseline_mismatch = compute_times(
+            DurationOverrides()
+        )
         if baseline_mismatch is not None:
             node_id, saved_time, replay_time = baseline_mismatch
             raise ValueError(
                 "Compressed EventDAG baseline replay mismatch: "
                 f"node={node_id}, saved={saved_time}, replay={replay_time}"
             )
+        if compressed.request_completion_events:
+            baseline_completions = completion_times(baseline_times_result)
+            for request_id, saved_completion in compressed.request_completions.items():
+                replay_completion = baseline_completions.get(request_id)
+                if saved_completion is None:
+                    if replay_completion is not None:
+                        raise ValueError(
+                            "Compressed EventDAG baseline completion mismatch: "
+                            f"request={request_id}, saved=None, "
+                            f"replay={replay_completion}"
+                        )
+                    continue
+                if (
+                    replay_completion is None
+                    or abs(
+                        float(replay_completion) - float(saved_completion)
+                    )
+                    > _EVENT_TIME_EPS
+                ):
+                    raise ValueError(
+                        "Compressed EventDAG baseline completion mismatch: "
+                        f"request={request_id}, saved={saved_completion}, "
+                        f"replay={replay_completion}. The DAG does not encode "
+                        "the event that actually completed the request."
+                    )
 
     event_times, _ = compute_times(overrides)
     original_order = sorted(
-        types,
+        handled_ids,
         key=lambda node_id: (round(baseline_times[node_id], 9), node_id),
     )
     replayed_order = sorted(
-        types,
+        handled_ids,
         key=lambda node_id: (round(event_times[node_id], 9), node_id),
     )
     first_order_change = None
@@ -719,15 +990,7 @@ def replay_compressed_event_dag(
                 first_order_change = (original_id, replayed_id)
                 break
 
-    completions: Dict[int, Optional[float]] = {
-        request_id: None for request_id in compressed.request_arrivals
-    }
-    for node_id, request_ids in completion_requests.items():
-        completion_time = float(event_times[node_id])
-        for request_id in request_ids:
-            current = completions.get(request_id)
-            if current is None or completion_time > current:
-                completions[request_id] = completion_time
+    completions = completion_times(event_times)
     e2e: Dict[int, Optional[float]] = {}
     for request_id, arrival in compressed.request_arrivals.items():
         completion = completions.get(request_id)
@@ -739,10 +1002,11 @@ def replay_compressed_event_dag(
         event_times=event_times,
         request_completions=completions,
         request_e2e=e2e,
-        simulation_end_time=max(event_times.values(), default=0.0),
+        simulation_end_time=max(
+            (event_times[node_id] for node_id in handled_ids),
+            default=0.0,
+        ),
         order_changed=first_order_change is not None,
         first_order_change=first_order_change,
         baseline_valid=True,
     )
-
-

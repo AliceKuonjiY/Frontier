@@ -552,7 +552,7 @@ class Simulator:
             + json.dumps(payload, indent=2, sort_keys=True, default=str)
         )
 
-    def _try_promote_terminal_pdaf_scheduler_work(self) -> bool:
+    def _try_promote_terminal_pdaf_scheduler_work(self) -> List[BaseEvent]:
         """Promote terminal PD-AF DECODE_FFN groups when no event can fill them.
 
         This is a fail-fast recovery for sequential mode only: it should run
@@ -566,11 +566,11 @@ class Simulator:
         cluster_schedulers = getattr(self._global_scheduler, "_cluster_schedulers", {})
         decode_ffn_scheduler = cluster_schedulers.get(ClusterType.DECODE_FFN)
         if decode_ffn_scheduler is None:
-            return False
+            return []
         waiting_groups = getattr(decode_ffn_scheduler, "_m2n_waiting_by_layer", None)
         ready_groups = getattr(decode_ffn_scheduler, "_m2n_ready_groups", None)
         if not waiting_groups and not ready_groups:
-            return False
+            return []
         promote = getattr(
             decode_ffn_scheduler,
             "_promote_incomplete_m2n_groups_with_idle_lanes",
@@ -585,27 +585,33 @@ class Simulator:
         promoted_count = promote(logger_instance) if waiting_groups else 0
         ready_group_count = len(getattr(decode_ffn_scheduler, "_m2n_ready_groups", []))
         if promoted_count <= 0 and ready_group_count <= 0:
-            return False
+            return []
 
         logger.info(
             "Scheduling terminal PD-AF DECODE_FFN work: "
             f"promoted_count={promoted_count}, "
             f"ready_group_count={ready_group_count}, time={self._time}"
         )
-        for _ in range(ready_group_count):
-            self._add_event(ClusterScheduleEvent(self._time, ClusterType.DECODE_FFN))
-        return True
+        promoted_events = [
+            ClusterScheduleEvent(self._time, ClusterType.DECODE_FFN)
+            for _ in range(ready_group_count)
+        ]
+        for event in promoted_events:
+            self._add_event(event)
+        return promoted_events
 
     def _run_sequential(self) -> None:
         """Run simulation in sequential mode (existing behavior)."""
         import time as time_module
 
         event_processing_start = time_module.perf_counter()
+        last_handled_event = None
 
         while not self._terminate:
             while self._event_queue and not self._terminate:
                 _, event = heapq.heappop(self._event_queue)
                 self._set_time(event._time)
+                last_handled_event = event
 
                 # Profile event handling
                 event_type_name = event.__class__.__name__
@@ -693,7 +699,13 @@ class Simulator:
 
             if self._terminate:
                 break
-            if self._try_promote_terminal_pdaf_scheduler_work():
+            promoted_events = self._try_promote_terminal_pdaf_scheduler_work()
+            if promoted_events:
+                if self._event_dag_recorder is not None:
+                    self._event_dag_recorder.record_promoted_events(
+                        last_handled_event,
+                        promoted_events,
+                    )
                 continue
             break
 
@@ -1278,6 +1290,7 @@ class Simulator:
                 "Event DAG recording is supported only in sequential simulation mode"
             )
         self._event_dag_recorder = recorder
+        recorder.attach_simulator(self)
         recorder.record_roots(self._event_queue)
 
     def _add_event(self, event: BaseEvent) -> None:

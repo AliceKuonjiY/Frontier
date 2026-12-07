@@ -327,7 +327,8 @@ python -m examples.run_experiments.event_dag_sweep \
 - `--dry-run`：只打印底层 Frontier 命令；
 - `--dummy`：使用 dummy execution time predictor，快速检查流程；
 - `--reuse-graph`：复用已有 DAG，只重放新 case；
-- `--no-compress`：直接 sweep 完整 DAG，跳过 motif 压缩。
+- `--no-compress`：直接 sweep 完整 DAG，跳过 motif 压缩；
+- `--no-html`：跳过 Pareto HTML，不要求安装 plotly。
 
 `sweep` 只做 duration-only 重放；如果时长变化会影响 batching、admission、
 preemption 或 AF overlap 顺序，必须重新跑完整仿真。
@@ -351,6 +352,8 @@ reference 验证会输出 `reference_validation.json`、`reference_validation.cs
 M2N 和 KV 的 `add_edge_ms` case；其他 case 需要在 `--cases-file` 中显式提供
 `reference_args`（额外的 Frontier CLI 参数）。`--reuse-reference` 可以复用
 已录制的 reference，`--fail-on-reference-mismatch` 会让超差结果返回非零。
+验证要求 baseline 和 reference 的请求集合、完成状态和完成请求数完全一致；
+reference 只完成部分请求时不会误判通过。
 
 完整参数、JSON 格式、误差判定、性能数据和排错见
 [Event DAG 详细使用说明](../../docs/general/event-dag-usage.md)。

@@ -3,25 +3,26 @@
 from __future__ import annotations
 
 import csv
+import os
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
 from examples.run_experiments.event_dag_sweep import (
     DEFAULT_CASES,
-    KV_CACHE_BASE_LATENCY_MS,
     KV_EDGE,
     M2N_EDGE,
     M2N_P2P_DISABLED_FLAG,
     REPO_ROOT,
     _apply_reference_args,
     _case_reference_args,
+    _compressed_is_stale,
     _reference_command,
     _run_reference_record,
     _select_reference_cases,
     _within_tolerance,
+    _write_sweep_html_if_available,
     compare_case_to_reference,
     write_reference_validation_csv,
 )
@@ -79,6 +80,26 @@ def _completion_dag(completion_time: float) -> EventDAG:
     )
 
 
+def _two_request_dag(completion_time: float = 1.0) -> EventDAG:
+    nodes = {
+        1: _node(1, "GlobalScheduleEvent", 0.0, order=0),
+        2: _node(
+            2,
+            "GlobalBatchEndEvent",
+            completion_time,
+            order=1,
+            request_ids=[7, 8],
+        ),
+    }
+    return EventDAG(
+        nodes=nodes,
+        edges=[EventEdge(1, 2, completion_time)],
+        roots=[1],
+        request_arrivals={7: 0.0, 8: 0.1},
+        request_completions={7: completion_time, 8: completion_time},
+    )
+
+
 def test_apply_reference_args_replaces_and_appends() -> None:
     args = ["--a", "1", "--flag", "--keep", "x"]
     result = _apply_reference_args(
@@ -89,14 +110,33 @@ def test_apply_reference_args_replaces_and_appends() -> None:
     assert result == ["--a", "2", "--flag", "--keep", "z", "--b", "3"]
 
 
+def _reference_frontier_args(
+    *,
+    m2n_latency_ms: float = 0.05,
+    kv_latency_ms: float = 0.0208,
+    m2n_type: str = "analytical",
+    kv_type: str = "analytical",
+    p2p_disabled: bool = True,
+) -> list[str]:
+    args = [
+        "--m2n_transfer_config_type", m2n_type,
+        "--analytical_m2_n_transfer_config_network_latency_ms",
+        str(m2n_latency_ms),
+        "--kv_cache_transfer_config_type", kv_type,
+        "--analytical_kv_cache_transfer_config_network_latency_ms",
+        str(kv_latency_ms),
+    ]
+    if p2p_disabled:
+        args.append(M2N_P2P_DISABLED_FLAG)
+    return args
+
+
 def test_case_reference_args_maps_m2n_and_kv() -> None:
-    experiment = SimpleNamespace(m2n_latency_ms=0.05)
-    p2p_disabled = [M2N_P2P_DISABLED_FLAG]
+    args = _reference_frontier_args()
 
     m2n = _case_reference_args(
         {"name": "m2n", "add_edge_ms": {M2N_EDGE: 0.1}},
-        experiment,
-        p2p_disabled,
+        args,
     )
     assert m2n == [
         "--analytical_m2_n_transfer_config_network_latency_ms",
@@ -105,8 +145,7 @@ def test_case_reference_args_maps_m2n_and_kv() -> None:
 
     m2n_p2p = _case_reference_args(
         {"name": "m2n", "add_edge_ms": {M2N_EDGE: 0.1}},
-        experiment,
-        [],
+        _reference_frontier_args(p2p_disabled=False),
     )
     assert m2n_p2p == [
         "--analytical_m2_n_transfer_config_network_latency_ms",
@@ -115,25 +154,43 @@ def test_case_reference_args_maps_m2n_and_kv() -> None:
 
     kv = _case_reference_args(
         {"name": "kv", "add_edge_ms": {KV_EDGE: 0.1}},
-        experiment,
-        p2p_disabled,
+        args,
     )
     assert kv == [
         "--analytical_kv_cache_transfer_config_network_latency_ms",
-        str(KV_CACHE_BASE_LATENCY_MS + 0.1),
+        "0.1208",
+    ]
+
+
+def test_case_reference_args_uses_actual_command_latency() -> None:
+    args = _reference_frontier_args(
+        m2n_latency_ms=0.2,
+        kv_latency_ms=0.5,
+    )
+
+    assert _case_reference_args(
+        {"name": "m2n", "add_edge_ms": {M2N_EDGE: 0.01}},
+        args,
+    ) == [
+        "--analytical_m2_n_transfer_config_network_latency_ms",
+        "0.21000000000000002",
+    ]
+    assert _case_reference_args(
+        {"name": "kv", "add_edge_ms": {KV_EDGE: 0.01}},
+        args,
+    ) == [
+        "--analytical_kv_cache_transfer_config_network_latency_ms",
+        "0.51",
     ]
 
 
 def test_case_reference_args_explicit_and_unsupported() -> None:
-    experiment = SimpleNamespace(m2n_latency_ms=0.0)
-
     explicit = _case_reference_args(
         {
             "name": "custom",
             "scale_all": 1.05,
             "reference_args": ["--dummy-execution-time-ms", "2"],
         },
-        experiment,
         [],
     )
     assert explicit == ["--dummy-execution-time-ms", "2"]
@@ -141,8 +198,14 @@ def test_case_reference_args_explicit_and_unsupported() -> None:
     assert (
         _case_reference_args(
             {"name": "compute", "scale_all": 1.05},
-            experiment,
             [],
+        )
+        is None
+    )
+    assert (
+        _case_reference_args(
+            {"name": "kv", "add_edge_ms": {KV_EDGE: 0.1}},
+            _reference_frontier_args(kv_type="vidur"),
         )
         is None
     )
@@ -180,12 +243,11 @@ def test_reference_command_replaces_run_paths() -> None:
 
 
 def test_select_reference_cases_uses_default_mappings() -> None:
-    experiment = SimpleNamespace(m2n_latency_ms=0.0)
+    args = _reference_frontier_args()
     selected, skipped = _select_reference_cases(
         DEFAULT_CASES,
         None,
-        experiment,
-        [M2N_P2P_DISABLED_FLAG],
+        args,
     )
 
     assert [name for name, _case in selected] == [
@@ -203,8 +265,7 @@ def test_select_reference_cases_uses_default_mappings() -> None:
     requested, requested_skipped = _select_reference_cases(
         DEFAULT_CASES,
         "kv_latency_plus_100us",
-        experiment,
-        [M2N_P2P_DISABLED_FLAG],
+        args,
     )
     assert [name for name, _case in requested] == ["kv_latency_plus_100us"]
     assert requested_skipped == []
@@ -213,8 +274,7 @@ def test_select_reference_cases_uses_default_mappings() -> None:
         _select_reference_cases(
             DEFAULT_CASES,
             "compute_plus_5pct",
-            experiment,
-            [M2N_P2P_DISABLED_FLAG],
+            args,
         )
 
 
@@ -236,7 +296,85 @@ def test_compare_case_to_reference_matches_full_run() -> None:
     assert comparison["max_request_completion_error_ms"] == pytest.approx(0.0)
     assert comparison["simulation_end_error_ms"] == pytest.approx(0.0)
     assert comparison["order_changed"] is False
+    assert comparison["baseline_request_count"] == 1
+    assert comparison["reference_request_count"] == 1
+    assert comparison["baseline_completed_request_count"] == 1
+    assert comparison["reference_completed_request_count"] == 1
+    assert comparison["common_completed_request_count"] == 1
+    assert comparison["request_completion_status_mismatch_count"] == 0
     assert _within_tolerance(comparison, 1e-3) is True
+
+
+def test_within_tolerance_requires_full_request_coverage() -> None:
+    baseline = _two_request_dag()
+    reference = _two_request_dag()
+    reference.request_completions[8] = None
+
+    comparison = compare_case_to_reference(
+        baseline,
+        {"name": "noop", "scale_all": 1.0},
+        reference,
+    )
+
+    assert comparison["baseline_request_count"] == 2
+    assert comparison["reference_request_count"] == 2
+    assert comparison["baseline_completed_request_count"] == 2
+    assert comparison["reference_completed_request_count"] == 1
+    assert comparison["request_completion_status_mismatch_count"] == 1
+    assert _within_tolerance(comparison, 1e-3) is False
+
+    missing = _two_request_dag()
+    missing.request_arrivals = {7: 0.0}
+    missing.request_completions = {7: 1.0}
+    missing_comparison = compare_case_to_reference(
+        baseline,
+        {"name": "noop", "scale_all": 1.0},
+        missing,
+    )
+    assert missing_comparison["request_ids_missing_in_reference"] == [8]
+    assert _within_tolerance(missing_comparison, 1e-3) is False
+
+    extra = _two_request_dag()
+    extra.request_arrivals[9] = 0.2
+    extra.request_completions[9] = 1.0
+    extra_comparison = compare_case_to_reference(
+        baseline,
+        {"name": "noop", "scale_all": 1.0},
+        extra,
+    )
+    assert extra_comparison["request_ids_extra_in_reference"] == [9]
+    assert _within_tolerance(extra_comparison, 1e-3) is False
+
+
+def test_compressed_is_stale_uses_source_mtime(tmp_path) -> None:
+    dag_path = tmp_path / "event_dag.json"
+    compressed_path = tmp_path / "event_dag_motifs.json"
+    dag_path.write_text("{}", encoding="utf-8")
+    compressed_path.write_text("{}", encoding="utf-8")
+
+    os.utime(compressed_path, (1000, 1000))
+    os.utime(dag_path, (2000, 2000))
+    assert _compressed_is_stale(dag_path, compressed_path) is True
+
+    os.utime(dag_path, (500, 500))
+    assert _compressed_is_stale(dag_path, compressed_path) is False
+    assert _compressed_is_stale(dag_path, None) is False
+    compressed_path.unlink()
+    assert _compressed_is_stale(dag_path, compressed_path) is False
+
+
+def test_sweep_html_is_optional(tmp_path, monkeypatch) -> None:
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("Pareto HTML requires plotly")
+
+    monkeypatch.setattr(
+        "examples.run_experiments.event_dag_sweep.write_sweep_pareto_html",
+        fail,
+    )
+
+    path = tmp_path / "sweep_pareto.html"
+    assert _write_sweep_html_if_available([], path) is None
+    assert not path.exists()
 
 
 def _two_type_dag(first_type: str, second_type: str) -> EventDAG:
@@ -343,7 +481,10 @@ def test_reference_validation_csv(tmp_path) -> None:
     assert rows[0]["within_tolerance"] == "True"
     assert rows[0]["structure_equal"] == "True"
     assert rows[0]["event_id_aligned"] == "True"
+    assert rows[0]["event_alignment"] == "event_id"
     assert rows[0]["event_type_counts_equal"] == "True"
+    assert rows[0]["baseline_request_count"] == "1"
+    assert rows[0]["reference_request_count"] == "1"
     assert rows[1]["status"] == "error"
     assert rows[1]["error"] == "RuntimeError: boom"
 

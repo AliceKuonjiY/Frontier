@@ -56,8 +56,6 @@ from examples.run_experiments.run_pdaf_experiments import (  # noqa: E402
 
 M2N_EDGE = "M2NTransferStartEvent->M2NTransferEndEvent"
 KV_EDGE = "KVCacheTransferStartEvent->KVCacheTransferEndEvent"
-# Mirrors the hard-coded KV baseline in build_command().
-KV_CACHE_BASE_LATENCY_MS = 0.0208
 M2N_P2P_DISABLED_FLAG = (
     "--no-analytical_m2_n_transfer_config_enable_p2p_optimization"
 )
@@ -121,6 +119,31 @@ def _safe_name(name: str) -> str:
     return cleaned or "case"
 
 
+def _compressed_is_stale(
+    dag_path: Path,
+    compressed_path: Path | None,
+) -> bool:
+    """Return whether a compressed graph predates its source DAG file."""
+
+    if (
+        compressed_path is None
+        or not dag_path.exists()
+        or not compressed_path.exists()
+    ):
+        return False
+    return dag_path.stat().st_mtime > compressed_path.stat().st_mtime
+
+
+def _option_value(args: Sequence[str], flag: str) -> str | None:
+    try:
+        index = list(args).index(flag)
+    except ValueError:
+        return None
+    if index + 1 >= len(args):
+        return None
+    return str(args[index + 1])
+
+
 def _set_option(args: list[str], flag: str, value: str) -> list[str]:
     result = list(args)
     try:
@@ -175,7 +198,6 @@ def _apply_reference_args(
 
 def _case_reference_args(
     case: Mapping[str, Any],
-    experiment: Any,
     frontier_args: Sequence[str],
 ) -> list[str] | None:
     """Return full-run reference args for a sweep case.
@@ -210,6 +232,16 @@ def _case_reference_args(
         return None
 
     if edge_key == M2N_EDGE:
+        if _option_value(
+            frontier_args, "--m2n_transfer_config_type"
+        ) != "analytical":
+            return None
+        base_latency = _option_value(
+            frontier_args,
+            "--analytical_m2_n_transfer_config_network_latency_ms",
+        )
+        if base_latency is None:
+            return None
         delta_ms = add_ms
         # build_command disables the p2p optimization by default, so the
         # configured latency maps 1:1 to the transfer duration.  If a future
@@ -219,13 +251,23 @@ def _case_reference_args(
             delta_ms *= 1.2
         return [
             "--analytical_m2_n_transfer_config_network_latency_ms",
-            str(float(experiment.m2n_latency_ms) + delta_ms),
+            str(float(base_latency) + delta_ms),
         ]
 
     if edge_key == KV_EDGE:
+        if _option_value(
+            frontier_args, "--kv_cache_transfer_config_type"
+        ) != "analytical":
+            return None
+        base_latency = _option_value(
+            frontier_args,
+            "--analytical_kv_cache_transfer_config_network_latency_ms",
+        )
+        if base_latency is None:
+            return None
         return [
             "--analytical_kv_cache_transfer_config_network_latency_ms",
-            str(KV_CACHE_BASE_LATENCY_MS + add_ms),
+            str(float(base_latency) + add_ms),
         ]
 
     return None
@@ -234,7 +276,6 @@ def _case_reference_args(
 def _select_reference_cases(
     cases: Sequence[Mapping[str, Any]],
     requested_names: str | None,
-    experiment: Any,
     frontier_args: Sequence[str],
 ) -> tuple[list[tuple[str, Mapping[str, Any]]], list[str]]:
     named = [
@@ -259,7 +300,7 @@ def _select_reference_cases(
         unsupported = [
             name
             for name, case in selected
-            if _case_reference_args(case, experiment, frontier_args) is None
+            if _case_reference_args(case, frontier_args) is None
         ]
         if unsupported:
             raise SystemExit(
@@ -272,7 +313,7 @@ def _select_reference_cases(
     selected = []
     skipped = []
     for name, case in named:
-        if _case_reference_args(case, experiment, frontier_args) is None:
+        if _case_reference_args(case, frontier_args) is None:
             skipped.append(name)
         else:
             selected.append((name, case))
@@ -343,23 +384,51 @@ def _within_tolerance(
 ) -> bool:
     event_ok = True
     if comparison.get("event_id_aligned"):
+        event_error = comparison.get("max_event_time_error_ms")
         event_ok = (
-            abs(float(comparison.get("max_event_time_error_ms", math.inf)))
-            <= tolerance_ms
+            event_error is not None
+            and abs(float(event_error)) <= tolerance_ms
         )
-    common_requests = int(comparison.get("common_request_count", 0))
-    baseline_requests = int(comparison.get("baseline_request_count", 0))
-    request_ok = common_requests > 0 or baseline_requests == 0
+
+    baseline_total = int(comparison.get("baseline_request_count", 0))
+    reference_total = int(comparison.get("reference_request_count", 0))
+    baseline_completed = int(
+        comparison.get("baseline_completed_request_count", 0)
+    )
+    reference_completed = int(
+        comparison.get("reference_completed_request_count", 0)
+    )
+    common_completed = int(
+        comparison.get("common_completed_request_count", 0)
+    )
+    request_ok = (
+        baseline_total > 0
+        and baseline_total
+        == reference_total
+        == baseline_completed
+        == reference_completed
+        == common_completed
+        and not comparison.get("request_ids_missing_in_reference")
+        and not comparison.get("request_ids_extra_in_reference")
+        and int(
+            comparison.get("request_completion_status_mismatch_count", 0)
+        )
+        == 0
+    )
+
+    completion_error = comparison.get("max_request_completion_error_ms")
+    completion_ok = (
+        completion_error is not None
+        and abs(float(completion_error)) <= tolerance_ms
+    )
+    end_error = comparison.get("simulation_end_error_ms")
+    end_ok = end_error is not None and abs(float(end_error)) <= tolerance_ms
     return (
         bool(comparison.get("event_type_counts_equal"))
         and event_ok
         and request_ok
-        and abs(
-            float(comparison.get("max_request_completion_error_ms", math.inf))
-        )
-        <= tolerance_ms
-        and abs(float(comparison.get("simulation_end_error_ms", math.inf)))
-        <= tolerance_ms
+        and completion_ok
+        and end_ok
     )
 
 
@@ -371,9 +440,13 @@ def reference_validation_row(result: Mapping[str, Any]) -> dict[str, Any]:
         "within_tolerance": result.get("within_tolerance", False),
         "structure_equal": comparison.get("structure_equal"),
         "event_id_aligned": comparison.get("event_id_aligned"),
+        "event_alignment": comparison.get("event_alignment"),
         "event_type_counts_equal": comparison.get("event_type_counts_equal"),
         "event_type_mismatch_count": comparison.get(
             "event_type_mismatch_count"
+        ),
+        "event_identity_mismatch_count": comparison.get(
+            "event_identity_mismatch_count"
         ),
         "node_count_delta": comparison.get("node_count_delta"),
         "edge_count_delta": comparison.get("edge_count_delta"),
@@ -388,7 +461,26 @@ def reference_validation_row(result: Mapping[str, Any]) -> dict[str, Any]:
             "max_request_completion_error_request_id"
         ),
         "common_request_count": comparison.get("common_request_count"),
+        "common_completed_request_count": comparison.get(
+            "common_completed_request_count"
+        ),
         "baseline_request_count": comparison.get("baseline_request_count"),
+        "reference_request_count": comparison.get("reference_request_count"),
+        "baseline_completed_request_count": comparison.get(
+            "baseline_completed_request_count"
+        ),
+        "reference_completed_request_count": comparison.get(
+            "reference_completed_request_count"
+        ),
+        "request_completion_status_mismatch_count": comparison.get(
+            "request_completion_status_mismatch_count"
+        ),
+        "requests_missing_in_reference_count": len(
+            comparison.get("request_ids_missing_in_reference") or []
+        ),
+        "requests_extra_in_reference_count": len(
+            comparison.get("request_ids_extra_in_reference") or []
+        ),
         "simulation_end_error_ms": comparison.get("simulation_end_error_ms"),
         "order_changed": comparison.get("order_changed"),
         "reference_graph": result.get("reference_graph"),
@@ -408,8 +500,10 @@ def write_reference_validation_csv(
         "within_tolerance",
         "structure_equal",
         "event_id_aligned",
+        "event_alignment",
         "event_type_counts_equal",
         "event_type_mismatch_count",
+        "event_identity_mismatch_count",
         "node_count_delta",
         "edge_count_delta",
         "max_event_time_error_ms",
@@ -417,7 +511,14 @@ def write_reference_validation_csv(
         "max_request_completion_error_ms",
         "max_request_completion_error_request_id",
         "common_request_count",
+        "common_completed_request_count",
         "baseline_request_count",
+        "reference_request_count",
+        "baseline_completed_request_count",
+        "reference_completed_request_count",
+        "request_completion_status_mismatch_count",
+        "requests_missing_in_reference_count",
+        "requests_extra_in_reference_count",
         "simulation_end_error_ms",
         "order_changed",
         "reference_graph",
@@ -427,6 +528,22 @@ def write_reference_validation_csv(
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(reference_validation_row(result) for result in results)
+
+
+def _write_sweep_html_if_available(
+    results: Sequence[Mapping[str, Any]],
+    path: Path,
+) -> str | None:
+    try:
+        write_sweep_pareto_html(results, path)
+    except (RuntimeError, ValueError) as exc:
+        print(
+            f"[sweep] skipping Pareto HTML: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+    return str(path)
 
 
 def _load_cases(path: Path | None) -> list[dict[str, Any]]:
@@ -487,6 +604,11 @@ def main() -> int:
         action="store_true",
         help="return non-zero when a reference comparison exceeds tolerance",
     )
+    parser.add_argument(
+        "--no-html",
+        action="store_true",
+        help="skip the optional Pareto HTML output",
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
@@ -531,7 +653,6 @@ def main() -> int:
         reference_cases, skipped_reference_cases = _select_reference_cases(
             cases,
             args.reference_cases,
-            experiment,
             frontier_args,
         )
         if not reference_cases:
@@ -553,7 +674,6 @@ def main() -> int:
         for name, case in reference_cases:
             reference_args = _case_reference_args(
                 case,
-                experiment,
                 frontier_args,
             )
             if reference_args is None:
@@ -597,16 +717,27 @@ def main() -> int:
     dag: EventDAG | None = None
     reused = False
     if args.reuse_graph:
+        compressed_is_stale = _compressed_is_stale(
+            dag_path,
+            compressed_path,
+        )
         if (
             not args.no_compress
             and compressed_path is not None
             and compressed_path.exists()
+            and not compressed_is_stale
         ):
             from frontier.analysis.event_dag_motifs import CompressedEventDAG
 
             compressed = CompressedEventDAG.load(compressed_path)
             reused = True
         elif dag_path.exists():
+            if compressed_is_stale:
+                print(
+                    "[reuse] compressed graph is older than event_dag.json; "
+                    "using the full DAG",
+                    flush=True,
+                )
             dag = EventDAG.load(dag_path)
             compressed = dag
             compressed_path = None
@@ -622,6 +753,8 @@ def main() -> int:
             },
         )
         dag.save(dag_path)
+        if compressed_path is not None and compressed_path.exists():
+            compressed_path.unlink()
         if args.no_compress:
             compressed = dag
         else:
@@ -654,7 +787,12 @@ def main() -> int:
         encoding="utf-8",
     )
     write_sweep_csv(results, output_dir / "sweep_results.csv")
-    write_sweep_pareto_html(results, output_dir / "sweep_pareto.html")
+    pareto_html = None
+    if not args.no_html:
+        pareto_html = _write_sweep_html_if_available(
+            results,
+            output_dir / "sweep_pareto.html",
+        )
 
     validation_results: list[dict[str, Any]] = []
     if args.validate_reference:
@@ -666,7 +804,6 @@ def main() -> int:
             try:
                 reference_args = _case_reference_args(
                     case,
-                    experiment,
                     frontier_args,
                 )
                 if reference_args is None:
@@ -794,7 +931,7 @@ def main() -> int:
         "compression": stats,
         "cases": len(results),
         "csv": str(output_dir / "sweep_results.csv"),
-        "pareto_html": str(output_dir / "sweep_pareto.html"),
+        "pareto_html": pareto_html,
     }
     if args.validate_reference:
         summary.update(

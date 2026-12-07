@@ -196,6 +196,8 @@ class EventDAG:
     metadata: Dict[str, Any] = field(default_factory=dict)
     request_arrivals: Dict[int, float] = field(default_factory=dict)
     request_completions: Dict[int, Optional[float]] = field(default_factory=dict)
+    request_completion_events: Dict[int, int] = field(default_factory=dict)
+    unhandled_event_ids: List[int] = field(default_factory=list)
     schema_version: int = SCHEMA_VERSION
 
     def validate(self) -> None:
@@ -227,6 +229,41 @@ class EventDAG:
         for root in self.roots:
             if root not in self.nodes:
                 raise ValueError(f"EventDAG root references a missing node: {root}")
+        unhandled = set()
+        for raw_node_id in self.unhandled_event_ids:
+            node_id = int(raw_node_id)
+            if node_id not in self.nodes:
+                raise ValueError(
+                    "EventDAG unhandled_event_ids references a missing node: "
+                    f"{node_id}"
+                )
+            if node_id in unhandled:
+                raise ValueError(
+                    f"EventDAG unhandled_event_ids contains duplicate node {node_id}"
+                )
+            unhandled.add(node_id)
+        for request_id, raw_event_id in self.request_completion_events.items():
+            event_id = int(raw_event_id)
+            if int(request_id) != request_id:
+                raise ValueError(
+                    "EventDAG request_completion_events key must be an int: "
+                    f"{request_id!r}"
+                )
+            if int(request_id) not in self.request_arrivals:
+                raise ValueError(
+                    "EventDAG request_completion_events references an unknown "
+                    f"request: {request_id}"
+                )
+            if event_id not in self.nodes:
+                raise ValueError(
+                    "EventDAG request_completion_events references a missing "
+                    f"event: request={request_id}, event={event_id}"
+                )
+            if event_id in unhandled:
+                raise ValueError(
+                    "EventDAG request_completion_events references an unhandled "
+                    f"event: request={request_id}, event={event_id}"
+                )
 
     def structure_equal(self, other: "EventDAG") -> bool:
         """Return whether two DAGs have the same event and edge topology."""
@@ -273,6 +310,11 @@ class EventDAG:
             "request_completions": {
                 str(key): value for key, value in sorted(self.request_completions.items())
             },
+            "request_completion_events": {
+                str(key): int(value)
+                for key, value in sorted(self.request_completion_events.items())
+            },
+            "unhandled_event_ids": sorted(int(value) for value in self.unhandled_event_ids),
         }
 
     def save(self, path: str | Path) -> None:
@@ -327,6 +369,15 @@ class EventDAG:
                 int(key): None if value is None else float(value)
                 for key, value in (payload.get("request_completions") or {}).items()
             },
+            request_completion_events={
+                int(key): int(value)
+                for key, value in (
+                    payload.get("request_completion_events") or {}
+                ).items()
+            },
+            unhandled_event_ids=[
+                int(value) for value in payload.get("unhandled_event_ids", [])
+            ],
             schema_version=int(payload.get("schema_version", SCHEMA_VERSION)),
         )
         dag.validate()
@@ -349,7 +400,27 @@ class EventDAGRecorder:
         self._next_order = 0
         self._record_resource_edges = bool(record_resource_edges)
         self._last_event_by_resource: Dict[Tuple[Any, ...], int] = {}
+        self._completion_events: Dict[int, int] = {}
+        self._unhandled_event_ids: set[int] = set()
+        self._simulator: Any = None
         self.metadata: Dict[str, Any] = dict(metadata or {})
+
+    def attach_simulator(self, simulator: Any) -> None:
+        """Attach the running simulator so completion transitions can be seen."""
+
+        self._simulator = simulator
+
+    def _record_completed_requests(self, event_id: int) -> None:
+        """Assign requests that just completed to the event that applied them."""
+
+        if self._simulator is None:
+            return
+        for request in getattr(self._simulator, "_all_requests", ()) or ():
+            request_id = int(request.id)
+            if request_id in self._completion_events:
+                continue
+            if bool(getattr(request, "completed", False)):
+                self._completion_events[request_id] = int(event_id)
 
     def _record_node(self, event: Any, *, refresh_details: bool = False) -> None:
         event_id = int(event.id)
@@ -379,23 +450,71 @@ class EventDAGRecorder:
         for _priority, event in event_queue:
             self._record_node(event)
             event_id = int(event.id)
+            self._unhandled_event_ids.add(event_id)
             if event_id not in self._roots:
                 self._roots.append(event_id)
 
     def record_event(self, event: Any, children: Optional[Sequence[Any]]) -> None:
+        event_id = int(event.id)
         self._record_node(event, refresh_details=True)
+        self._unhandled_event_ids.discard(event_id)
         self._record_resource_edge(event)
         for child in children or ():
             self._record_node(child)
-            key = (int(event.id), int(child.id))
+            key = (event_id, int(child.id))
             if key in self._edge_keys:
                 continue
             self._edge_keys.add(key)
             self._edges.append(
                 EventEdge(
-                    parent=int(event.id),
+                    parent=event_id,
                     child=int(child.id),
                     delay=float(child.time) - float(event.time),
+                    kind="causal",
+                )
+            )
+        self._record_completed_requests(event_id)
+
+    def record_promoted_events(
+        self,
+        parent_event: Any,
+        promoted_events: Sequence[Any],
+        *,
+        delay: Optional[float] = None,
+    ) -> None:
+        """Record queue-drain promotion events with an explicit dependency.
+
+        PD-AF terminal promotion injects a ``ClusterScheduleEvent`` after the
+        event queue drains.  That event has no causal parent and no replica
+        scope, so without this edge replay would pin it at its saved time.
+        """
+
+        parent_id = None
+        if parent_event is not None:
+            self._record_node(parent_event)
+            parent_id = int(parent_event.id)
+        for child in promoted_events:
+            self._record_node(child)
+            child_id = int(child.id)
+            self._unhandled_event_ids.add(child_id)
+            if parent_id is None:
+                if child_id not in self._roots:
+                    self._roots.append(child_id)
+                continue
+            key = (parent_id, child_id)
+            if key in self._edge_keys:
+                continue
+            self._edge_keys.add(key)
+            edge_delay = (
+                float(delay)
+                if delay is not None
+                else float(child.time) - float(parent_event.time)
+            )
+            self._edges.append(
+                EventEdge(
+                    parent=parent_id,
+                    child=child_id,
+                    delay=edge_delay,
                     kind="causal",
                 )
             )
@@ -446,12 +565,18 @@ class EventDAGRecorder:
             for request in requests:
                 request_id = int(request.id)
                 arrivals[request_id] = float(request.arrived_at)
+                completed = bool(getattr(request, "completed", False))
+                # ``completed_at`` is guarded by @check_completed and raises for
+                # requests still pending at a time-limit cutoff.
                 completions[request_id] = (
-                    None
-                    if getattr(request, "completed_at", None) is None
-                    else float(request.completed_at)
+                    float(request.completed_at) if completed else None
                 )
 
+        completion_events = {
+            request_id: event_id
+            for request_id, event_id in self._completion_events.items()
+            if request_id in arrivals and completions.get(request_id) is not None
+        }
         return EventDAG(
             nodes=dict(self._nodes),
             edges=list(self._edges),
@@ -459,6 +584,8 @@ class EventDAGRecorder:
             metadata=metadata,
             request_arrivals=arrivals,
             request_completions=completions,
+            request_completion_events=completion_events,
+            unhandled_event_ids=sorted(self._unhandled_event_ids),
         )
 
 
@@ -575,15 +702,68 @@ def _topological_order(dag: EventDAG) -> List[int]:
     return order
 
 
+def _replay_edge_delay(
+    parent_type: str,
+    child_type: str,
+    base_delay: float,
+    kind: str,
+    overrides: DurationOverrides,
+) -> float:
+    """Return the replay delay for one edge.
+
+    Resource edges encode ordering only; duration overrides must not inject a
+    fake wait between two events that occupy the same execution scope.
+    """
+
+    if kind == "resource":
+        return float(base_delay)
+    delay = float(
+        overrides.edge_delay(parent_type, child_type, base_delay)
+    )
+    if delay < -_EVENT_TIME_EPS:
+        raise ValueError(
+            "Duration override produced a negative causal edge delay: "
+            f"{parent_type}->{child_type}, base={base_delay}, "
+            f"replay={delay}"
+        )
+    return max(0.0, delay)
+
+
 def _request_completion_times(
     dag: EventDAG,
     event_times: Mapping[int, float],
+    handled_event_ids: Optional[set[int]] = None,
 ) -> Dict[int, Optional[float]]:
     completions: Dict[int, Optional[float]] = {
         request_id: None for request_id in dag.request_arrivals
     }
+    handled = (
+        set(dag.nodes)
+        if handled_event_ids is None
+        else set(handled_event_ids)
+    )
+
+    # New recordings map each completed request to the event whose handling
+    # actually applied the output.  This covers vLLM DP-sync outputs that are
+    # popped in a later scheduling pass than the GlobalBatchEndEvent.
+    for request_id, event_id in dag.request_completion_events.items():
+        if request_id not in completions:
+            continue
+        if dag.request_completions.get(request_id) is None:
+            continue
+        if event_id not in handled or event_id not in event_times:
+            continue
+        completions[request_id] = float(event_times[event_id])
+
+    # Legacy DAGs (and requests completed before the recorder attached) fall
+    # back to the last GlobalBatchEndEvent only when no completion mapping was
+    # recorded at all.  A partially mapped DAG is treated as incomplete so the
+    # baseline check can surface the problem instead of silently guessing.
+    if dag.request_completion_events:
+        return completions
+
     for node in dag.nodes.values():
-        if node.type != "GlobalBatchEndEvent":
+        if node.id not in handled or node.type != "GlobalBatchEndEvent":
             continue
         raw_request_ids = node.details.get("request_ids")
         if not isinstance(raw_request_ids, (list, tuple)):
@@ -591,6 +771,10 @@ def _request_completion_times(
         completion_time = float(event_times[node.id])
         for raw_request_id in raw_request_ids:
             request_id = int(raw_request_id)
+            if dag.request_completions.get(request_id) is None:
+                # Incomplete requests must stay incomplete even if they passed
+                # through an intermediate GlobalBatchEndEvent.
+                continue
             current = completions.get(request_id)
             if current is None or completion_time > current:
                 completions[request_id] = completion_time
@@ -614,6 +798,7 @@ def replay_event_dag(
     overrides = overrides or DurationOverrides()
     overrides.validate()
     order = _topological_order(dag)
+    handled_ids = set(dag.nodes) - set(dag.unhandled_event_ids)
 
     incoming: Dict[int, List[EventEdge]] = {node_id: [] for node_id in dag.nodes}
     for edge in dag.edges:
@@ -630,10 +815,12 @@ def replay_event_dag(
             else:
                 new_time = max(
                     times[edge.parent]
-                    + applied_overrides.edge_delay(
+                    + _replay_edge_delay(
                         dag.nodes[edge.parent].type,
                         node.type,
                         edge.delay,
+                        edge.kind,
+                        applied_overrides,
                     )
                     for edge in edges
                 )
@@ -651,17 +838,48 @@ def replay_event_dag(
                 f"node={node_id}, saved={saved_time}, replay={replay_time}. "
                 "The DAG does not encode enough dependencies for duration replay."
             )
+        if dag.request_completion_events:
+            baseline_completions = _request_completion_times(
+                dag,
+                baseline_times,
+                handled_ids,
+            )
+            for request_id, saved_completion in dag.request_completions.items():
+                replay_completion = baseline_completions.get(request_id)
+                if saved_completion is None:
+                    if replay_completion is not None:
+                        raise ValueError(
+                            "EventDAG baseline completion mismatch: "
+                            f"request={request_id}, saved=None, "
+                            f"replay={replay_completion}"
+                        )
+                    continue
+                if (
+                    replay_completion is None
+                    or abs(
+                        float(replay_completion) - float(saved_completion)
+                    )
+                    > _EVENT_TIME_EPS
+                ):
+                    raise ValueError(
+                        "EventDAG baseline completion mismatch: "
+                        f"request={request_id}, saved={saved_completion}, "
+                        f"replay={replay_completion}. The DAG does not encode "
+                        "the event that actually completed the request."
+                    )
 
     event_times, _ = compute_times(overrides)
 
     # Event priority is (time, event id), so baseline handling order is the
     # time/id order, not the order in which child nodes happened to be created.
+    # Queued-but-unhandled events (for example after a time-limit cutoff) do not
+    # participate in the handled-event order or the simulation end time.
     original_order = sorted(
-        dag.nodes,
+        handled_ids,
         key=lambda node_id: (round(dag.nodes[node_id].time, 9), node_id),
     )
     replayed_order = sorted(
-        dag.nodes,
+        handled_ids,
         key=lambda node_id: (round(event_times[node_id], 9), node_id),
     )
     first_order_change = None
@@ -671,7 +889,7 @@ def replay_event_dag(
                 first_order_change = (original_id, replayed_id)
                 break
 
-    completions = _request_completion_times(dag, event_times)
+    completions = _request_completion_times(dag, event_times, handled_ids)
     e2e: Dict[int, Optional[float]] = {}
     for request_id, arrival in dag.request_arrivals.items():
         completion = completions.get(request_id)
@@ -683,7 +901,10 @@ def replay_event_dag(
         event_times=event_times,
         request_completions=completions,
         request_e2e=e2e,
-        simulation_end_time=max(event_times.values(), default=0.0),
+        simulation_end_time=max(
+            (event_times[node_id] for node_id in handled_ids),
+            default=0.0,
+        ),
         order_changed=first_order_change is not None,
         first_order_change=first_order_change,
         baseline_valid=True,
@@ -710,6 +931,57 @@ def record_simulation(
     return recorder.finalize(simulator)
 
 
+def _semantic_detail_value(value: Any) -> Any:
+    if isinstance(value, (list, tuple)):
+        normalized = [_semantic_detail_value(item) for item in value]
+        try:
+            return tuple(sorted(int(item) for item in normalized))
+        except (TypeError, ValueError):
+            return tuple(sorted(str(item) for item in normalized))
+    if isinstance(value, Mapping):
+        return tuple(
+            sorted(
+                (str(key), _semantic_detail_value(item))
+                for key, item in value.items()
+            )
+        )
+    return value
+
+
+_IDENTITY_DETAIL_KEYS = (
+    "target_cluster_type",
+    "source_cluster_type",
+    "cluster_type",
+    "target_execution_replica_id",
+    "source_execution_replica_id",
+    "replica_id",
+    "target_execution_replica_local_id",
+    "source_execution_replica_local_id",
+    "replica_local_id",
+    "pipeline_stage",
+    "stage_id",
+    "layer_id",
+    "afd_stage_idx",
+    "request_ids",
+    "batch_ids",
+    "batch_id",
+    "batch_global_id",
+)
+
+
+def _event_identity(node: EventNode) -> Tuple[Any, ...]:
+    """Return the durable identity fields used to confirm event alignment."""
+
+    details = node.details or {}
+    return (
+        node.type,
+        tuple(
+            (key, _semantic_detail_value(details.get(key)))
+            for key in _IDENTITY_DETAIL_KEYS
+        ),
+    )
+
+
 def compare_replay_to_reference(
     baseline: EventDAG,
     replay: ReplayResult,
@@ -718,12 +990,13 @@ def compare_replay_to_reference(
     """Compare one replay with a full-run reference DAG.
 
     The reference normally comes from a second ``record`` run whose durations
-    already include the desired change.  Request ids may differ when the two
-    runs were produced in different processes, in which case only the common
-    request ids are compared.
+    already include the desired change.  Independent processes start event and
+    request id counters from the same point; two recordings made in the same
+    process have offset ids, so only common request ids are compared.
 
     Event timestamps are compared by event id only when the two runs have the
-    same node ids and node types.  PD-AF can interleave event creation
+    same node ids, node types, and semantic identity fields (replica, lane,
+    layer, request/batch identity).  PD-AF can interleave event creation
     differently after a duration change, so ``max_event_time_error_ms`` is
     ``None`` in that case and the raw id-based value is kept under
     ``event_time_error_by_id_ms`` for debugging.  The request-completion and
@@ -767,13 +1040,43 @@ def compare_replay_to_reference(
         for node_id in common_nodes
         if baseline.nodes[node_id].type != reference.nodes[node_id].type
     )
+    event_identity_mismatch_count = sum(
+        1
+        for node_id in common_nodes
+        if _event_identity(baseline.nodes[node_id])
+        != _event_identity(reference.nodes[node_id])
+    )
     event_id_aligned = (
         not missing_in_reference
         and not extra_in_reference
         and event_type_mismatch_count == 0
+        and event_identity_mismatch_count == 0
     )
     raw_event_error_ms = abs(max_event_error[1]) * 1e3
     raw_event_error_id = max_event_error[0]
+
+    baseline_request_ids = set(baseline.request_arrivals)
+    reference_request_ids = set(reference.request_arrivals)
+    baseline_completed_request_ids = {
+        request_id
+        for request_id, completion in baseline.request_completions.items()
+        if completion is not None
+    }
+    reference_completed_request_ids = {
+        request_id
+        for request_id, completion in reference.request_completions.items()
+        if completion is not None
+    }
+    request_completion_status_mismatches = sorted(
+        (
+            baseline_completed_request_ids
+            - reference_completed_request_ids
+        )
+        | (
+            reference_completed_request_ids
+            - baseline_completed_request_ids
+        )
+    )
 
     common_requests = {
         request_id
@@ -792,7 +1095,7 @@ def compare_replay_to_reference(
     max_request_error = max(
         request_errors.items(),
         key=lambda item: abs(item[1]),
-        default=(None, 0.0),
+        default=(None, None),
     )
     reference_end = reference.metadata.get("simulation_time")
     if reference_end is None:
@@ -804,8 +1107,10 @@ def compare_replay_to_reference(
     return {
         "structure_equal": baseline.structure_equal(reference),
         "event_id_aligned": event_id_aligned,
+        "event_alignment": "event_id" if event_id_aligned else "request_level",
         "event_type_counts_equal": event_type_counts_equal,
         "event_type_mismatch_count": event_type_mismatch_count,
+        "event_identity_mismatch_count": event_identity_mismatch_count,
         "event_type_count_differences": event_type_count_differences,
         "node_count_delta": len(reference.nodes) - len(baseline.nodes),
         "edge_count_delta": len(reference.edges) - len(baseline.edges),
@@ -823,10 +1128,34 @@ def compare_replay_to_reference(
         "event_time_error_by_id_event_id": (
             None if event_id_aligned else raw_event_error_id
         ),
-        "max_request_completion_error_ms": abs(max_request_error[1]) * 1e3,
+        "max_request_completion_error_ms": (
+            None
+            if max_request_error[1] is None
+            else abs(max_request_error[1]) * 1e3
+        ),
         "max_request_completion_error_request_id": max_request_error[0],
         "common_request_count": len(common_requests),
-        "baseline_request_count": len(baseline.request_completions),
+        "common_completed_request_count": len(common_requests),
+        "baseline_request_count": len(baseline.request_arrivals),
+        "reference_request_count": len(reference.request_arrivals),
+        "baseline_completed_request_count": len(
+            baseline_completed_request_ids
+        ),
+        "reference_completed_request_count": len(
+            reference_completed_request_ids
+        ),
+        "request_ids_missing_in_reference": sorted(
+            baseline_request_ids - reference_request_ids
+        ),
+        "request_ids_extra_in_reference": sorted(
+            reference_request_ids - baseline_request_ids
+        ),
+        "request_completion_status_mismatches": (
+            request_completion_status_mismatches
+        ),
+        "request_completion_status_mismatch_count": len(
+            request_completion_status_mismatches
+        ),
         "request_completion_errors_ms": {
             str(request_id): value * 1e3
             for request_id, value in sorted(request_errors.items())
@@ -1174,7 +1503,18 @@ def _compress_cli(args: argparse.Namespace) -> int:
         min_occurrences=args.min_occurrences,
     )
     compressed.save(args.out)
-    print(json.dumps(compressed.compression_stats(), indent=2, sort_keys=True))
+    stats = compressed.summary_stats()
+    original_path = Path(args.graph)
+    compressed_output_path = Path(args.out)
+    if original_path.exists() and compressed_output_path.exists():
+        original_bytes = original_path.stat().st_size
+        compressed_bytes = compressed_output_path.stat().st_size
+        stats["original_file_bytes"] = original_bytes
+        stats["compressed_file_bytes"] = compressed_bytes
+        stats["file_compression_ratio"] = (
+            compressed_bytes / original_bytes if original_bytes else 1.0
+        )
+    print(json.dumps(stats, indent=2, sort_keys=True))
     return 0
 
 
