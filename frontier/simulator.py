@@ -220,6 +220,11 @@ class Simulator:
             enable_parallel_mode=enable_parallel,
             max_inter_cluster_queue_size=self._config.max_inter_cluster_queue_size,
         )
+        self._metric_store._effective_replica_scheduler_configs = {
+            ct: cs._effective_replica_scheduler_config
+            for ct, cs in self._global_scheduler._cluster_schedulers.items()
+            if getattr(cs, "_effective_replica_scheduler_config", None) is not None
+        }
         logger.info(
             f"Simulator: Finish basic initialization. Starting simulation with {len(self._clusters)} clusters"
         )
