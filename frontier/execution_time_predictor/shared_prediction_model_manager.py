@@ -57,6 +57,16 @@ class ExecutionTimePredictionModelManager(
     def __init__(self, cluster_configs: Dict[ClusterType, ClusterConfig], metrics_config: MetricsConfig):
         self._cluster_configs = cluster_configs
         self._metrics_config = metrics_config
+        self._sol_attainment = 1.0
+        for _cluster_config in cluster_configs.values():
+            _predictor_config = getattr(
+                _cluster_config, "execution_time_predictor_config", None
+            )
+            if _predictor_config is not None:
+                self._sol_attainment = float(
+                    getattr(_predictor_config, "sol_attainment", 1.0)
+                )
+                break
         self._cache_dir = metrics_config.cache_dir
         os.makedirs(self._cache_dir, exist_ok=True)
         self._attention_tp_warning_cache: Set[str] = set()

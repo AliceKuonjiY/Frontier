@@ -5,6 +5,9 @@ from __future__ import annotations
 import pandas as pd
 import pytest
 
+from frontier.execution_time_predictor.profiling_dataframe_loaders import (
+    ProfilingDataFrameLoaders,
+)
 from frontier.execution_time_predictor.sol_attainment import (
     apply_hpp2_sol_attainment,
     is_hpp2_sol_table,
@@ -64,3 +67,16 @@ def test_attainment_validation() -> None:
         validate_sol_attainment(0.0)
     with pytest.raises(ValueError):
         validate_sol_attainment(float("nan"))
+
+def test_manager_loader_applies_attainment(tmp_path) -> None:
+    hpp2_dir = tmp_path / "hpp2"
+    hpp2_dir.mkdir()
+    csv_path = hpp2_dir / "linear_op_kernel_only.csv"
+    pd.DataFrame({"time_stats.mlp_up_proj.median": [10.0]}).to_csv(
+        csv_path, index=False
+    )
+
+    loader = ProfilingDataFrameLoaders()
+    loader._sol_attainment = 0.5
+    scaled = loader._read_profile_csv(str(csv_path))
+    assert scaled["time_stats.mlp_up_proj.median"].iloc[0] == pytest.approx(20.0)

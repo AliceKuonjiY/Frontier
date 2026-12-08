@@ -64,9 +64,12 @@ class ProfilingDataFrameLoaders:
     def _read_profile_csv(self, file_path: str) -> pd.DataFrame:
         df = pd.read_csv(file_path)
         config = getattr(self, "_config", None)
-        attainment = validate_sol_attainment(
-            getattr(config, "sol_attainment", 1.0)
+        raw_attainment = getattr(
+            self,
+            "_sol_attainment",
+            getattr(config, "sol_attainment", 1.0),
         )
+        attainment = validate_sol_attainment(raw_attainment)
         return apply_hpp2_sol_attainment(df, file_path, attainment)
 
     def _load_linear_op_df(
