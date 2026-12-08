@@ -112,8 +112,11 @@ Frontier/outputs/runs/<YYYYmmdd_HHMMSS>_<commit>/
 
 - r=1.0 表示 HPP2 达到 SOL，时间表不变；
 - r=0.5 表示实际时间是最佳 SOL 的 2 倍；
-- 只缩放 HPP2 的 compute / CPU-overhead / all-reduce / weight-stream 时间表
-  （以及 M2N 带宽），H200 的实测 attention/linear 和 KV 传输保持不变。
+- 只缩放 HPP2 的 SOL compute / all-reduce / weight-stream 时间表（以及 M2N
+  带宽）；H200 的实测 attention/linear、KV 传输和主机 CPU launch overhead
+  保持不变。CPU overhead 不是 SOL 时间，默认不随达成率缩放；如需做
+  “全栈实践效率”敏感性，可加
+  `--random_forrest_execution_time_predictor_config_sol_attainment_scale_cpu_overhead`。
 
 矩阵为 5 个达成率（50/65/80/90/100%）× 4 个 8 卡拓扑：
 

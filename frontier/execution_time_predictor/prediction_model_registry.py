@@ -88,6 +88,7 @@ class PredictionModelRegistry:
             'mlp_down_proj_calibration_scale': config.mlp_down_proj_calibration_scale,
             'decode_phase_mlp_down_proj_calibration_scale': config.decode_phase_mlp_down_proj_calibration_scale,
             'sol_attainment': config.sol_attainment,
+            'sol_attainment_scale_cpu_overhead': config.sol_attainment_scale_cpu_overhead,
             'nccl_cpu_launch_overhead_ms': config.nccl_cpu_launch_overhead_ms,
             'nccl_cpu_skew_overhead_per_device_ms': config.nccl_cpu_skew_overhead_per_device_ms,
         }

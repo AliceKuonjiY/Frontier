@@ -47,9 +47,20 @@ def test_scale_doubles_hpp2_time_columns(frame: pd.DataFrame) -> None:
     assert scaled["time_stats.mlp_up_proj.median"].iloc[0] == pytest.approx(20.0)
     assert scaled["time_stats.mlp_up_proj.mean"].iloc[0] == pytest.approx(20.0)
     assert scaled["time_stats.mlp_up_proj.std"].iloc[0] == pytest.approx(2.0)
-    assert scaled["prepare_inputs_e2e_median"].iloc[0] == pytest.approx(4.0)
+    # Host CPU overhead is not an SOL time and stays fixed by default.
+    assert scaled["prepare_inputs_e2e_median"].iloc[0] == pytest.approx(2.0)
     assert scaled["schedule_median"].iloc[0] == 0.0
     assert scaled["tensor_parallel_degree"].iloc[0] == 16
+
+
+def test_cpu_overhead_scaling_is_opt_in(frame: pd.DataFrame) -> None:
+    scaled = apply_hpp2_sol_attainment(
+        frame.copy(),
+        "data/profiling/cpu_overhead/hpp2_16rank/Qwen3-4B/cpu_overheads_kernel_only.csv",
+        0.5,
+        include_cpu_overhead=True,
+    )
+    assert scaled["prepare_inputs_e2e_median"].iloc[0] == pytest.approx(4.0)
 
 
 def test_h200_and_m2n_tables_are_unchanged(frame: pd.DataFrame) -> None:

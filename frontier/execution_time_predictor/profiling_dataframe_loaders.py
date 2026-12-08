@@ -70,7 +70,19 @@ class ProfilingDataFrameLoaders:
             getattr(config, "sol_attainment", 1.0),
         )
         attainment = validate_sol_attainment(raw_attainment)
-        return apply_hpp2_sol_attainment(df, file_path, attainment)
+        include_cpu_overhead = bool(
+            getattr(
+                self,
+                "_sol_attainment_scale_cpu_overhead",
+                getattr(config, "sol_attainment_scale_cpu_overhead", False),
+            )
+        )
+        return apply_hpp2_sol_attainment(
+            df,
+            file_path,
+            attainment,
+            include_cpu_overhead=include_cpu_overhead,
+        )
 
     def _load_linear_op_df(
         self,

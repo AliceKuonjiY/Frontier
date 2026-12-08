@@ -318,6 +318,7 @@ class BaseTrainer(ABC):
             'attention_decode_batching_overhead_fraction': config.attention_decode_batching_overhead_fraction,
             'attention_prefill_batching_overhead_fraction': config.attention_prefill_batching_overhead_fraction,
             'sol_attainment': config.sol_attainment,
+            'sol_attainment_scale_cpu_overhead': config.sol_attainment_scale_cpu_overhead,
             'nccl_cpu_launch_overhead_ms': config.nccl_cpu_launch_overhead_ms,
             'nccl_cpu_skew_overhead_per_device_ms': config.nccl_cpu_skew_overhead_per_device_ms,
         }

@@ -2339,7 +2339,14 @@ class SklearnExecutionTimePredictor(KernelCountTraining, KernelGapPricing, BaseE
         df = pd.read_csv(file_path)
         df = df.drop_duplicates()
         df = parse_typed_operator_contract_column(df)
-        df = apply_hpp2_sol_attainment(df, file_path, attainment)
+        df = apply_hpp2_sol_attainment(
+            df,
+            file_path,
+            attainment,
+            include_cpu_overhead=bool(
+                getattr(self._config, "sol_attainment_scale_cpu_overhead", False)
+            ),
+        )
         return df
 
     def _get_profiling_metadata(

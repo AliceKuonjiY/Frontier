@@ -229,6 +229,16 @@ class BaseExecutionTimePredictorConfig(BasePolyConfig):
             )
         },
     )
+    sol_attainment_scale_cpu_overhead: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Also scale HPP2 host CPU-overhead columns by "
+                "1/sol_attainment. Disabled by default because host launch "
+                "overhead is not an SOL time."
+            )
+        },
+    )
     nccl_cpu_launch_overhead_ms: float = field(
         default=0.02,
         metadata={"help": "NCCL CPU launch overhead in ms."},

@@ -1,10 +1,11 @@
 """HPP2/SOL profiling-time attainment scaling.
 
-The HPP2 compute, CPU-overhead, all-reduce and weight-stream tables are SOL
-estimates.  An experiment can lower the practical attainment (measured time /
-SOL time) by scaling those tables before predictor training.  H200 and KV
-tables are measured and are deliberately not touched; M2N is priced by its
-analytical bandwidth in the experiment.
+The HPP2 compute, all-reduce and weight-stream tables are SOL estimates.  An
+experiment can lower the practical attainment (SOL time / measured time) by
+scaling those tables before predictor training.  H200 and KV tables are
+measured and are deliberately not touched; M2N is priced by its analytical
+bandwidth in the experiment.  Host CPU-overhead is not an SOL time, so it is
+held fixed unless the caller explicitly opts in.
 """
 
 from __future__ import annotations
@@ -31,9 +32,16 @@ def validate_sol_attainment(value: float) -> float:
 
 
 def apply_hpp2_sol_attainment(
-    df: pd.DataFrame, file_path: str, attainment: float
+    df: pd.DataFrame,
+    file_path: str,
+    attainment: float,
+    include_cpu_overhead: bool = False,
 ) -> pd.DataFrame:
-    """Multiply HPP2 SOL time columns by ``1 / attainment``."""
+    """Multiply HPP2 SOL time columns by ``1 / attainment``.
+
+    Host CPU-overhead columns are not SOL times and stay fixed by default.
+    Set ``include_cpu_overhead=True`` for a full-stack sensitivity run.
+    """
     attainment = validate_sol_attainment(attainment)
     if not is_hpp2_sol_table(file_path) or attainment == 1.0:
         return df
@@ -48,7 +56,7 @@ def apply_hpp2_sol_attainment(
             "median",
             "std",
         }
-        is_cpu_time = lower.startswith(
+        is_cpu_time = include_cpu_overhead and lower.startswith(
             (
                 "schedule_",
                 "prepare_inputs_",
