@@ -101,6 +101,34 @@ Frontier/outputs/runs/<YYYYmmdd_HHMMSS>_<commit>/
 ./run_experiments.sh --dry-run
 ```
 
+## 2.5 SOL 达成率实验
+
+`--stage sol_attainment` 用来测试 HPP2 的“理论实践达成率”：
+
+```text
+达成率 r = SOL 时间 / 实际时间
+实际时间 = SOL 时间 / r
+```
+
+- r=1.0 表示 HPP2 达到 SOL，时间表不变；
+- r=0.5 表示实际时间是最佳 SOL 的 2 倍；
+- 只缩放 HPP2 的 compute / CPU-overhead / all-reduce / weight-stream 时间表
+  （以及 M2N 带宽），H200 的实测 attention/linear 和 KV 传输保持不变。
+
+矩阵为 5 个达成率（50/65/80/90/100%）× 4 个 8 卡拓扑：
+
+```text
+p2d6_tp1, p4d4_tp1, p4d4_tp2, p2d6_tp2
+```
+
+运行：
+
+```bash
+./run_experiments.sh --stage sol_attainment --workers 3
+```
+
+结果仍写到 `sweep_results.csv`，每行带 `sol_attainment` 列。
+
 ## 3. profile / stage / suite 的区别
 
 | 名称                     | 内容                                             | 大约配置数 |

@@ -317,6 +317,7 @@ class BaseTrainer(ABC):
             # Category 3: Performance adjustment parameters
             'attention_decode_batching_overhead_fraction': config.attention_decode_batching_overhead_fraction,
             'attention_prefill_batching_overhead_fraction': config.attention_prefill_batching_overhead_fraction,
+            'sol_attainment': config.sol_attainment,
             'nccl_cpu_launch_overhead_ms': config.nccl_cpu_launch_overhead_ms,
             'nccl_cpu_skew_overhead_per_device_ms': config.nccl_cpu_skew_overhead_per_device_ms,
         }

@@ -219,6 +219,16 @@ class BaseExecutionTimePredictorConfig(BasePolyConfig):
             )
         },
     )
+    sol_attainment: float = field(
+        default=1.0,
+        metadata={
+            "help": (
+                "HPP2/SOL practical attainment in (0, 1]. HPP2 profiling "
+                "times are divided by this value before model training; "
+                "1.0 keeps the SOL table unchanged."
+            )
+        },
+    )
     nccl_cpu_launch_overhead_ms: float = field(
         default=0.02,
         metadata={"help": "NCCL CPU launch overhead in ms."},

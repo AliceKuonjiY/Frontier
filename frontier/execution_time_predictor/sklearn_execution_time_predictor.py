@@ -84,6 +84,10 @@ from frontier.execution_time_predictor.measurement_input_paths import (
     uses_two_stream_eager_pricing,
 )
 from frontier.execution_time_predictor.cache_io import atomic_pickle_dump
+from frontier.execution_time_predictor.sol_attainment import (
+    apply_hpp2_sol_attainment,
+    validate_sol_attainment,
+)
 from frontier.execution_time_predictor.kernel_gap import (
     KernelCountTraining,
     KernelGapPricing,
@@ -2329,9 +2333,13 @@ class SklearnExecutionTimePredictor(KernelCountTraining, KernelGapPricing, BaseE
         return 0.0
 
     def _read_input_file(self, file_path: str) -> pd.DataFrame:
+        attainment = validate_sol_attainment(
+            getattr(self._config, "sol_attainment", 1.0)
+        )
         df = pd.read_csv(file_path)
         df = df.drop_duplicates()
         df = parse_typed_operator_contract_column(df)
+        df = apply_hpp2_sol_attainment(df, file_path, attainment)
         return df
 
     def _get_profiling_metadata(

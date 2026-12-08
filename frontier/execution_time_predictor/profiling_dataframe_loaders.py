@@ -43,6 +43,10 @@ from frontier.profiling.cpu_overhead.validation import (
     apply_cpu_overhead_schema_v2_defaults,
     validate_cpu_overhead_dataframe,
 )
+from frontier.execution_time_predictor.sol_attainment import (
+    apply_hpp2_sol_attainment,
+    validate_sol_attainment,
+)
 from frontier.types import ClusterType
 from typing import Any, Dict, List, Optional, cast
 
@@ -56,6 +60,14 @@ class MissingLinearOpSamples(ValueError):
 
 class ProfilingDataFrameLoaders:
     """Profiling CSV loading, validation and derived features."""
+
+    def _read_profile_csv(self, file_path: str) -> pd.DataFrame:
+        df = pd.read_csv(file_path)
+        config = getattr(self, "_config", None)
+        attainment = validate_sol_attainment(
+            getattr(config, "sol_attainment", 1.0)
+        )
+        return apply_hpp2_sol_attainment(df, file_path, attainment)
 
     def _load_linear_op_df(
         self,
@@ -103,7 +115,7 @@ class ProfilingDataFrameLoaders:
                 f"Suggested command: bash frontier/profiling/example/test_profiling_linear_op.sh"
             )
 
-        df = pd.read_csv(file_path)
+        df = self._read_profile_csv(file_path)
         logger.info(f"Original linear ops data: {len(df)} rows, {len(df.columns)} columns")
         expected_profile = (
             layer_contract.profile_id
@@ -349,7 +361,7 @@ class ProfilingDataFrameLoaders:
                 f"Suggested command: bash frontier/profiling/example/test_profiling_attention.sh"
             )
 
-        df = pd.read_csv(file_path)
+        df = self._read_profile_csv(file_path)
         df = df.drop_duplicates()
         logger.info(f"Original attention data: {len(df)} rows, {len(df.columns)} columns")
 
@@ -468,7 +480,7 @@ class ProfilingDataFrameLoaders:
                 f"Suggested command: bash frontier/profiling/example/test_profiling_communication.sh"
             )
 
-        df = pd.read_csv(file_path)
+        df = self._read_profile_csv(file_path)
         logger.info(f"Original all_reduce data: {len(df)} rows")
 
         # Show filtering conditions
@@ -532,7 +544,7 @@ class ProfilingDataFrameLoaders:
         else:
             devices_per_node = 2
 
-        df = pd.read_csv(file_path)
+        df = self._read_profile_csv(file_path)
         logger.info(f"Original send_recv data: {len(df)} rows")
         logger.info(f"Filtering conditions: collective='send_recv', devices_per_node={devices_per_node}")
 
@@ -566,7 +578,7 @@ class ProfilingDataFrameLoaders:
             )
             return pd.DataFrame()
 
-        df = pd.read_csv(file_path)
+        df = self._read_profile_csv(file_path)
         if df.empty:
             logger.warning(
                 "CPU overhead input file is empty: %s. "
@@ -708,7 +720,7 @@ class ProfilingDataFrameLoaders:
                 f"Suggested command: bash frontier/profiling/example/test_profiling_moe.sh"
             )
 
-        df = pd.read_csv(file_path)
+        df = self._read_profile_csv(file_path)
         logger.info(f"Original MoE data: {len(df)} rows, {len(df.columns)} columns")
         expected_profile = (
             layer_contract.profile_id

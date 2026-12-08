@@ -180,6 +180,7 @@ class Experiment:
     comm_label: str = "HostBounce_IB144G"
     cc_latency_us: float = 0.0
     cc_allreduce_scale: float = 1.0
+    sol_attainment: float = 1.0
     cc_intra_node_bandwidth_gbps: float = 2128.0
     cc_network_bandwidth_gbps: float = 144.0
     cc_model: str = "ring"
@@ -274,6 +275,24 @@ MEMORY_SPECS: list[tuple[str, int, str]] = [
     ("mem_stream3_p4d4_tp2", 3, "多流一层，比较 FFN residence"),
 ]
 
+# SOL attainment: practical HPP2 time / SOL time.  The simulator divides the
+# HPP2 compute, CPU-overhead, all-reduce and weight-stream tables by this
+# value; M2N bandwidth is scaled in the same direction.  H200 and KV tables
+# are measured and stay fixed.
+SOL_ATTAINMENT_FACTORS = (
+    ("sol050", 0.50),
+    ("sol065", 0.65),
+    ("sol080", 0.80),
+    ("sol090", 0.90),
+    ("sol100", 1.00),
+)
+SOL_ATTAINMENT_TOPOLOGIES = (
+    ("p2d6_tp1", (2, 1), (6, 1)),
+    ("p4d4_tp1", (4, 1), (4, 1)),
+    ("p4d4_tp2", (2, 2), (2, 2)),
+    ("p2d6_tp2", (1, 2), (3, 2)),
+)
+
 # Eight fixed 8-card regression cases; all use the default communication
 # profile so before/after publishes have one consistent bandwidth signature.
 CALIBRATION8_NAMES = {
@@ -361,7 +380,27 @@ def build_all_configs() -> list[Experiment]:
             note=note,
         )
 
-    # 5) Long Poisson run for final confidence intervals; explicit stage only.
+    # 5) SOL attainment sweep: HPP2 practical-vs-SOL time ratio.
+    for factor_name, attainment in SOL_ATTAINMENT_FACTORS:
+        for topo_name, prefill, decode in SOL_ATTAINMENT_TOPOLOGIES:
+            _add(
+                cfgs,
+                f"{factor_name}_{topo_name}",
+                "sol_attainment",
+                prefill,
+                decode,
+                sol_attainment=attainment,
+                m2n_bw_gbps=144.0 * attainment,
+                comm_label=f"HostBounce_IB{144.0 * attainment:.0f}G",
+                cc_allreduce_scale=1.0 / attainment,
+                tier="full",
+                note=(
+                    f"HPP2 SOL attainment {attainment:.0%}; "
+                    f"practical time = SOL / {attainment:.2f}"
+                ),
+            )
+
+    # 6) Long Poisson run for final confidence intervals; explicit stage only.
     for seed in (1, 2, 3):
         _add(
             cfgs,
@@ -526,6 +565,8 @@ def build_command(
         str(exp.cc_latency_us),
         "--cluster_config_decode_ffn_cc_backend_config_all_reduce_time_scale",
         str(exp.cc_allreduce_scale),
+        "--random_forrest_execution_time_predictor_config_sol_attainment",
+        str(exp.sol_attainment),
         # Model / routing
         "--replica_config_model_name",
         "Qwen3-4B",
