@@ -118,7 +118,7 @@ Frontier/outputs/runs/<YYYYmmdd_HHMMSS>_<commit>/
   “全栈实践效率”敏感性，可加
   `--random_forrest_execution_time_predictor_config_sol_attainment_scale_cpu_overhead`。
 
-矩阵为 5 个达成率（50/65/80/90/100%）× 4 个 8 卡拓扑：
+矩阵为 5 个达成率（30/50/70/85/100%）× 4 个 8 卡拓扑：
 
 ```text
 p2d6_tp1, p4d4_tp1, p4d4_tp2, p2d6_tp2

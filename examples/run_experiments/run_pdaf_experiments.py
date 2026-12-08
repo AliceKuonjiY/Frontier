@@ -280,10 +280,10 @@ MEMORY_SPECS: list[tuple[str, int, str]] = [
 # value; M2N bandwidth is scaled in the same direction.  H200 and KV tables
 # are measured and stay fixed.
 SOL_ATTAINMENT_FACTORS = (
+    ("sol030", 0.30),
     ("sol050", 0.50),
-    ("sol065", 0.65),
-    ("sol080", 0.80),
-    ("sol090", 0.90),
+    ("sol070", 0.70),
+    ("sol085", 0.85),
     ("sol100", 1.00),
 )
 SOL_ATTAINMENT_TOPOLOGIES = (
