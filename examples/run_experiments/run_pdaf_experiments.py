@@ -40,9 +40,11 @@
 
 注意
 ====
-- 所有配置固定为 **8 张 H200（P+D 合计）+ 8 张 HPP2（1 个 FFN
-  replica，TP16 ranks）**，不再扫描 12/16/24/32 卡拓扑。
-- 所有请求固定为 **Poisson QPS 250、128 请求**；长跑阶段用 400 请求 × 3 种子。
+- 默认 PD-AF 实验矩阵固定为 **8 张 H200（P+D 合计）+ 8 张 HPP2（1 个 FFN
+  replica，TP16 ranks）**；`--stage h200_colocated` 额外提供 8/16 卡纯 H200
+  co-location 端到端基线（零 CE/KO 混用）。
+- 默认短跑固定为 **Poisson QPS 250、128 请求**；`poisson_long` 为 400 请求 × 3 种子；
+  `--stage online_capacity` 为 2000 请求 × 5 种子（可用 `--capacity-requests` 覆盖）。
 - AF2/AF4 目前仍受 issue #6 影响：attention 按微批串行执行，overlap
   收益远小于拆分成本。默认推荐 AF1，AF 只作为 full profile 的对照点。
 - M2N 默认使用 HostBounce 分段口径：``p2p_protocol=host_bounce``，
@@ -93,6 +95,21 @@ from pathlib import Path
 from typing import Any, Iterable
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from capacity_analysis import (
+    SteadyStateWindowConfig,
+    aggregate_multiseed_capacity,
+    analyze_steady_state_requests,
+    atomic_save_csv,
+    export_online_capacity_csv,
+    fmt_num as _fmt,
+    md_table as _table,
+    render_colocated_and_capacity_sections,
+    to_float as _to_float,
+)
+
 # examples/run_experiments -> examples -> Frontier
 REPO_ROOT = HERE.parents[1]
 RUNS_ROOT = REPO_ROOT / "outputs" / "runs"
@@ -150,6 +167,10 @@ REQUIRED_DATA = [
 # Fixed request policy for the redesigned 8-card matrix.
 POISSON_QPS = 250.0
 POISSON_REQUESTS = 128
+CAPACITY_REQUESTS = 2000
+CAPACITY_SEEDS: tuple[int, ...] = (1, 2, 3, 4, 5)
+DEFAULT_VLLM_V1_MAX_TOKENS = 16384
+SCHEDULER_DEFAULT_MAX_TOKENS = {"vllm_v1": 16384, "sglang": 16384, "vllm": 4096, "lightllm": 4096}
 
 
 @dataclass(frozen=True)
@@ -185,25 +206,32 @@ class Experiment:
     cc_model: str = "ring"
     tier: str = "core"
     note: str = ""
+    sys_arch: str = "pd-af-disaggregation"
+    replica_scheduler_type: str = ""
+    batch_size_cap: int = 0
+    decode_cuda_graph_mode: str = "none"
+    capacity_group: str = ""
 
     @property
     def h200_prefill_cards(self) -> int:
-        return self.p_rep * self.p_tp
+        return 0 if self.sys_arch == "co-location" else self.p_rep * self.p_tp
 
     @property
     def h200_decode_cards(self) -> int:
-        return self.d_rep * self.d_tp * self.attn_pp
+        return 0 if self.sys_arch == "co-location" else self.d_rep * self.d_tp * self.attn_pp
 
     @property
     def h200_total_cards(self) -> int:
-        return self.h200_prefill_cards + self.h200_decode_cards
+        return self.p_rep * self.p_tp if self.sys_arch == "co-location" else self.h200_prefill_cards + self.h200_decode_cards
 
     @property
     def hpp2_total_cards(self) -> int:
-        return self.f_rep * (self.f_tp // 2)
+        return 0 if self.sys_arch == "co-location" else self.f_rep * (self.f_tp // 2)
 
     @property
     def p_card_ratio(self) -> float:
+        if self.sys_arch == "co-location":
+            return 0.0
         return self.h200_prefill_cards / self.h200_total_cards if self.h200_total_cards else 0.0
 
 
@@ -288,7 +316,42 @@ CALIBRATION8_NAMES = {
 }
 
 
-def build_all_configs() -> list[Experiment]:
+H200_COLOCATED_SPECS: list[tuple[str, int, int, int, str]] = [
+    ("h200_coloc_8x_tp1", 8, 1, 128, "纯 H200 8 卡 co-location，8×TP1"),
+    ("h200_coloc_4x_tp2", 4, 2, 128, "纯 H200 8 卡 co-location，4×TP2 基准"),
+    ("h200_coloc_2x_tp4", 2, 4, 128, "纯 H200 8 卡 co-location，2×TP4"),
+    ("h200_coloc_1x_tp8", 1, 8, 128, "纯 H200 8 卡 co-location，1×TP8"),
+    ("h200_coloc_4x_tp2_bs8", 4, 2, 8, "纯 H200 8 卡 4×TP2，batch_cap=8"),
+    ("h200_coloc_4x_tp2_bs16", 4, 2, 16, "纯 H200 8 卡 4×TP2，batch_cap=16"),
+    ("h200_coloc_4x_tp2_bs32", 4, 2, 32, "纯 H200 8 卡 4×TP2，batch_cap=32"),
+    ("h200_coloc_16card_8x_tp2", 8, 2, 128, "纯 H200 16 卡对照，8×TP2"),
+    ("h200_coloc_16card_2x_tp8", 2, 8, 128, "纯 H200 16 卡对照，2×TP8"),
+]
+
+ONLINE_CAPACITY_PDAF_SPECS: list[tuple[str, tuple[int, int], tuple[int, int], str]] = [
+    ("p4d4_tp2", (2, 2), (2, 2), "4P:4D TP2 多种子稳态容量"),
+    ("p4d4_tp1", (4, 1), (4, 1), "4P:4D TP1 多种子稳态容量"),
+    ("p2d6_tp1", (2, 1), (6, 1), "2P:6D TP1 多种子稳态容量"),
+]
+
+
+def _add_colocated(
+    cfgs: list[Experiment], name: str, stage: str, rep: int, tp: int, *, batch_cap: int = 128, **kwargs: Any
+) -> None:
+    sched = kwargs.pop("replica_scheduler_type", "vllm")
+    cfgs.append(
+        Experiment(
+            name=name, stage=stage, p_rep=rep, p_tp=tp, d_rep=0, d_tp=0, f_rep=0, f_tp=0,
+            d_batch=batch_cap, weight_stream_layers=0, m2n_bw_gbps=0.0, m2n_protocol="none",
+            skip_cpu_overhead=True, comm_label="H200_NVLink_2984G",
+            cc_intra_node_bandwidth_gbps=2984.0, cc_network_bandwidth_gbps=292.8,
+            sys_arch="co-location", replica_scheduler_type=sched,
+            batch_size_cap=batch_cap, decode_cuda_graph_mode="none", **kwargs,
+        )
+    )
+
+
+def build_all_configs(capacity_requests: int = CAPACITY_REQUESTS) -> list[Experiment]:
     cfgs: list[Experiment] = []
 
     # 1) H200 parallelism: P/D split, TP vs DP replicas.
@@ -361,7 +424,11 @@ def build_all_configs() -> list[Experiment]:
             note=note,
         )
 
-    # 5) Long Poisson run for final confidence intervals; explicit stage only.
+    # 5) Pure H200 co-location end-to-end baselines (explicit --stage h200_colocated).
+    for name, rep, tp, batch_cap, note in H200_COLOCATED_SPECS:
+        _add_colocated(cfgs, name, "h200_colocated", rep, tp, batch_cap=batch_cap, tier="baseline", note=note)
+
+    # 6) Long Poisson run for quick 3-seed check; explicit stage only.
     for seed in (1, 2, 3):
         _add(
             cfgs,
@@ -373,6 +440,20 @@ def build_all_configs() -> list[Experiment]:
             seed=seed,
             tier="long",
             note="400 请求 × 3 种子；仅 --stage poisson_long 或显式 --name",
+        )
+
+    # 7) Multi-seed steady-state online capacity (>=5 seeds x >=2000 req; opt-in).
+    for group_name, prefill, decode, note in ONLINE_CAPACITY_PDAF_SPECS:
+        for seed in CAPACITY_SEEDS:
+            _add(
+                cfgs, f"cap_{group_name}_qps250_seed{seed}", "online_capacity", prefill, decode,
+                num_req=capacity_requests, seed=seed, tier="capacity", note=note, capacity_group=group_name,
+            )
+    for seed in CAPACITY_SEEDS:
+        _add_colocated(
+            cfgs, f"cap_h200_coloc_4x_tp2_qps250_seed{seed}", "online_capacity", 4, 2,
+            batch_cap=128, num_req=capacity_requests, seed=seed, tier="capacity",
+            note="纯 H200 4×TP2 多种子稳态容量", capacity_group="h200_coloc_4x_tp2",
         )
 
     return cfgs
@@ -398,12 +479,82 @@ SMOKE_NAMES = {
 # ---------------------------------------------------------------------------
 
 
+def _append_arrival_and_cpu_flags(cmd: list[str], exp: Experiment) -> list[str]:
+    if exp.arrival_pattern == "burst":
+        cmd.extend(["--interval_generator_config_type", "static", "--static_request_interval_generator_config_seed", str(exp.seed)])
+    elif exp.arrival_pattern == "poisson":
+        cmd.extend([
+            "--interval_generator_config_type", "poisson",
+            "--poisson_request_interval_generator_config_qps", str(exp.qps),
+            "--poisson_request_interval_generator_config_seed", str(exp.seed),
+            "--offline_use_generated_request_arrivals",
+        ])
+    else:
+        raise ValueError(f"unknown arrival_pattern={exp.arrival_pattern!r}")
+    if exp.skip_cpu_overhead:
+        cmd.append("--random_forrest_execution_time_predictor_config_skip_cpu_overhead_modeling")
+    else:
+        cmd.append("--no-random_forrest_execution_time_predictor_config_skip_cpu_overhead_modeling")
+        if exp.sys_arch == "pd-af-disaggregation" and exp.weight_stream_layers in (1, 2, 3):
+            cmd.extend([
+                "--random_forrest_execution_time_predictor_config_cpu_overhead_kernel_only_input_file",
+                f"./data/profiling/cpu_overhead/{{NETWORK_DEVICE}}/{{MODEL}}/cpu_overheads_kernel_only_stream{exp.weight_stream_layers}.csv",
+            ])
+    return cmd
+
+
+def _build_colocated_command(
+    exp: Experiment,
+    metrics_output_dir: Path | None,
+    training_threads: int,
+    cache_dir: Path | None,
+) -> list[str]:
+    sched = (exp.replica_scheduler_type or "vllm").lower()
+    cap = exp.batch_size_cap if exp.batch_size_cap > 0 else 128
+    cmd = [
+        sys.executable, "-m", "frontier.main", "--simulation_mode", "offline", "--sys_arch", "co-location",
+        "--cluster_config_num_replicas", str(exp.p_rep), "--replica_config_num_pipeline_stages", "1",
+        "--replica_config_attn_tensor_parallel_size", str(exp.p_tp), "--replica_config_moe_tensor_parallel_size", str(exp.p_tp),
+        "--replica_config_moe_expert_parallel_size", "1", "--replica_config_total_expert_num", "1", "--replica_config_router_topk", "1",
+        "--replica_config_device", "h200", "--replica_config_network_device", "h200_dgx", "--replica_config_memory_margin_fraction", "0.2",
+        "--decode_cuda_graph_mode", exp.decode_cuda_graph_mode, "--replica_scheduler_config_type", sched,
+        f"--{sched}_scheduler_config_max_tokens_in_batch", str(exp.max_tokens_in_batch),
+        f"--{sched}_scheduler_config_batch_size_cap", str(cap), f"--{sched}_scheduler_config_block_size", "16",
+        "--cc_backend_config_type", "analytical",
+        "--analytical_cc_backend_config_intra_node_bandwidth_gbps", str(exp.cc_intra_node_bandwidth_gbps),
+        "--analytical_cc_backend_config_network_bandwidth_gbps", str(exp.cc_network_bandwidth_gbps),
+        "--analytical_cc_backend_config_network_latency_us", str(exp.cc_latency_us),
+        "--analytical_cc_backend_config_all_reduce_time_scale", str(exp.cc_allreduce_scale),
+        "--replica_config_model_name", "Qwen3-4B", "--replica_config_moe_routing_distribution_type", "balanced", "--replica_config_moe_routing_seed", "42",
+        "--request_generator_config_type", "synthetic", "--synthetic_request_generator_config_num_requests", str(exp.num_req),
+        "--synthetic_request_generator_config_seed", str(exp.seed), "--length_generator_config_type", "fixed",
+        "--fixed_request_length_generator_config_prefill_tokens", str(exp.prefill_tokens),
+        "--fixed_request_length_generator_config_decode_tokens", str(exp.decode_tokens),
+        "--fixed_request_length_generator_config_seed", str(exp.seed),
+        "--random_forrest_execution_time_predictor_config_k_fold_cv_splits", "3",
+        "--random_forrest_execution_time_predictor_config_num_training_job_threads", str(training_threads),
+        "--metrics_config_output_dir", str(metrics_output_dir or OUT_ROOT),
+        "--metrics_config_cache_dir", str(cache_dir or (OUT_ROOT.parent / "predictor_cache")),
+        "--metrics_config_run_id", exp.name, "--metrics_config_write_metrics", "--metrics_config_store_request_metrics",
+        "--metrics_config_store_batch_metrics", "--metrics_config_store_token_completion_metrics",
+        "--metrics_config_store_utilization_metrics", "--no-metrics_config_store_plots",
+        "--no-metrics_config_enable_chrome_trace", "--no-metrics_config_write_json_trace", "--log_level", "warning",
+    ]
+    if sched == "vllm_v1":
+        cmd.extend(["--vllm_v1_scheduler_config_long_prefill_token_threshold", "64", "--vllm_v1_scheduler_config_enable_chunked_prefill"])
+    elif sched == "sglang":
+        cmd.append("--no-sglang_scheduler_config_enable_chunked_prefill")
+    return _append_arrival_and_cpu_flags(cmd, exp)
+
+
 def build_command(
     exp: Experiment,
     metrics_output_dir: Path | None = None,
     training_threads: int = DEFAULT_TRAINING_THREADS,
     cache_dir: Path | None = None,
 ) -> list[str]:
+    if exp.sys_arch == "co-location":
+        return _build_colocated_command(exp, metrics_output_dir, training_threads, cache_dir)
     cmd = [
         sys.executable,
         "-m",
@@ -533,16 +684,6 @@ def build_command(
         "balanced",
         "--replica_config_moe_routing_seed",
         "42",
-        # Scheduler batch
-        "--vllm_v1_scheduler_config_max_tokens_in_batch",
-        str(exp.max_tokens_in_batch),
-        "--vllm_v1_scheduler_config_long_prefill_token_threshold",
-        "64",
-        "--vllm_v1_scheduler_config_block_size",
-        "16",
-        "--vllm_v1_scheduler_config_num_blocks",
-        "4096",
-        "--vllm_v1_scheduler_config_enable_chunked_prefill",
         # Workload
         "--request_generator_config_type",
         "synthetic",
@@ -581,43 +722,7 @@ def build_command(
         "warning",
     ]
 
-    if exp.arrival_pattern == "burst":
-        cmd.extend(
-            [
-                "--interval_generator_config_type",
-                "static",
-                "--static_request_interval_generator_config_seed",
-                str(exp.seed),
-            ]
-        )
-    elif exp.arrival_pattern == "poisson":
-        cmd.extend(
-            [
-                "--interval_generator_config_type",
-                "poisson",
-                "--poisson_request_interval_generator_config_qps",
-                str(exp.qps),
-                "--poisson_request_interval_generator_config_seed",
-                str(exp.seed),
-                "--offline_use_generated_request_arrivals",
-            ]
-        )
-    else:
-        raise ValueError(f"unknown arrival_pattern={exp.arrival_pattern!r}")
-
-    if exp.skip_cpu_overhead:
-        cmd.append("--random_forrest_execution_time_predictor_config_skip_cpu_overhead_modeling")
-    else:
-        cmd.append("--no-random_forrest_execution_time_predictor_config_skip_cpu_overhead_modeling")
-        if exp.weight_stream_layers in (1, 2, 3):
-            cmd.extend(
-                [
-                    "--random_forrest_execution_time_predictor_config_cpu_overhead_kernel_only_input_file",
-                    f"./data/profiling/cpu_overhead/{{NETWORK_DEVICE}}/{{MODEL}}/cpu_overheads_kernel_only_stream{exp.weight_stream_layers}.csv",
-                ]
-            )
-
-    return cmd
+    return _append_arrival_and_cpu_flags(cmd, exp)
 
 
 def _deep_get(obj: Any, path: str, default: Any = None) -> Any:
@@ -633,9 +738,55 @@ class IncompleteRunError(RuntimeError):
     """The simulator exited successfully but did not finish every request."""
 
 
+def _resolve_effective_max_tokens(
+    system: dict[str, Any], run_config: dict[str, Any] | None, exp: Experiment
+) -> tuple[float, float, float]:
+    def _pos_int(v: Any) -> int | None:
+        return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) and v > 0 else None
+
+    eff = system.get("effective_replica_scheduler_configs") or _deep_get(
+        system, "system_architecture_info.effective_replica_scheduler_configs"
+    )
+
+    def _from_eff(names: tuple[str, ...]) -> int | None:
+        if isinstance(eff, dict):
+            for n in names:
+                e = eff.get(n) or eff.get(n.lower())
+                if isinstance(e, dict) and _pos_int(e.get("max_tokens_in_batch")) is not None:
+                    return _pos_int(e.get("max_tokens_in_batch"))
+        return None
+
+    base_sched = _deep_get(run_config, "cluster_config.replica_scheduler_config") if isinstance(run_config, dict) else None
+    base_max = _pos_int(base_sched.get("max_tokens_in_batch")) if isinstance(base_sched, dict) else None
+    fallback = _pos_int(exp.max_tokens_in_batch) or DEFAULT_VLLM_V1_MAX_TOKENS
+    nan = float("nan")
+
+    if exp.sys_arch == "co-location":
+        mono = _from_eff(("MONOLITHIC", "COLOCATED")) or base_max or fallback
+        return nan, nan, mono
+
+    def _role(prefix: str, names: tuple[str, ...]) -> int:
+        val = _from_eff(names)
+        if val is not None:
+            return val
+        if isinstance(run_config, dict):
+            ov = _pos_int(_deep_get(run_config, f"cluster_config.{prefix}_replica_scheduler_config_max_tokens_in_batch"))
+            if ov is not None:
+                return ov
+            rtype = str(_deep_get(run_config, f"cluster_config.{prefix}_replica_scheduler_config_type") or "").lower()
+            if base_max is not None and (not rtype or rtype in SCHEDULER_DEFAULT_MAX_TOKENS):
+                return base_max
+            if rtype in SCHEDULER_DEFAULT_MAX_TOKENS:
+                return SCHEDULER_DEFAULT_MAX_TOKENS[rtype]
+        return fallback
+
+    return _role("prefill", ("PREFILL",)), _role("decode_attn", ("DECODE_ATTN",)), nan
+
+
 def extract_metrics(
     exp: Experiment,
     metrics_root: Path | None = None,
+    window_config: SteadyStateWindowConfig | None = None,
 ) -> dict[str, Any] | None:
     base = (metrics_root or METRICS_ROOT) / exp.name
     sys_path = base / "system_metrics.json"
@@ -726,9 +877,17 @@ def extract_metrics(
     )
     ttft_mean_ms = stat(ttft, "mean")
     prefill_request_mean = mean_col("prefill_e2e_time")
-    # request_metrics.csv stores simulation time in milliseconds in this
-    # codebase.  Keep a same-quantity guard: if a legacy/partial metrics file
-    # stores seconds, prefill_e2e_time is ~1000x smaller than TTFT.
+    # Frontier defines both prefill_e2e_time and ttft as prefill_completed_at - arrived_at.
+    if (
+        (not math.isfinite(prefill_request_mean) or prefill_request_mean <= 0)
+        and exp.prefill_tokens > 0
+        and math.isfinite(ttft_mean_ms)
+        and ttft_mean_ms > 0
+    ):
+        req_ttft = mean_col("ttft")
+        if math.isfinite(req_ttft) and req_ttft > 0:
+            prefill_request_mean = req_ttft
+
     request_time_scale = 1.0
     if (
         math.isfinite(prefill_request_mean)
@@ -738,48 +897,62 @@ def extract_metrics(
         and prefill_request_mean < ttft_mean_ms / 100.0
     ):
         request_time_scale = 1000.0
+    prefill_e2e_mean_ms = prefill_request_mean * request_time_scale
+    if (
+        exp.prefill_tokens > 0
+        and math.isfinite(ttft_mean_ms)
+        and ttft_mean_ms > 0
+        and (not math.isfinite(prefill_e2e_mean_ms) or prefill_e2e_mean_ms <= 0)
+    ):
+        raise IncompleteRunError(
+            f"prefill_e2e_mean_ms resolved to {prefill_e2e_mean_ms!r} while ttft_mean_ms={ttft_mean_ms:.3f}ms"
+        )
 
     m2n = system.get("m2n_transfer_statistics", {})
     kv = system.get("kv_cache_transfer_statistics", {})
     af = system.get("af_pipeline_overlap_statistics", {})
 
-    # 当前 PD-AF 输出没有 cluster_utilization 字段，缺测写 NaN，不写假 0。
-    util = system.get("cluster_utilization", system.get("utilization_metrics", {}))
-    prefill_util = float("nan")
-    decode_attn_util = float("nan")
-    decode_ffn_util = float("nan")
+    # 缺测写 NaN（CSV 中为 NA），绝不写假 0；兼容 avg_memory_usage_percent 与 MONOLITHIC。
+    util = system.get("cluster_utilization") or system.get("utilization_metrics")
+    prefill_util = decode_attn_util = decode_ffn_util = colocated_util = float("nan")
     if isinstance(util, dict):
         for key, value in util.items():
-            key_l = key.lower()
-            val = value.get("mean", value) if isinstance(value, dict) else value
-            if not isinstance(val, (int, float)):
+            key_l = str(key).lower()
+            if isinstance(value, dict):
+                raw = value.get("mean", value.get("utilization"))
+                if raw is None and "avg_memory_usage_percent" in value:
+                    pct = value.get("avg_memory_usage_percent")
+                    raw = (float(pct) / 100.0) if isinstance(pct, (int, float)) and not isinstance(pct, bool) else None
+            else:
+                raw = value
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
                 continue
             if "prefill" in key_l:
-                prefill_util = float(val)
+                prefill_util = float(raw)
             elif "attn" in key_l:
-                decode_attn_util = float(val)
+                decode_attn_util = float(raw)
             elif "ffn" in key_l:
-                decode_ffn_util = float(val)
+                decode_ffn_util = float(raw)
+            elif "monolithic" in key_l or "coloc" in key_l:
+                colocated_util = float(raw)
 
     config_path = base / "config.json"
-    effective_prefill_max = float("nan")
-    effective_decode_attn_max = float("nan")
-    if config_path.exists():
-        with config_path.open(encoding="utf-8") as f:
-            run_config = json.load(f)
-        effective_prefill_max = _deep_get(
-            run_config, "cluster_config.prefill_replica_scheduler_config_max_tokens_in_batch", float("nan")
-        )
-        effective_decode_attn_max = _deep_get(
-            run_config,
-            "cluster_config.decode_attn_replica_scheduler_config_max_tokens_in_batch",
-            float("nan"),
-        )
+    run_config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else None
+    effective_prefill_max, effective_decode_attn_max, effective_colocated_max = _resolve_effective_max_tokens(
+        system, run_config, exp
+    )
 
     makespan_ms = numeric(tp.get("total_duration_ms"), "throughput_metrics.total_duration_ms")
     out_tps = numeric(
         tp.get("decode_tokens_per_second"),
         "throughput_metrics.decode_tokens_per_second",
+    )
+    steady = analyze_steady_state_requests(
+        requests,
+        offered_qps=float(exp.qps) if exp.arrival_pattern == "poisson" else float("nan"),
+        window_config=window_config,
+        total_duration_ms=makespan_ms,
+        request_time_scale=request_time_scale,
     )
     row = asdict(exp)
     row.update(
@@ -791,6 +964,7 @@ def extract_metrics(
             "p_card_ratio": round(exp.p_card_ratio, 4),
             "effective_prefill_max_tokens": effective_prefill_max,
             "effective_decode_attn_max_tokens": effective_decode_attn_max,
+            "effective_colocated_max_tokens": effective_colocated_max,
             "ttft_mean_ms": ttft_mean_ms,
             "ttft_p50_ms": stat(ttft, "p50"),
             "ttft_p90_ms": stat(ttft, "p90"),
@@ -809,7 +983,7 @@ def extract_metrics(
             "total_duration_ms": makespan_ms,
             "decode_attn_e2e_mean_ms": mean_col("cluster_decode_attn_e2e_time") * request_time_scale,
             "decode_ffn_e2e_mean_ms": mean_col("cluster_decode_ffn_e2e_time") * request_time_scale,
-            "prefill_e2e_mean_ms": prefill_request_mean * request_time_scale,
+            "prefill_e2e_mean_ms": prefill_e2e_mean_ms,
             "ttft_kv_transfer_mean_ms": mean_col("ttft_kv_transfer") * request_time_scale,
             "tpot_transfer_mean_ms": mean_col("tpot_transfer") * request_time_scale,
             "request_time_scale": request_time_scale,
@@ -821,6 +995,7 @@ def extract_metrics(
             "prefill_util": prefill_util,
             "decode_attn_util": decode_attn_util,
             "decode_ffn_util": decode_ffn_util,
+            "colocated_util": colocated_util,
             "total_requests": total_requests,
             "completed_requests": completed_requests,
             "preemption_events": int(preempt.get("total_preemption_events", 0)),
@@ -829,6 +1004,7 @@ def extract_metrics(
             "af_m2n_active_ms": float(af.get("m2n_active_time_ms", 0.0)),
             "af_overlap_savings_ms": float(af.get("pipeline_overlap_savings_ms", 0.0)),
             "af_ffn_hidden_ratio": float(af.get("ffn_hidden_ratio", 0.0)),
+            **steady,
         }
     )
     return row
@@ -1019,6 +1195,53 @@ def publish_metrics(src: Path, dst: Path) -> None:
         shutil.rmtree(backup, ignore_errors=True)
 
 
+def row_matches_experiment(
+    row: dict[str, Any], exp: Experiment, expected_config_fp: str | None = None
+) -> bool:
+    """Reject stale cached rows whose workload/config parameters differ from ``exp``."""
+    if int(_to_float(row.get("num_req"), -1)) != exp.num_req:
+        return False
+    comp = row.get("completed_requests")
+    if comp not in (None, "") and int(_to_float(comp, -1)) != exp.num_req:
+        return False
+    if str(row.get("sys_arch") or "pd-af-disaggregation") != exp.sys_arch:
+        return False
+    if abs(_to_float(row.get("qps"), -1.0) - exp.qps) > 1e-9:
+        return False
+    if int(_to_float(row.get("seed"), -1)) != exp.seed:
+        return False
+    if expected_config_fp and row.get("config_fingerprint") and row.get("config_fingerprint") != expected_config_fp:
+        return False
+    return True
+
+
+def refresh_row_steady_window(
+    row: dict[str, Any],
+    exp: Experiment,
+    window_config: SteadyStateWindowConfig,
+    metrics_root: Path,
+) -> dict[str, Any] | None:
+    """Recompute steady-state window metrics from published CSV if window args changed."""
+    if row.get("steady_window_fingerprint") == window_config.fingerprint():
+        return row
+    req_path = metrics_root / exp.name / "request_metrics.csv"
+    if not req_path.is_file():
+        return None
+    try:
+        with req_path.open(encoding="utf-8", newline="") as handle:
+            requests = list(csv.DictReader(handle))
+    except OSError:
+        return None
+    steady = analyze_steady_state_requests(
+        requests,
+        offered_qps=float(exp.qps) if exp.arrival_pattern == "poisson" else float("nan"),
+        window_config=window_config,
+        total_duration_ms=_to_float(row.get("total_duration_ms")),
+        request_time_scale=_to_float(row.get("request_time_scale"), 1.0),
+    )
+    return {**row, **steady}
+
+
 def run_one(
     exp: Experiment,
     timeout_s: int,
@@ -1027,6 +1250,7 @@ def run_one(
     output_dir: Path,
     training_threads: int = DEFAULT_TRAINING_THREADS,
     cache_dir: Path | None = None,
+    window_config: SteadyStateWindowConfig | None = None,
 ) -> tuple[str, dict[str, Any] | None, str | None, float]:
     if CANCEL_EVENT.is_set():
         return exp.name, None, "cancelled", 0.0
@@ -1119,7 +1343,7 @@ def run_one(
             pass
         return exp.name, None, f"exit={rc}; {tail}", elapsed
     try:
-        row = extract_metrics(exp, attempt_metrics_root)
+        row = extract_metrics(exp, attempt_metrics_root, window_config=window_config)
     except IncompleteRunError as exc:
         return exp.name, None, str(exc), elapsed
     except Exception as exc:  # noqa: BLE001 - keep the worker alive
@@ -1385,12 +1609,6 @@ def load_existing(results_csv: Path) -> dict[str, dict[str, Any]]:
     return latest_by_name(load_existing_rows(results_csv))
 
 
-def _csv_safe(value: Any) -> Any:
-    if isinstance(value, float) and math.isnan(value):
-        return "NA"
-    return value
-
-
 def _existing_csv_header(results_csv: Path) -> list[str]:
     if not results_csv.exists():
         return ["name"]
@@ -1402,87 +1620,23 @@ def _existing_csv_header(results_csv: Path) -> list[str]:
 
 
 def save_csv(rows: list[dict[str, Any]], results_csv: Path) -> None:
-    """Atomically publish the checkpoint.
-
-    A crash during a truncate-and-write could otherwise leave a zero-byte or
-    half-written CSV.  The temporary file lives on the same filesystem and is
-    atomically renamed into place.  An empty result set still publishes a
-    header-only CSV, which is used when no current-source result remains.
-    """
-    results_csv.parent.mkdir(parents=True, exist_ok=True)
-    fieldnames: list[str] = []
-    for row in rows:
-        for key in row:
-            if key not in fieldnames:
-                fieldnames.append(key)
-    if not fieldnames:
-        fieldnames = _existing_csv_header(results_csv)
-
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{results_csv.name}.",
-        suffix=".tmp",
-        dir=results_csv.parent,
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
-            writer.writeheader()
-            writer.writerows([{k: _csv_safe(v) for k, v in row.items()} for row in rows])
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_name, results_csv)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-
-
-def _to_float(value: Any, default: float = float("nan")) -> float:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        return default
-    if isinstance(value, (int, float)):
-        return float(value)
-    text = str(value).strip()
-    if not text or text.upper() in {"NA", "NAN", "NONE"}:
-        return default
-    try:
-        return float(text)
-    except ValueError:
-        return default
+    """Atomically publish the checkpoint, preserving header-only output on empty."""
+    atomic_save_csv(rows, results_csv, default_fieldnames=_existing_csv_header(results_csv))
 
 
 def _to_int(value: Any, default: int = 1) -> int:
     parsed = _to_float(value, default=float("nan"))
-    if math.isnan(parsed):
-        return default
-    return int(parsed)
+    return default if math.isnan(parsed) else int(parsed)
 
 
-def _fmt(value: Any, digits: int = 2) -> str:
-    if value is None:
-        return "—"
-    if isinstance(value, float):
-        if math.isnan(value):
-            return "NaN"
-        return f"{value:.{digits}f}"
-    return str(value)
-
-
-def _table(headers: list[str], rows: Iterable[Iterable[Any]]) -> str:
-    lines = [
-        "| " + " | ".join(headers) + " |",
-        "|" + "|".join(["---"] * len(headers)) + "|",
-    ]
-    for row in rows:
-        lines.append("| " + " | ".join(str(v) for v in row) + " |")
-    return "\n".join(lines)
-
-
-def write_summary(rows: list[dict[str, Any]], path: Path, manifest: dict[str, Any], failures: list[tuple[str, str]]) -> None:
+def write_summary(
+    rows: list[dict[str, Any]],
+    path: Path,
+    manifest: dict[str, Any],
+    failures: list[tuple[str, str]],
+    *,
+    capacity_summary: list[dict[str, Any]] | None = None,
+) -> None:
     all_rows = rows
     pending_set = set(manifest.get("pending", []))
     valid_names = set(manifest.get("valid_current_names", []))
@@ -1653,6 +1807,8 @@ def write_summary(rows: list[dict[str, Any]], path: Path, manifest: dict[str, An
             ],
         ))
         out.append("")
+
+    out.extend(render_colocated_and_capacity_sections(rows, capacity_summary=capacity_summary))
 
     key_pairs = [
         ("P4D4 TP2（基准）", "p4d4_tp2"),
@@ -1890,7 +2046,7 @@ def preflight(
     # HostBounce PCIe segment as zero for that stream depth.
     missing_stream_tables: dict[str, list[str]] = {}
     for exp in selected:
-        if exp.skip_cpu_overhead or exp.weight_stream_layers not in (1, 2, 3):
+        if exp.sys_arch != "pd-af-disaggregation" or exp.skip_cpu_overhead or exp.weight_stream_layers not in (1, 2, 3):
             continue
         rel = (
             "data/profiling/cpu_overhead/hpp2_16rank/Qwen3-4B/"
@@ -1938,7 +2094,7 @@ def preflight(
 
 
 def select_configs(args: argparse.Namespace) -> list[Experiment]:
-    all_cfgs = build_all_configs()
+    all_cfgs = build_all_configs(capacity_requests=int(getattr(args, "capacity_requests", CAPACITY_REQUESTS)))
     by_name = {c.name: c for c in all_cfgs}
     if len(by_name) != len(all_cfgs):
         raise RuntimeError("实验名重复，请检查 build_all_configs()")
@@ -2010,16 +2166,29 @@ def main() -> int:
                         help="包含 tier=experimental 的配置（例如 DECODE_ATTN PP>1，需要模拟器先支持）")
     parser.add_argument("--force", action="store_true",
                         help="强制重跑选中配置；保留同一目录内其他 stage 的已有结果")
+    parser.add_argument("--capacity-requests", type=int, default=CAPACITY_REQUESTS,
+                        help=f"online_capacity 每种子请求数（默认 {CAPACITY_REQUESTS}）")
+    parser.add_argument("--steady-window-warmup", type=float, default=0.15)
+    parser.add_argument("--steady-window-drain", type=float, default=0.15)
+    parser.add_argument("--steady-window-start-ms", type=float, default=None)
+    parser.add_argument("--steady-window-end-ms", type=float, default=None)
     parser.add_argument("--list", action="store_true",
                         help="只列出配置数量和名称，不运行")
     parser.add_argument("--dry-run", action="store_true",
                         help="只打印将执行的命令，不创建输出目录、不跑仿真")
     args = parser.parse_args()
 
-    if args.workers < 1:
-        parser.error("--workers 必须 >= 1")
-    if args.training_threads < 1:
-        parser.error("--training-threads 必须 >= 1")
+    if args.workers < 1 or args.training_threads < 1 or args.capacity_requests < 1:
+        parser.error("--workers / --training-threads / --capacity-requests 必须 >= 1")
+    try:
+        window_config = SteadyStateWindowConfig(
+            warmup_fraction=args.steady_window_warmup,
+            drain_fraction=args.steady_window_drain,
+            window_start_ms=args.steady_window_start_ms,
+            window_end_ms=args.steady_window_end_ms,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
 
     selected = select_configs(args)
     if not selected:
@@ -2138,7 +2307,7 @@ def main() -> int:
         source = current_source(git, exclude_paths=[output_dir])
         source_fp = source_fingerprint(source)
         predictor_cache_dir = resolve_predictor_cache(output_dir)
-        all_cfgs = build_all_configs()
+        all_cfgs = build_all_configs(capacity_requests=args.capacity_requests)
         all_run_fps = {c.name: run_fingerprint(c, source) for c in all_cfgs}
         config_fps = {c.name: config_fingerprint(c) for c in selected}
         run_fps = {c.name: all_run_fps[c.name] for c in selected}
@@ -2147,18 +2316,25 @@ def main() -> int:
         rows_by_name: dict[str, dict[str, Any]] = latest_by_name(history_rows)
         cfg_by_name = {c.name: c for c in all_cfgs}
 
-        # Simplified resume rule: the same output directory is authoritative.
-        # Reuse the latest completed row whenever its attempt metrics and fixed
-        # publication can be validated, regardless of source fingerprint.
+        # Reuse a completed row only when its workload/config parameters match
+        # the requested Experiment and its published metrics validate. If only
+        # --steady-window-* changed, recompute window stats from published CSV.
         current_by_name: dict[str, dict[str, Any]] = {}
         invalid_current: set[str] = set()
         for name, existing_row in rows_by_name.items():
             exp = cfg_by_name.get(name)
-            if exp is not None and ensure_published(existing_row, output_dir, exp):
-                current_by_name[name] = existing_row
-                pending_path(exp).unlink(missing_ok=True)
-            else:
-                invalid_current.add(name)
+            if (
+                exp is not None
+                and row_matches_experiment(existing_row, exp, expected_config_fp=config_fingerprint(exp))
+                and ensure_published(existing_row, output_dir, exp)
+            ):
+                refreshed = refresh_row_steady_window(existing_row, exp, window_config, METRICS_ROOT)
+                if refreshed is not None:
+                    current_by_name[name] = refreshed
+                    rows_by_name[name] = refreshed
+                    pending_path(exp).unlink(missing_ok=True)
+                    continue
+            invalid_current.add(name)
 
         # Pending entries without a reusable completed row must not expose a
         # fixed published directory.
@@ -2359,6 +2535,7 @@ def main() -> int:
                     output_dir,
                     args.training_threads,
                     predictor_cache_dir,
+                    window_config,
                 )
                 futures[future] = c
             for future in concurrent.futures.as_completed(futures):
@@ -2430,6 +2607,11 @@ def main() -> int:
         pending_set = set(pending_names)
         current_rows = current_rows_now()
         save_csv(current_rows, current_csv)
+        cap_rows = [r for r in current_rows if r.get("stage") == "online_capacity"]
+        cap_summary = aggregate_multiseed_capacity(cap_rows) if cap_rows else []
+        cap_csv = output_dir / "online_capacity_summary.csv"
+        if cap_summary:
+            export_online_capacity_csv(cap_summary, cap_csv)
 
         num_cancelled = max(0, len(to_run) - len(ok_names) - len(failures))
         manifest["valid_current_names"] = sorted(current_by_name)
@@ -2447,6 +2629,8 @@ def main() -> int:
         manifest["pending"] = pending_names
         manifest["num_pending"] = len(pending_names)
         manifest["current_results_csv"] = str(current_csv)
+        manifest["online_capacity_summary_csv"] = str(cap_csv) if cap_summary else None
+        manifest["steady_state_window"] = asdict(window_config)
         manifest["failures"] = [{"name": n, "error": e} for n, e in failures]
         manifest["elapsed_s"] = round(time.time() - t_start, 1)
         manifest_text = json.dumps(manifest, indent=2, ensure_ascii=False)
@@ -2454,8 +2638,8 @@ def main() -> int:
         run_manifest_path.write_text(manifest_text, encoding="utf-8")
 
         summary_path = output_dir / "summary.md"
-        write_summary(ordered, summary_path, manifest, failures)
-        write_summary(ordered, run_summary_path, manifest, failures)
+        write_summary(ordered, summary_path, manifest, failures, capacity_summary=cap_summary or None)
+        write_summary(ordered, run_summary_path, manifest, failures, capacity_summary=cap_summary or None)
 
         print()
         print(
