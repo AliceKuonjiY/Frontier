@@ -281,9 +281,12 @@ MEMORY_SPECS: list[tuple[str, int, str]] = [
 # are measured and stay fixed.
 SOL_ATTAINMENT_FACTORS = (
     ("sol030", 0.30),
+    ("sol040", 0.40),
     ("sol050", 0.50),
+    ("sol060", 0.60),
     ("sol070", 0.70),
-    ("sol085", 0.85),
+    ("sol080", 0.80),
+    ("sol090", 0.90),
     ("sol100", 1.00),
 )
 SOL_ATTAINMENT_TOPOLOGIES = (
