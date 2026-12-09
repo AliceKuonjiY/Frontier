@@ -11,7 +11,7 @@
 
 常用命令
 ========
-    # 默认 core：8 卡并行策略 + M2N/AllReduce 通信敏感性 + HPP2 流式
+    # 默认 core：8 卡并行策略 + M2N/AllReduce 通信敏感性 + HPP2 全驻留/流式诊断
     ./run_experiments.sh
 
     # 全量（额外包含 AF2/AF4 对照，不含 400 请求长跑）
@@ -23,7 +23,7 @@
     # 只跑一个配置
     ./run_experiments.sh --name p4d4_tp2
 
-    # M2N 带宽/延迟/协议敏感性
+    # M2N 带宽/延迟敏感性（DirectRDMA）
     ./run_experiments.sh --stage comm_m2n
 
     # DECODE_FFN SuperLink AllReduce 固定延迟敏感性
@@ -45,8 +45,12 @@
 - 所有请求固定为 **Poisson QPS 250、128 请求**；长跑阶段用 400 请求 × 3 种子。
 - AF2/AF4 目前仍受 issue #6 影响：attention 按微批串行执行，overlap
   收益远小于拆分成本。默认推荐 AF1，AF 只作为 full profile 的对照点。
-- M2N 默认使用 HostBounce 分段口径：``p2p_protocol=host_bounce``，
-  144 Gbps 只计 IB 段，PCIe 段由 HPP2 CPU-overhead 表按层计。
+- M2N 默认使用 DirectRDMA：``p2p_protocol=rdma``，基线与 LUT
+  ``RDMA_IB_400G_Direct`` 对齐（144 Gbps，latency 0）；DirectRDMA
+  配置跳过 HostBounce PCIe CPU-overhead 表，避免重复计 PCIe。
+- HPP2 默认全驻留 SRAM（``streamed_ffn_layers=0``），使用 170 MiB
+  usable + 0 planning overhead；``hpp2_memory`` 保留 stream2/3 对照，
+  使用 170 MiB + 10 MiB planning overhead。
 - AllReduce 仍用 analytical CC 的 ring 公式；``comm_allreduce``
   只作用于 DECODE_FFN，当前只保留 SuperLink 144 Gbps 链路。
 - 8 张 H200 的 P+D 总量不超过单节点，KV 固定按 NVLink 3172.5 Gbps 计；
@@ -90,7 +94,7 @@ except ImportError:  # pragma: no cover - POSIX
 
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Optional
 
 HERE = Path(__file__).resolve().parent
 # examples/run_experiments -> examples -> Frontier
@@ -160,6 +164,8 @@ class Experiment:
     p_tp: int
     d_rep: int
     d_tp: int
+    # PP>1 keeps the separate PP host-path terms active even when
+    # skip_cpu_overhead=True; the runner warns on that combination.
     attn_pp: int = 1
     f_rep: int = 1
     f_tp: int = 16
@@ -172,15 +178,19 @@ class Experiment:
     arrival_pattern: str = "poisson"
     qps: float = POISSON_QPS
     seed: int = 42
-    weight_stream_layers: int = 2
+    weight_stream_layers: int = 0
     m2n_bw_gbps: float = 144.0
     m2n_latency_ms: float = 0.0
-    m2n_protocol: str = "host_bounce"
-    skip_cpu_overhead: bool = False
-    comm_label: str = "HostBounce_IB144G"
+    m2n_protocol: str = "rdma"
+    skip_cpu_overhead: bool = True
+    comm_label: str = "DirectRDMA_IB144G"
     cc_latency_us: float = 0.0
     cc_allreduce_scale: float = 1.0
     sol_attainment: float = 1.0
+    # All-resident SRAM baseline: 170 MiB usable, no planning overhead.
+    # hpp2_memory overrides these to 170 MiB + 10 MiB for stream2/3.
+    hpp2_usable_memory_mb: Optional[float] = 170.0
+    hpp2_planning_overhead_mb: Optional[float] = 0.0
     cc_intra_node_bandwidth_gbps: float = 2128.0
     cc_network_bandwidth_gbps: float = 144.0
     cc_model: str = "ring"
@@ -253,13 +263,18 @@ PARALLEL_SPECS: list[tuple[str, tuple[int, int], tuple[int, int], str]] = [
     ("p7d1_tp1", (7, 1), (1, 1), "7P:1D，全部 TP1；prefill 侧 7 个 replica"),
 ]
 
+# M2N-only sensitivity runs on the compute-only best topology p2d6_tp1.
+# Keeping the topology fixed isolates the M2N axis from the P/D split.
+M2N_BASE_PREFILL = (2, 1)
+M2N_BASE_DECODE = (6, 1)
+
 # name, protocol, IB Gbps, latency ms, skip CPU overhead, label
 M2N_SPECS: list[tuple[str, str, float, float, bool, str]] = [
-    ("m2n_hostbounce_144_lat0us", "host_bounce", 144.0, 0.0, False, "HostBounce_IB144G"),
-    ("m2n_hostbounce_100_lat0us", "host_bounce", 100.0, 0.0, False, "HostBounce_100G"),
-    ("m2n_hostbounce_50_lat0us", "host_bounce", 50.0, 0.0, False, "HostBounce_50G"),
-    ("m2n_hostbounce_144_lat20us", "host_bounce", 144.0, 0.020, False, "HostBounce_IB144G"),
-    ("m2n_hostbounce_144_lat50us", "host_bounce", 144.0, 0.050, False, "HostBounce_IB144G"),
+    ("m2n_directrdma_144_lat0us", "rdma", 144.0, 0.0, True, "DirectRDMA_IB144G"),
+    ("m2n_directrdma_100_lat0us", "rdma", 100.0, 0.0, True, "DirectRDMA_IB100G"),
+    ("m2n_directrdma_50_lat0us", "rdma", 50.0, 0.0, True, "DirectRDMA_IB50G"),
+    ("m2n_directrdma_144_lat20us", "rdma", 144.0, 0.020, True, "DirectRDMA_IB144G_lat20us"),
+    ("m2n_directrdma_144_lat50us", "rdma", 144.0, 0.050, True, "DirectRDMA_IB144G_lat50us"),
 ]
 
 # name, intra-node Gbps, model, time scale, latency us
@@ -271,14 +286,13 @@ ALLREDUCE_SPECS: list[tuple[str, float, str, float, float]] = [
 
 # name, streamed layers, note
 MEMORY_SPECS: list[tuple[str, int, str]] = [
-    ("mem_stream2_p4d4_tp2", 2, "HPP2 最小可行流式层数；默认"),
+    ("mem_stream2_p4d4_tp2", 2, "HPP2 流式诊断；默认配置是全驻留 stream0"),
     ("mem_stream3_p4d4_tp2", 3, "多流一层，比较 FFN residence"),
 ]
 
-# SOL attainment: practical HPP2 time / SOL time.  The simulator divides the
-# HPP2 compute, CPU-overhead, all-reduce and weight-stream tables by this
-# value; M2N bandwidth is scaled in the same direction.  H200 and KV tables
-# are measured and stay fixed.
+# SOL attainment: practical HPP2 compute time / SOL time.  The simulator
+# divides the HPP2 compute and all-reduce tables by this value.  M2N is a
+# separate axis and stays fixed at DirectRDMA 144 Gbps in this stage.
 SOL_ATTAINMENT_FACTORS = (
     ("sol030", 0.30),
     ("sol040", 0.40),
@@ -338,20 +352,21 @@ def build_all_configs() -> list[Experiment]:
             note=f"AF{af} 对照；attention 按微批串行，当前不是加速项",
         )
 
-    # 2) M2N communication sensitivity on the base topology.
+    # 2) M2N-only sensitivity: fixed p2d6_tp1, DirectRDMA, all-resident.
     for name, protocol, bandwidth, latency_ms, skip_cpu, label in M2N_SPECS:
         _add(
             cfgs,
             name,
             "comm_m2n",
-            BASE_PREFILL,
-            BASE_DECODE,
+            M2N_BASE_PREFILL,
+            M2N_BASE_DECODE,
             m2n_bw_gbps=bandwidth,
             m2n_latency_ms=latency_ms,
             m2n_protocol=protocol,
             skip_cpu_overhead=skip_cpu,
             comm_label=label,
             tier="core",
+            note="M2N-only DirectRDMA; compute/all-resident baseline",
         )
 
     # 3) DECODE_FFN AllReduce sensitivity: SuperLink ring latency only.
@@ -370,7 +385,8 @@ def build_all_configs() -> list[Experiment]:
             note=f"ring all-reduce；intra-node {bandwidth:g} Gbps",
         )
 
-    # 4) HPP2 SRAM/weight-streaming strategy at the same topology.
+    # 4) HPP2 weight-streaming diagnostic only; it intentionally keeps the
+    # HostBounce CPU-overhead table and is excluded from the default core set.
     for name, streamed, note in MEMORY_SPECS:
         _add(
             cfgs,
@@ -379,11 +395,19 @@ def build_all_configs() -> list[Experiment]:
             BASE_PREFILL,
             BASE_DECODE,
             weight_stream_layers=streamed,
-            tier="core",
+            hpp2_usable_memory_mb=170.0,
+            hpp2_planning_overhead_mb=10.0,
+            m2n_protocol="host_bounce",
+            m2n_bw_gbps=144.0,
+            m2n_latency_ms=0.0,
+            comm_label="HostBounce_IB144G",
+            skip_cpu_overhead=False,
+            tier="full",
             note=note,
         )
 
-    # 5) SOL attainment sweep: HPP2 practical-vs-SOL time ratio.
+    # 5) compute-only SOL attainment sweep: M2N fixed at DirectRDMA 144G.
+    # All weights stay resident; the weight-stream table is not exercised.
     for factor_name, attainment in SOL_ATTAINMENT_FACTORS:
         for topo_name, prefill, decode in SOL_ATTAINMENT_TOPOLOGIES:
             _add(
@@ -393,13 +417,15 @@ def build_all_configs() -> list[Experiment]:
                 prefill,
                 decode,
                 sol_attainment=attainment,
-                m2n_bw_gbps=144.0 * attainment,
-                comm_label=f"HostBounce_IB{144.0 * attainment:.0f}G",
+                m2n_bw_gbps=144.0,
+                m2n_latency_ms=0.0,
+                m2n_protocol="rdma",
+                comm_label="DirectRDMA_IB144G",
                 cc_allreduce_scale=1.0 / attainment,
                 tier="full",
                 note=(
-                    f"HPP2 SOL attainment {attainment:.0%}; "
-                    f"practical time = SOL / {attainment:.2f}"
+                    f"HPP2 compute-only SOL attainment {attainment:.0%}; "
+                    f"M2N fixed DirectRDMA 144G; all-resident SRAM"
                 ),
             )
 
@@ -430,9 +456,14 @@ SMOKE_NAMES = {
     "p4d4_tp2",
     "p4d4_tp4",
     "p2d6_tp1",
-    "m2n_hostbounce_144_lat0us",
-    "m2n_hostbounce_100_lat0us",
+    "m2n_directrdma_144_lat0us",
+    "m2n_directrdma_100_lat0us",
 }
+
+
+def pp_hostpath_warning_configs(cfgs: Iterable[Experiment]) -> list[Experiment]:
+    """Configs whose PP host-path terms are not gated by skip_cpu_overhead."""
+    return [c for c in cfgs if c.skip_cpu_overhead and c.attn_pp > 1]
 
 
 # ---------------------------------------------------------------------------
@@ -624,6 +655,21 @@ def build_command(
         "--log_level",
         "warning",
     ]
+
+    if exp.hpp2_usable_memory_mb is not None:
+        cmd.extend(
+            [
+                "--cluster_config_decode_ffn_replica_config_usable_memory_mb",
+                str(exp.hpp2_usable_memory_mb),
+            ]
+        )
+    if exp.hpp2_planning_overhead_mb is not None:
+        cmd.extend(
+            [
+                "--cluster_config_decode_ffn_replica_config_planning_overhead_mb",
+                str(exp.hpp2_planning_overhead_mb),
+            ]
+        )
 
     if exp.arrival_pattern == "burst":
         cmd.extend(
@@ -1605,7 +1651,7 @@ def write_summary(rows: list[dict[str, Any]], path: Path, manifest: dict[str, An
 
     m2n = [r for r in rows if r.get("stage") == "comm_m2n"]
     if m2n:
-        out.append("## M2N 通信敏感性（8 H200 + 8 HPP2，Poisson QPS 250）")
+        out.append("## M2N 通信敏感性（DirectRDMA，8 H200 + 8 HPP2，p2d6_tp1）")
         out.append("")
         out.append(_table(
             ["配置", "协议", "IB Gbps", "延迟 us", "M2N IB 累计 ms", "TPOT", "E2E", "输出 tok/s"],
@@ -1625,8 +1671,54 @@ def write_summary(rows: list[dict[str, Any]], path: Path, manifest: dict[str, An
         ))
         out.append("")
         out.append(
-            "> HostBounce 的 PCIe 拷贝在 FFN CPU-overhead 中计费；"
-            "本列只统计 M2N IB 传输事件。"
+            "> DirectRDMA：M2N 时间按 IB 带宽直接计价，不经过 HostBounce PCIe 段；"
+            "本列只统计 M2N 传输事件。M2N bytes 固定时 transfer count 仍会随调度变化，"
+            "逐次传输耗时只作指示；E2E/TPOT 是观测结果，单 seed 下不要把小幅吞吐差异当趋势。"
+        )
+        out.append("")
+
+    attainment = [r for r in rows if r.get("stage") == "sol_attainment"]
+    if attainment:
+        out.append("## HPP2 compute-only SOL 达成率（DirectRDMA 固定 144G，全驻留）")
+        out.append("")
+        out.append(_table(
+            [
+                "配置",
+                "达成率",
+                "P",
+                "D",
+                "TTFT",
+                "TPOT",
+                "E2E",
+                "输出 tok/s",
+                "FFN hidden",
+            ],
+            [
+                [
+                    r.get("name", "—"),
+                    f"{_to_float(r.get('sol_attainment')):.2f}",
+                    f"{r.get('p_rep', '—')}×TP{r.get('p_tp', '—')}",
+                    f"{r.get('d_rep', '—')}×TP{r.get('d_tp', '—')}",
+                    _fmt(_to_float(r.get("ttft_mean_ms"))),
+                    _fmt(_to_float(r.get("tpot_mean_ms")), 3),
+                    _fmt(_to_float(r.get("e2e_mean_ms"))),
+                    _fmt(_to_float(r.get("decode_tokens_per_second")), 0),
+                    _fmt(_to_float(r.get("af_ffn_hidden_ratio")), 3),
+                ]
+                for r in sorted(
+                    attainment,
+                    key=lambda x: (
+                        _to_float(x.get("sol_attainment")),
+                        x.get("name", ""),
+                    ),
+                )
+            ],
+        ))
+        out.append("")
+        out.append(
+            "> 该 stage 只缩放 HPP2 compute/all-reduce；M2N 固定 DirectRDMA 144 Gbps，"
+            "HPP2 权重全驻留 SRAM（stream0，170 MiB usable + 0 overhead）。"
+            "FFN active 很小时 ffn_hidden_ratio 对区间记账敏感，不要用单点 ratio 做 overlap 排名。"
         )
         out.append("")
 
@@ -2091,6 +2183,16 @@ def main() -> int:
             f"WARNING: 选中 {len(experimental)} 个实验性配置（DECODE_ATTN PP>1）。"
             "当前 PD-AF 校验可能仍要求 num_pipeline_stages=1；"
             "模拟器未放开时会直接失败。"
+        )
+
+    pp_hostpath = pp_hostpath_warning_configs(selected)
+    if pp_hostpath:
+        print(
+            f"WARNING: {len(pp_hostpath)} 个配置同时使用 skip_cpu_overhead 与 "
+            "DECODE_ATTN PP>1。skip_cpu_overhead 不关闭 PP host-path 项 "
+            "(pp_producer_send_path / pp_receiver_head / "
+            "pp_prefill_consumer_active / pp_stage_boundary_residual)，"
+            "DirectRDMA baseline 仍会包含这些 PP 开销。"
         )
 
     if args.list:

@@ -660,3 +660,100 @@ def test_calibration8_names_cover_exactly_eight_experiments() -> None:
     names = {c.name for c in runner.build_all_configs()}
     assert len(runner.CALIBRATION8_NAMES) == 8
     assert runner.CALIBRATION8_NAMES <= names
+
+
+def test_sol_attainment_is_compute_only_all_resident_directrdma() -> None:
+    cfgs = [
+        c for c in runner.build_all_configs() if c.stage == "sol_attainment"
+    ]
+    assert len(cfgs) == 32
+    assert {c.sol_attainment for c in cfgs} == {
+        0.3,
+        0.4,
+        0.5,
+        0.6,
+        0.7,
+        0.8,
+        0.9,
+        1.0,
+    }
+    assert {
+        (c.p_rep, c.p_tp, c.d_rep, c.d_tp) for c in cfgs
+    } == {
+        (2, 1, 6, 1),
+        (4, 1, 4, 1),
+        (2, 2, 2, 2),
+        (1, 2, 3, 2),
+    }
+    for cfg in cfgs:
+        assert cfg.weight_stream_layers == 0
+        assert cfg.hpp2_usable_memory_mb == pytest.approx(170.0)
+        assert cfg.hpp2_planning_overhead_mb == pytest.approx(0.0)
+        assert cfg.m2n_protocol == "rdma"
+        assert cfg.m2n_bw_gbps == pytest.approx(144.0)
+        assert cfg.m2n_latency_ms == pytest.approx(0.0)
+        assert cfg.cc_allreduce_scale == pytest.approx(1.0 / cfg.sol_attainment)
+
+
+def test_comm_m2n_is_m2n_only_all_resident_directrdma() -> None:
+    cfgs = [c for c in runner.build_all_configs() if c.stage == "comm_m2n"]
+    assert len(cfgs) == 5
+    assert {c.m2n_bw_gbps for c in cfgs} == {144.0, 100.0, 50.0}
+    assert {c.m2n_latency_ms for c in cfgs} == {0.0, 0.020, 0.050}
+    for cfg in cfgs:
+        assert (cfg.p_rep, cfg.p_tp, cfg.d_rep, cfg.d_tp) == (2, 1, 6, 1)
+        assert cfg.weight_stream_layers == 0
+        assert cfg.hpp2_usable_memory_mb == pytest.approx(170.0)
+        assert cfg.hpp2_planning_overhead_mb == pytest.approx(0.0)
+        assert cfg.sol_attainment == pytest.approx(1.0)
+        assert cfg.cc_allreduce_scale == pytest.approx(1.0)
+        assert cfg.m2n_protocol == "rdma"
+        assert cfg.skip_cpu_overhead is True
+
+
+def test_hpp2_memory_stage_keeps_streaming_diagnostic_budget() -> None:
+    cfgs = [c for c in runner.build_all_configs() if c.stage == "hpp2_memory"]
+    assert {c.weight_stream_layers for c in cfgs} == {2, 3}
+    for cfg in cfgs:
+        assert cfg.tier == "full"
+        assert cfg.hpp2_usable_memory_mb == pytest.approx(170.0)
+        assert cfg.hpp2_planning_overhead_mb == pytest.approx(10.0)
+        assert cfg.m2n_protocol == "host_bounce"
+        assert cfg.skip_cpu_overhead is False
+
+
+def test_build_command_passes_all_resident_memory_and_directrdma() -> None:
+    exp = next(c for c in runner.build_all_configs() if c.name == "sol100_p2d6_tp1")
+    cmd = runner.build_command(exp)
+
+    stream_flag = "--cluster_config_decode_ffn_replica_config_streamed_ffn_layers"
+    usable_flag = "--cluster_config_decode_ffn_replica_config_usable_memory_mb"
+    overhead_flag = "--cluster_config_decode_ffn_replica_config_planning_overhead_mb"
+    protocol_flag = "--analytical_m2_n_transfer_config_p2p_protocol"
+    bw_flag = "--analytical_m2_n_transfer_config_memory_bandwidth_gbps"
+
+    assert cmd[cmd.index(stream_flag) + 1] == "0"
+    assert cmd[cmd.index(usable_flag) + 1] == "170.0"
+    assert cmd[cmd.index(overhead_flag) + 1] == "0.0"
+    assert cmd[cmd.index(protocol_flag) + 1] == "rdma"
+    assert cmd[cmd.index(bw_flag) + 1] == "144.0"
+    assert "--random_forrest_execution_time_predictor_config_sol_attainment" in cmd
+    assert (
+        "--random_forrest_execution_time_predictor_config_skip_cpu_overhead_modeling"
+        in cmd
+    )
+    assert (
+        "--random_forrest_execution_time_predictor_config_cpu_overhead_kernel_only_input_file"
+        not in cmd
+    )
+
+
+def test_pp_hostpath_warning_detects_skip_cpu_with_pp() -> None:
+    base = _experiment("p2d6_tp1")
+    risky = dataclasses.replace(base, attn_pp=2, skip_cpu_overhead=True)
+    safe_skip = dataclasses.replace(base, attn_pp=2, skip_cpu_overhead=False)
+    safe_pp1 = dataclasses.replace(base, attn_pp=1, skip_cpu_overhead=True)
+    assert runner.pp_hostpath_warning_configs([risky]) == [risky]
+    assert runner.pp_hostpath_warning_configs([safe_skip]) == []
+    assert runner.pp_hostpath_warning_configs([safe_pp1]) == []
+    assert runner.pp_hostpath_warning_configs(runner.build_all_configs()) == []

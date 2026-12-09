@@ -33,15 +33,20 @@ cd Frontier/examples/run_experiments
 ./run_experiments.sh
 ```
 
-默认跑 `core` 实验集（23 个配置），全部固定为 **8 张 H200（P+D 合计）+
+默认跑 `core` 实验集（21 个配置），全部固定为 **8 张 H200（P+D 合计）+
 8 张 HPP2（1 个 FFN replica，TP16 ranks）**，请求固定为 **Poisson QPS 250、
 128 请求、seed 42**：
 
+`core` 由以下 21 个点组成：
+
 - 13 个 H200 并行策略点：P/D 切分 + TP/DP 组合
-- 2 个 AF2/AF4 对照点（仅 `full` profile）
-- 5 个 M2N 通信敏感性点：HostBounce、144/100/50 Gbps、0/20/50 µs
+- 5 个 M2N 通信敏感性点：DirectRDMA、144/100/50 Gbps、0/20/50 µs
 - 3 个 DECODE_FFN AllReduce 点：SuperLink 144 Gbps、固定延迟 0/5/20 µs
-- 2 个 HPP2 流式策略点：stream2 vs stream3
+
+`full` 额外加入 4 个点：
+
+- 2 个 AF2/AF4 对照点
+- 2 个 HPP2 流式诊断点：stream2 vs stream3；默认配置是全驻留 stream0
 
 每个配置写到独立目录：
 
@@ -67,7 +72,7 @@ Frontier/outputs/runs/<YYYYmmdd_HHMMSS>_<commit>/
 ## 2. 常用命令
 
 ```bash
-# 默认 core：8 卡并行策略 + M2N/AllReduce 通信敏感性 + HPP2 流式
+# 默认 core：8 卡并行策略 + M2N/AllReduce 通信敏感性 + HPP2 全驻留基线
 ./run_experiments.sh
 
 # 全量（额外包含 AF2/AF4 对照，不含 400 请求长跑）
@@ -79,7 +84,7 @@ Frontier/outputs/runs/<YYYYmmdd_HHMMSS>_<commit>/
 # 只跑一个配置
 ./run_experiments.sh --name p4d4_tp2
 
-# M2N 带宽/延迟/协议敏感性
+# M2N 带宽/延迟敏感性（DirectRDMA）
 ./run_experiments.sh --stage comm_m2n --workers 3
 
 # DECODE_FFN SuperLink AllReduce 固定延迟敏感性
@@ -101,22 +106,24 @@ Frontier/outputs/runs/<YYYYmmdd_HHMMSS>_<commit>/
 ./run_experiments.sh --dry-run
 ```
 
-## 2.5 SOL 达成率实验
+## 2.5 SOL 达成率与 M2N 拆分实验
 
-`--stage sol_attainment` 用来测试 HPP2 的“理论实践达成率”：
+`--stage sol_attainment` 只测试 **HPP2 compute-only** 的“理论实践达成率”：
 
 ```text
 达成率 r = SOL 时间 / 实际时间
 实际时间 = SOL 时间 / r
 ```
 
-- r=1.0 表示 HPP2 达到 SOL，时间表不变；
-- r=0.5 表示实际时间是最佳 SOL 的 2 倍；
-- 只缩放 HPP2 的 SOL compute / all-reduce / weight-stream 时间表（以及 M2N
-  带宽）；H200 的实测 attention/linear、KV 传输和主机 CPU launch overhead
-  保持不变。CPU overhead 不是 SOL 时间，默认不随达成率缩放；如需做
-  “全栈实践效率”敏感性，可加
-  `--random_forrest_execution_time_predictor_config_sol_attainment_scale_cpu_overhead`。
+- r=1.0 表示 HPP2 compute 达到 SOL，compute/all-reduce 时间表不变；
+- r=0.5 表示 compute/all-reduce 实际时间是最佳 SOL 的 2 倍；
+- **只缩放 HPP2 compute 和 all-reduce**；H200 的实测 attention/linear、
+  KV 传输、主机 CPU launch overhead 保持不变；
+- M2N 固定为 DirectRDMA 144 Gbps、latency 0，不再随 r 变化；
+- DirectRDMA 配置跳过 HPP2 的 HostBounce PCIe CPU overhead
+  （`skip_cpu_overhead`），避免重复计 PCIe；
+- HPP2 权重全驻留 SRAM（`streamed_ffn_layers=0`），使用 170 MiB usable
+  + 0 planning overhead；不使用 weight-stream 表。
 
 矩阵为 8 个达成率（30/40/50/60/70/80/90/100%）× 4 个 8 卡拓扑：
 
@@ -130,15 +137,28 @@ p2d6_tp1, p4d4_tp1, p4d4_tp2, p2d6_tp2
 ./run_experiments.sh --stage sol_attainment --workers 3
 ```
 
-结果仍写到 `sweep_results.csv`，每行带 `sol_attainment` 列。
+M2N 单独用 `--stage comm_m2n` 测试，固定 `p2d6_tp1`、compute 基线
+`r=1.0`、全驻留 SRAM：
+
+```text
+DirectRDMA 144/100/50 Gbps, latency 0
+DirectRDMA 144 Gbps, latency 20/50 us
+```
+
+```bash
+./run_experiments.sh --stage comm_m2n --workers 3
+```
+
+结果仍写到 `sweep_results.csv`，每行带 `sol_attainment` / `m2n_bw_gbps` /
+`m2n_latency_ms` 列。
 
 ## 3. profile / stage / suite 的区别
 
 | 名称                     | 内容                                             | 大约配置数 |
 | ------------------------ | ------------------------------------------------ | ---------: |
 | `--profile smoke`        | 3 个并行策略 + 2 个 M2N 对照                     |          5 |
-| `--profile core`（默认） | 并行策略 + M2N + AllReduce + HPP2 流式           |         23 |
-| `--profile full`         | core + AF2/AF4 对照                              |         25 |
+| `--profile core`（默认） | 并行策略 + M2N + AllReduce（DirectRDMA/全驻留）  |         21 |
+| `--profile full`         | core + AF2/AF4 + HPP2 流式诊断                    |         25 |
 | `--suite calibration8`   | 8 卡固定回归矩阵                                 |          8 |
 | `--stage poisson_long`   | 400 请求 × 3 种子（不在任何 profile 里默认跑）   |          3 |
 
@@ -324,17 +344,29 @@ uv pip install --python .venv/bin/python -e .
 - **AF2/AF4**：当前仍受 issue #6 影响。`core` 不含 AF 点，`full` 只保留
   `p4d4_tp2_af2/af4` 作为对照；AF4 的 attention 按微批串行执行，净收益为负。
 - **并行策略**：H200 侧变化 P/D 切分和 P/D 的 TP vs replica；HPP2 FFN 的
-  TP16 由 160 MiB SRAM 预算决定，不是可自由缩小的维度。
-- **M2N**：`p2p_protocol=host_bounce`，144 Gbps 只计 IB 段；
-  每层 PCIe 段由 HPP2 CPU-overhead 表计。不要再叠加 HostBounce
-  单段有效带宽，否则会重复计 PCIe。
+  TP16 由 170 MiB usable SRAM（全驻留约 160.3 MiB 权重）决定，不是可自由
+  缩小的维度。
+- **M2N**：默认 `p2p_protocol=rdma`，按 LUT `RDMA_IB_400G_Direct`
+  （144 Gbps、latency 0）计价；M2N 只作为独立轴扫描，不再随
+  `sol_attainment` 缩放。DirectRDMA 配置使用 `skip_cpu_overhead`，
+  不加载 HostBounce PCIe CPU-overhead 表。
+- **HPP2 SRAM**：默认全驻留（`streamed_ffn_layers=0`），按 170 MiB
+  usable + 0 planning overhead 规划；`hpp2_memory` 的 stream2/3 诊断点
+  仍按 170 MiB + 10 MiB planning overhead 规划。全驻留会触发
+  `[SRAM_BUDGET_DIAGNOSTIC_OVERRIDE]` 警告，这是有意关闭 10 MiB
+  planning margin 的诊断口径，不是配置错误。
+- **HPP2 流式诊断**：仅 `full` profile 的 `hpp2_memory` 保留 stream2/3，
+  并显式使用 HostBounce CPU-overhead 表；它不属于 DirectRDMA 基线。
+- **PP host-path**：`skip_cpu_overhead` 不关闭
+  `pp_producer_send_path` / `pp_receiver_head` /
+  `pp_prefill_consumer_active` / `pp_stage_boundary_residual` 四项；
+  当前矩阵全部 `attn_pp=1`，这些项为 0。若打开 `attn_pp>1`，
+  DirectRDMA baseline 仍会包含这些 PP 开销，runner 会打印 warning。
 - **AllReduce**：`comm_allreduce` 只改 DECODE_FFN（HPP2 TP16）的
   all-reduce，attention/prefill 保持基线。当前只保留 `SuperLink`
   144 Gbps（18 GB/s）表，扫描固定延迟 0/5/20 µs。
 - **KV**：8 张 H200 的 P+D 不超过单节点，KV 固定按 NVLink 3172.5 Gbps 计；
   跨节点 KV 不在本矩阵内。
-- **HPP2 SRAM**：按 170 MiB 可用 + 10 MiB planning overhead 规划；
-  stream0/1 不可行，stream2/3 可行。`mem_stream3` 只用于比较 FFN residence。
 - **HPP2 FFN 表**：是 SOL 估算，不是实测；绝对 FFN 时间不可信（issue #9）。
 - **利用率**：当前 `system_metrics.json` 没有 cluster utilization 字段，
   CSV 写 `NA`，不要当 0 用。
@@ -353,9 +385,12 @@ _add(
     (2, 2),
     (2, 2),
     m2n_bw_gbps=200.0,
-    m2n_protocol="host_bounce",
+    m2n_protocol="rdma",
+    weight_stream_layers=0,
+    hpp2_usable_memory_mb=170.0,
+    hpp2_planning_overhead_mb=0.0,
     tier="core",
-    note="M2N 200 Gbps 对照",
+    note="M2N 200 Gbps DirectRDMA 对照",
 )
 ```
 
@@ -378,9 +413,10 @@ _add(
 `summary.md` 已经按 stage 分好表，包含：
 
 - 8 卡并行策略：P/D 拓扑、P/D TP、AF、TTFT/TPOT/E2E、输出 tok/s；
-- M2N 协议/带宽/延迟对比；
+- M2N DirectRDMA 带宽/延迟对比（固定 p2d6_tp1）；
+- HPP2 compute-only SOL 达成率对比（固定 DirectRDMA 144G、全驻留）；
 - DECODE_FFN AllReduce SuperLink 固定延迟对比；
-- HPP2 stream2/stream3 的 FFN residence 对比；
+- HPP2 stream2/stream3 的 FFN residence 诊断对比；
 - 400 请求 × 3 种子的长跑统计；
 - 关键对照表。
 
@@ -390,7 +426,8 @@ _add(
 2. 用 `summary.md` 的数字，不要手工抄旧报告；
 3. 明确所有点都是 8 H200 + 8 HPP2、Poisson QPS 250 / 128 请求；
 4. 并行策略排名同时给出“P/D 切分”和“TP vs replica”两个维度；
-5. 通信敏感性只比较同一拓扑（默认 `p4d4_tp2`）下的 M2N / AllReduce 变化；
+5. 通信敏感性注意：M2N 固定 `p2d6_tp1`，AllReduce 固定 `p4d4_tp2`；
+   不要把不同拓扑的 M2N/AllReduce 数字混在一起；
 6. 在线容量只引用 `poisson_long` 的 400 请求 × 3 种子，不引用 128 请求短跑；
 7. 保留 issue #6/#9 的限制说明，不要把 HPP2 SOL 估算当实测。
 
