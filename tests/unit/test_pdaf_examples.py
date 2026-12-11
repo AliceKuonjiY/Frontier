@@ -53,6 +53,7 @@ def _capture_cli(
     relative: str,
     *,
     env_overrides: dict[str, str] | None = None,
+    stdout_out: list[str] | None = None,
 ) -> list[str]:
     capture_path = tmp_path / (relative.replace("/", "_") + ".argv")
     fake_python = tmp_path / "capture_python.sh"
@@ -86,6 +87,8 @@ def _capture_cli(
         timeout=30,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+    if stdout_out is not None:
+        stdout_out.append(result.stdout)
     return capture_path.read_text(encoding="utf-8").splitlines()
 
 
@@ -724,3 +727,60 @@ def test_qwen3_4b_uses_kv_lut_and_placement_guards(tmp_path: Path) -> None:
         env_overrides={"OUT_DIR": (tmp_path / "manual").as_posix(), "KV_LUT_PATH": ""},
     )
     assert "--analytical_kv_cache_transfer_config_lut_path" not in argv_manual
+
+
+def test_qwen3_4b_uses_role_specific_scheduler_flags_and_no_dead_top_level_vllm_v1_flags(
+    tmp_path: Path,
+) -> None:
+    banner_out: list[str] = []
+    argv = _capture_cli(
+        tmp_path,
+        "offline/qwen3_4b_pd_af.sh",
+        env_overrides={"OUT_DIR": (tmp_path / "out_default").as_posix()},
+        stdout_out=banner_out,
+    )
+    assert "PREFILL=vllm_v1 (max_tokens=8192," in banner_out[0]
+    assert "DECODE_ATTN=vllm_v1 (max_tokens=8192," in banner_out[0]
+
+    assert _option_value(argv, "--cluster_config_prefill_replica_scheduler_config_max_tokens_in_batch") == "8192"
+    assert _option_value(argv, "--cluster_config_decode_attn_replica_scheduler_config_max_tokens_in_batch") == "8192"
+    assert _option_value(argv, "--cluster_config_prefill_replica_scheduler_config_long_prefill_token_threshold") == "0"
+    assert "--cluster_config_prefill_replica_scheduler_config_enable_chunked_prefill" in argv
+    assert _option_value(argv, "--cluster_config_prefill_replica_scheduler_config_block_size") == "16"
+    assert _option_value(argv, "--cluster_config_prefill_replica_scheduler_config_num_blocks") == "4096"
+    assert _option_value(argv, "--cluster_config_decode_attn_replica_scheduler_config_block_size") == "16"
+    assert _option_value(argv, "--cluster_config_decode_attn_replica_scheduler_config_num_blocks") == "4096"
+    assert [a for a in argv if a.startswith(("--vllm_v1_scheduler_config_", "--no-vllm_v1_scheduler_config_"))] == []
+
+    argv_override = _capture_cli(
+        tmp_path,
+        "offline/qwen3_4b_pd_af.sh",
+        env_overrides={
+            "OUT_DIR": (tmp_path / "out_override").as_posix(),
+            "MAX_TOKENS_IN_BATCH": "16384",
+            "PREFILL_MAX_TOKENS_IN_BATCH": "4096",
+            "PREFILL_ENABLE_CHUNKED_PREFILL": "false",
+            "NUM_BLOCKS": "0",
+        },
+    )
+    assert _option_value(argv_override, "--cluster_config_prefill_replica_scheduler_config_max_tokens_in_batch") == "4096"
+    assert _option_value(argv_override, "--cluster_config_decode_attn_replica_scheduler_config_max_tokens_in_batch") == "16384"
+    assert "--no-cluster_config_prefill_replica_scheduler_config_enable_chunked_prefill" in argv_override
+    assert _option_value(argv_override, "--cluster_config_prefill_replica_scheduler_config_num_blocks") == "0"
+    assert _option_value(argv_override, "--cluster_config_decode_attn_replica_scheduler_config_num_blocks") == "0"
+
+    bad = subprocess.run(
+        ["bash", str(EXAMPLES_ROOT / "offline/qwen3_4b_pd_af.sh")],
+        cwd=REPO_ROOT,
+        env={
+            **os.environ,
+            "OUT_DIR": (tmp_path / "out_bad").as_posix(),
+            "PREFILL_ENABLE_CHUNKED_PREFILL": "false",
+            "PREFILL_LONG_PREFILL_TOKEN_THRESHOLD": "64",
+        },
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert bad.returncode != 0 and "requires PREFILL_ENABLE_CHUNKED_PREFILL=true" in bad.stderr
