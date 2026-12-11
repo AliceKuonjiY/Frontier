@@ -2211,6 +2211,9 @@ def main() -> int:
 
         stale = [c for c in selected if cache_state(c) == "stale"]
         to_run = [c for c in selected if args.force or cache_state(c) != "current"]
+        for exp in to_run:
+            current_by_name.pop(exp.name, None)
+            invalid_current.add(exp.name)
 
         manifest: dict[str, Any] = {
             "started_at": datetime.now().isoformat(timespec="seconds"),

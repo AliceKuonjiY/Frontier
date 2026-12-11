@@ -855,6 +855,14 @@ def test_resolver_removes_incomplete_auto_cpu_table_for_pp2(
         ).cpu_overhead
         == first
     )
+    with pytest.raises(ValueError, match="needs stages 0..1"):
+        resolve_measurement_input_paths(
+            config,
+            MeasurementType.CUDA_EVENT,
+            replica_config=_replica(2),
+            overrides={"cpu_overhead_input_file": first},
+            **kwargs,
+        )
 
 
 def test_resolver_removes_incomplete_auto_kernel_cpu_for_pp2(
@@ -883,16 +891,14 @@ def test_resolver_removes_incomplete_auto_kernel_cpu_for_pp2(
         ).cpu_overhead
         == kernel
     )
-    assert (
+    with pytest.raises(ValueError, match="needs stages 0..1"):
         resolve_measurement_input_paths(
             config,
             MeasurementType.KERNEL_ONLY,
             replica_config=_replica(2),
             overrides={"cpu_overhead_kernel_only_input_file": kernel},
             **kwargs,
-        ).cpu_overhead
-        == kernel
-    )
+        )
 
 
 def test_two_stream_eager_pricing_needs_rows_for_the_replica_model_and_tp(tmp_path) -> None:

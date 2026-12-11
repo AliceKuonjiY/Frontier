@@ -70,7 +70,13 @@ def _auto_cpu_overhead_lacks_stages(
     sys_arch: str | None,
 ) -> bool:
     """Whether the default CPU table cannot cover this replica's pipeline."""
-    if replica_config is None or explicit or sys_arch == "pd-af-disaggregation":
+    if (
+        replica_config is None
+        or explicit
+        or sys_arch == "pd-af-disaggregation"
+        or getattr(config, "enable_dummy_mode", False)
+        or getattr(config, "skip_cpu_overhead_modeling", False)
+    ):
         return False
     if getattr(config, configured_field, None) != default_template:
         return False
@@ -85,10 +91,33 @@ def _auto_cpu_overhead_lacks_stages(
     num_pipeline_stages = int(getattr(replica_config, "num_pipeline_stages", 1) or 1)
     if num_pipeline_stages <= 1 or not os.path.exists(cpu_overhead_file):
         return False
+    stages = _cpu_stage_coverage(cpu_overhead_file, replica_config)
+    if stages is None:
+        stages = set()
+    if stages == set(range(num_pipeline_stages)):
+        return False
+    logger.warning(
+        "%s has pipeline stages %s for the auto-discovered CPU-overhead path, "
+        "but num_pipeline_stages=%s; disabling CPU-overhead modeling for this "
+        "replica. Provide a complete-stage table to enable it.",
+        cpu_overhead_file,
+        sorted(stages),
+        num_pipeline_stages,
+    )
+    return True
+
+
+def _cpu_stage_coverage(
+    cpu_overhead_file: str,
+    replica_config: Any,
+) -> set[int] | None:
+    """Return the table's stages for this replica, or None if unreadable."""
+    if not os.path.exists(cpu_overhead_file):
+        return None
     try:
         columns = pd.read_csv(cpu_overhead_file, nrows=0).columns
         if CPU_OVERHEAD_PIPELINE_STAGE_COLUMN not in columns:
-            return False
+            return None
         rows = pd.read_csv(
             cpu_overhead_file,
             usecols=[
@@ -104,20 +133,9 @@ def _auto_cpu_overhead_lacks_stages(
                 == replica_config.attn_tensor_parallel_size
             )
         ]
-        stages = set(rows[CPU_OVERHEAD_PIPELINE_STAGE_COLUMN])
+        return set(rows[CPU_OVERHEAD_PIPELINE_STAGE_COLUMN])
     except (OSError, ValueError, KeyError, TypeError):
-        return False
-    if stages == set(range(num_pipeline_stages)):
-        return False
-    logger.warning(
-        "%s has pipeline stages %s for the auto-discovered CPU-overhead path, "
-        "but num_pipeline_stages=%s; disabling CPU-overhead modeling for this "
-        "replica. Provide a complete-stage table to enable it.",
-        cpu_overhead_file,
-        sorted(stages),
-        num_pipeline_stages,
-    )
-    return True
+        return None
 
 
 def resolve_measurement_input_paths(
@@ -173,7 +191,9 @@ def resolve_measurement_input_paths(
     def selected(name: str, configured: str) -> str:
         key = f"{name}{suffix}_input_file"
         alias = f"{name}_input_file{suffix}"
-        if key in explicit:
+        if name == "cpu_overhead" and measurement_type == MeasurementType.DEVICE_EVENT and "cpu_overhead_input_file" in explicit:
+            configured = explicit["cpu_overhead_input_file"]
+        elif key in explicit:
             configured = explicit[key]
         elif alias in explicit:
             configured = explicit[alias]
@@ -198,13 +218,13 @@ def resolve_measurement_input_paths(
     else:
         default_cpu_template = DEFAULT_CPU_OVERHEAD_KERNEL_ONLY_INPUT_FILE
         cpu_field = "cpu_overhead_kernel_only_input_file"
-    explicit_cpu = any(
-        key in explicit
-        for key in (
-            f"cpu_overhead{suffix}_input_file",
-            f"cpu_overhead_input_file{suffix}",
-        )
-    )
+    explicit_cpu_keys = [
+        f"cpu_overhead{suffix}_input_file",
+        f"cpu_overhead_input_file{suffix}",
+    ]
+    if measurement_type != MeasurementType.KERNEL_ONLY:
+        explicit_cpu_keys.append("cpu_overhead_input_file")
+    explicit_cpu = any(key in explicit for key in explicit_cpu_keys)
     if _auto_cpu_overhead_lacks_stages(
         cpu_overhead_path,
         config,
@@ -215,6 +235,21 @@ def resolve_measurement_input_paths(
         sys_arch=sys_arch,
     ):
         cpu_overhead_path = ""
+    elif explicit_cpu and cpu_overhead_path and replica_config is not None:
+        num_pipeline_stages = int(
+            getattr(replica_config, "num_pipeline_stages", 1) or 1
+        )
+        if num_pipeline_stages > 1:
+            stages = _cpu_stage_coverage(cpu_overhead_path, replica_config)
+            required = set(range(num_pipeline_stages))
+            if stages != required:
+                raise ValueError(
+                    f"{cpu_overhead_path} has pipeline stages {sorted(stages or ())} "
+                    f"for model_name={replica_config.model_config.get_name()!r}, "
+                    f"tensor_parallel_degree={replica_config.attn_tensor_parallel_size} "
+                    f"but num_pipeline_stages={num_pipeline_stages} needs "
+                    f"stages 0..{num_pipeline_stages - 1}."
+                )
 
     return MeasurementInputPaths(
         compute=selected("compute", compute),
