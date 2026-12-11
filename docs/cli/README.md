@@ -387,9 +387,12 @@ gap table and the CUDA_EVENT CPU table because the guards reject them:
 ```
 
 The Qwen3-4B PD-AF example and `run_pdaf_experiments.py` set both
-automatically. The vLLM CustomAllreduce table at
+automatically, and pass the HPP2 base/stream kernel-only table explicitly so
+the new H200 table is not picked up in the non-streaming arm. The vLLM
+CustomAllreduce table at
 `data/profiling/network/h200_dgx/all_reduce_vllm_custom_ar.csv` is ignored by
-the default `analytical` backend; use the Vidur backend and its
+both the public examples' `analytical` backend and the direct CLI default
+`astra_sim_analytical`; use the Vidur backend and its top-level
 `all_reduce_input_file` option. The TP16 FFN and KV/M2N tables are explicit
 source data, not automatic LUTs. See
 [Canonical Qwen3-4B H200 Data](../profiling/README.md#canonical-qwen3-4b-h200-data-2026-12-10).

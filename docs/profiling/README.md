@@ -4,7 +4,7 @@
 
 | Date       | Summary of Changes |
 | ---------- | ------------------ |
-| 2026-12-11 | Pointed the PD experiment config at canonical 1210 data by default and retained `inputs/profiles` as the 1209 archive. |
+| 2026-12-11 | Pointed the PD experiment config at canonical 1210 data by default, added `--profile-source archive` for the 1209 baseline, clarified PD-AF's archive H200 table and H200-zero CPU behavior, and corrected Vidur/default-backend docs. |
 | 2026-12-10 | Merged the 2026-12-10 Qwen3-4B H200 re-test into the canonical data layout and documented PD-AF opt-outs. |
 | 2026-12-09 | Added the Qwen3-4B H200 kernel-gap correction and vLLM CustomAllreduce table usage for CO/PD/PD-AF runs. |
 | 2026-10-15 | Updated the release version to `pre-release-v0.4`. |
@@ -509,7 +509,7 @@ CUDA `12.8`).
 | `compute/h200/Qwen3-4B/linear_op_ffn_tp16_2node_kernel_only.csv` | 15 × 84 | FFN-only TP16; attention/emb columns empty. |
 | `cpu_overhead/h200_dgx/Qwen3-4B/cpu_overheads.csv` | 96 × 25 | CO/PD; PD-AF scripts opt out (table has `forward_launch`). |
 | `cpu_overhead/h200_dgx/Qwen3-4B/cpu_overheads_kernel_only.csv` | 36 × 21 | TP1/2/4/8; the 9 all-empty TP16 rows were dropped so the schema validates. |
-| `network/h200_dgx/all_reduce_vllm_custom_ar.csv` | 45 × 13 | Vidur CC backend only; default `analytical` ignores it. |
+| `network/h200_dgx/all_reduce_vllm_custom_ar.csv` | 45 × 13 | Vidur CC backend only; public examples pass `analytical`, and the direct CLI default `astra_sim_analytical` also ignores it. |
 | `network/h200_prefill_to_decode_attn/kv_connector_p2p_slowdown.csv` | 16 × 23, 8 populated | Source for the scalar `kv_send_slowdown_per_layer_ms`; not auto-read. |
 | `network/a2f_h200_to_h200/ai_lab_h200_m2n_expanded.csv` | 61 × 25, 44 populated | Fitting/analysis source; the analytical M2N predictor does not read it. |
 
@@ -534,8 +534,12 @@ CUDA `12.8`).
   --random_forrest_execution_time_predictor_config_cpu_overhead_input_file ""
   ```
 
-  and keep the kernel-only HPP2 CPU table. Do not remove either opt-out. A
-  custom PD-AF command that omits them will stop with the existing guards.
+  and keep the kernel-only HPP2 CPU table. For `WEIGHT_STREAM_LAYERS=0` the
+  example passes the HPP2 base table explicitly, so the predictor does not
+  auto-discover the new H200 canonical table. HPP2 resolves the TP16 rows;
+  H200 TP8 has no matching rows and keeps its host terms at zero, matching
+  the stream 1/2/3 arms. Do not remove either opt-out. A custom PD-AF command
+  that omits them will stop with the existing guards.
 - **TP16 FFN:** `linear_op_ffn_tp16_2node_kernel_only.csv` is FFN-only and
   must be pointed at explicitly for the `DECODE_FFN` role. The canonical
   `cpu_overheads_kernel_only.csv` has no TP16 rows, so a TP16 H200 FFN arm has
@@ -550,7 +554,9 @@ CUDA `12.8`).
 
 ### vLLM CustomAllreduce
 
-Default `analytical` runs ignore the custom table. To use it:
+Public examples pass `analytical`, and the direct CLI/config default is
+`astra_sim_analytical`; both ignore the custom table. To use it, set the
+top-level backend and input file:
 
 ```bash
 --cc_backend_config_type vidur \
@@ -558,19 +564,26 @@ Default `analytical` runs ignore the custom table. To use it:
   data/profiling/network/h200_dgx/all_reduce_vllm_custom_ar.csv
 ```
 
-Per-role clusters use the role prefix. `VidurCCBackend` filters by
-`num_workers`, `devices_per_node`, and `collective`, and ignores `config_role`;
-the 11 CustomAllreduce and 4 NCCL-fallback rows per TP train one `num_tokens`
-regressor, so the 8 MiB transition may be smoothed. If exact piecewise
-behavior is required, split the table.
+The role-level `--cluster_config_<role>_cc_backend_config_type vidur` only
+selects Vidur for that cluster; it does not have a role-prefixed
+`all_reduce_input_file`. If the top-level backend is not `vidur`, that role
+falls back to a default Vidur config and ignores the top-level input-file
+override. `VidurCCBackend` filters by `num_workers`, `devices_per_node`, and
+`collective`, and ignores `config_role`; the 11 CustomAllreduce and 4
+NCCL-fallback rows per TP train one `num_tokens` regressor, so the 8 MiB
+transition may be smoothed. If exact piecewise behavior is required, split
+the table.
 
 ### PD experiment inputs
 
 `examples/run_experiments/qwen3_4b_h200_hpp2/pd/config.json` defaults to the
-canonical `{repo}/data/profiling/...` Qwen3-4B H200 tables. The
-`inputs/profiles/` copies are the 2026-12-09 archive used by
-`tables.json`/`check_data.py` and to reproduce the old baseline; they are not
-the default runtime input. The PD-AF experiment does not read that copy.
+canonical `{repo}/data/profiling/...` Qwen3-4B H200 tables. Use
+`run_pd.py --profile-source archive` to read the `inputs/profiles/` copies,
+which are the 2026-12-09 archive used by `tables.json`/`check_data.py` and to
+reproduce the old `verify.py pd` baseline. The 16-card PD-AF experiment
+(`qwen3_4b_h200_hpp2/pdaf/run.py`) still reads
+`inputs/profiles/linear_op_kernel_only.csv` for its H200 arm; it is not on the
+canonical PD path.
 
 Relevant checks:
 

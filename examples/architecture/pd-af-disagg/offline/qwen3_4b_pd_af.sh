@@ -166,7 +166,13 @@ if ! grep -qi "hostbounce" "$HPP2_CPU_OVERHEAD_TABLE"; then
 fi
 
 case "$WEIGHT_STREAM_LAYERS" in
-  0) CPU_OVERHEAD_TEMPLATE="" ;;
+  0)
+    # Pass the HPP2 base table explicitly.  Omitting the flag would let the
+    # predictor auto-discover the new H200 canonical table, which would add
+    # Decode-Attention host time only in the non-streaming arm.  H200 has TP8
+    # while this table has TP16 rows, so H200 host terms stay zero.
+    CPU_OVERHEAD_TEMPLATE="$HPP2_CPU_OVERHEAD_TABLE"
+    ;;
   1|2|3)
     STREAM_CPU_OVERHEAD_FILE="data/profiling/cpu_overhead/hpp2_16rank/Qwen3-4B/cpu_overheads_kernel_only_stream${WEIGHT_STREAM_LAYERS}.csv"
     if [ ! -f "$STREAM_CPU_OVERHEAD_FILE" ]; then
@@ -343,8 +349,9 @@ CMD=(
   --fixed_request_length_generator_config_decode_tokens "$DECODE_TOKENS"
   "${ARRIVAL_ARGS[@]}"
 
-  # Use the filled HPP2 CPU-overhead table.  H200 clusters have no table and
-  # will log a warning and price their host terms as 0.
+  # Use the filled HPP2 CPU-overhead table. H200 roles have TP8 and this
+  # table only has TP16 rows, so they log a warning and price their host
+  # terms as 0; the stream depth comparison stays controlled.
   --no-random_forrest_execution_time_predictor_config_skip_cpu_overhead_modeling
   --random_forrest_execution_time_predictor_config_k_fold_cv_splits 3
   # The canonical Qwen3-4B H200 kernel_gap.csv is for CO/PD. PD-AF rejects

@@ -617,13 +617,31 @@ def build_command(
         cmd.append("--random_forrest_execution_time_predictor_config_skip_cpu_overhead_modeling")
     else:
         cmd.append("--no-random_forrest_execution_time_predictor_config_skip_cpu_overhead_modeling")
-        if exp.weight_stream_layers in (1, 2, 3):
-            cmd.extend(
-                [
-                    "--random_forrest_execution_time_predictor_config_cpu_overhead_kernel_only_input_file",
-                    f"./data/profiling/cpu_overhead/{{NETWORK_DEVICE}}/{{MODEL}}/cpu_overheads_kernel_only_stream{exp.weight_stream_layers}.csv",
-                ]
+        if exp.weight_stream_layers == 0:
+            # Do not leave the kernel-only table unset: the predictor would
+            # auto-discover the new H200 canonical table and add host time only
+            # in the non-streaming arm. H200 TP8 does not match this TP16 table,
+            # so H200 host terms remain zero.
+            cpu_table = (
+                "./data/profiling/cpu_overhead/hpp2_16rank/{MODEL}/"
+                "cpu_overheads_kernel_only.csv"
             )
+        elif exp.weight_stream_layers in (1, 2, 3):
+            cpu_table = (
+                "./data/profiling/cpu_overhead/{NETWORK_DEVICE}/{MODEL}/"
+                f"cpu_overheads_kernel_only_stream{exp.weight_stream_layers}.csv"
+            )
+        else:
+            raise ValueError(
+                "weight_stream_layers must be 0, 1, 2, or 3; "
+                f"got {exp.weight_stream_layers}"
+            )
+        cmd.extend(
+            [
+                "--random_forrest_execution_time_predictor_config_cpu_overhead_kernel_only_input_file",
+                cpu_table,
+            ]
+        )
 
     return cmd
 
@@ -1898,17 +1916,25 @@ def preflight(
     # HostBounce PCIe segment as zero for that stream depth.
     missing_stream_tables: dict[str, list[str]] = {}
     for exp in selected:
-        if exp.skip_cpu_overhead or exp.weight_stream_layers not in (1, 2, 3):
+        if exp.skip_cpu_overhead:
             continue
-        rel = (
-            "data/profiling/cpu_overhead/hpp2_16rank/Qwen3-4B/"
-            f"cpu_overheads_kernel_only_stream{exp.weight_stream_layers}.csv"
-        )
+        if exp.weight_stream_layers == 0:
+            rel = (
+                "data/profiling/cpu_overhead/hpp2_16rank/Qwen3-4B/"
+                "cpu_overheads_kernel_only.csv"
+            )
+        elif exp.weight_stream_layers in (1, 2, 3):
+            rel = (
+                "data/profiling/cpu_overhead/hpp2_16rank/Qwen3-4B/"
+                f"cpu_overheads_kernel_only_stream{exp.weight_stream_layers}.csv"
+            )
+        else:
+            continue
         if not (REPO_ROOT / rel).exists():
             missing_stream_tables.setdefault(rel, []).append(exp.name)
     for rel, names in sorted(missing_stream_tables.items()):
         errors.append(
-            f"缺少流式 CPU-overhead 表：{rel}（配置：{', '.join(names[:4])}"
+            f"缺少 CPU-overhead 表：{rel}（配置：{', '.join(names[:4])}"
             f"{' 等' if len(names) > 4 else ''}）"
         )
     missing_modules: list[str] = []
