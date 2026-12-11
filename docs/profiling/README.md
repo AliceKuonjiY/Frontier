@@ -519,6 +519,9 @@ CUDA `12.8`).
   and CPU-overhead tables are auto-discovered. The new `linear_op_kernel_only`
   is a superset of the old columns; attention/norm values are unchanged, MLP
   small-token values are higher. Retrain the predictor cache after the swap.
+  The CPU-overhead table has `pipeline_stage_id=0` only; for `num_pipeline_stages>1`
+  the auto-discovered two-stream pricing is skipped with a warning. An explicit
+  incomplete table still fails fast. Provide a full-stage table when PP>1.
 - **AF / PD-AF:** the canonical `kernel_gap.csv` must not be used. The
   Qwen3-4B PD-AF example and `examples/run_experiments/run_pdaf_experiments.py`
   pass an empty kernel-gap path explicitly:
@@ -561,9 +564,11 @@ CUDA `12.8`).
   `ai_lab_h200_m2n_expanded.csv` are source data, not automatic LUTs. For KV,
   select the row matching the P/D topology and set
   `kv_connector=p2p_nccl`; the measurements used NIXL/UCX async, so this is a
-  calibrated approximation. Leave the eight 32G rows unused. For M2N, use the
-  clean P10/floors for `AF-08-RTT`, `N2-8x8-AF08/16/32-A2F`, and
-  `N2-4to8-AF08-A2F`; the 17 four-node rows are empty.
+  calibrated approximation. `p2p_nccl` is only accepted for the PDD prefill
+  role; PD-AF must keep its own KV connector/LUT. Leave the eight 32G rows
+  unused. For M2N, use the clean P10/floors for `AF-08-RTT`,
+  `N2-8x8-AF08/16/32-A2F`, and `N2-4to8-AF08-A2F`; the 17 four-node rows are
+  empty.
 
 ### vLLM CustomAllreduce
 

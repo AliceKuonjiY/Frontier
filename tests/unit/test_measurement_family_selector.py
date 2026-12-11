@@ -11,6 +11,7 @@ from frontier.config import global_vars
 from frontier.config.device_sku_config import H800DeviceSKUConfig
 from frontier.entities import EPBatchGroup
 from frontier.execution_time_predictor.measurement_input_paths import (
+    DEFAULT_CPU_OVERHEAD_INPUT_FILE,
     uses_two_stream_eager_pricing,
 )
 from frontier.moe_ep_workload import materialize_layer_ep_workload
@@ -780,6 +781,28 @@ def test_two_stream_eager_pricing_takes_stage_tables_covering_every_stage(tmp_pa
     assert uses_two_stream_eager_pricing(
         _predictor_config(), first, sys_arch="pd-disaggregation", replica_config=_replica(1)
     ) is True
+
+
+def test_two_stream_eager_pricing_skips_incomplete_auto_table_for_pp(tmp_path) -> None:
+    first = _stage_table(tmp_path / "first.csv", (0,))
+    layout = {"sys_arch": "co-location", "replica_config": _replica(2)}
+
+    assert (
+        uses_two_stream_eager_pricing(
+            _predictor_config(
+                cpu_overhead_input_file=DEFAULT_CPU_OVERHEAD_INPUT_FILE
+            ),
+            first,
+            **layout,
+        )
+        is False
+    )
+    with pytest.raises(ValueError, match=r"stages \[0\]; num_pipeline_stages=2"):
+        uses_two_stream_eager_pricing(
+            _predictor_config(cpu_overhead_input_file=first),
+            first,
+            **layout,
+        )
 
 
 def test_two_stream_eager_pricing_needs_rows_for_the_replica_model_and_tp(tmp_path) -> None:

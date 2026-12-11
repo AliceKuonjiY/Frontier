@@ -1704,13 +1704,16 @@ def write_summary(rows: list[dict[str, Any]], path: Path, manifest: dict[str, An
         for r in all_rows:
             name = r.get("name", "—")
             fp = r.get("run_fingerprint")
+            current_fp = (manifest.get("current_fingerprints") or {}).get(name)
             if name in pending_set:
                 state = "待重跑"
-            elif name in invalid_names:
-                state = "指标缺失"
             elif not fp:
                 state = "无指纹"
-            elif name in valid_names and fp == (manifest.get("current_fingerprints") or {}).get(name):
+            elif fp != current_fp:
+                state = "旧/不匹配"
+            elif name in invalid_names:
+                state = "指标缺失"
+            elif name in valid_names:
                 state = "可复用"
             else:
                 state = "旧/不匹配"
@@ -2306,7 +2309,7 @@ def main() -> int:
         print(f"输出目录 : {output_dir}")
         print(f"配置数   : {len(selected)}（缓存 {len(selected) - len(to_run)}，待跑 {len(to_run)}）")
         if stale and not args.force:
-            print(f"不可复用 : {len(stale)} 个已有记录缺少可恢复指标，将重跑")
+            print(f"不可复用 : {len(stale)} 个已有记录与当前指纹不匹配或指标不完整，将重跑")
         pending_before = [
             c for c in selected if pending_path(c).exists()
         ]

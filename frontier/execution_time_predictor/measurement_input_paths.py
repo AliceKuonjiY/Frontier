@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 from typing import Any
@@ -14,6 +15,11 @@ from frontier.profiling.cpu_overhead.schema import (
     CPU_OVERHEAD_PIPELINE_STAGE_COLUMN,
 )
 from frontier.types import MeasurementType
+
+logger = logging.getLogger(__name__)
+DEFAULT_CPU_OVERHEAD_INPUT_FILE = (
+    "./data/profiling/cpu_overhead/{NETWORK_DEVICE}/{MODEL}/cpu_overheads.csv"
+)
 
 
 @dataclass(frozen=True)
@@ -197,6 +203,20 @@ def uses_two_stream_eager_pricing(
     rows = rows[(rows["model_name"] == model_name) & (rows["tensor_parallel_degree"] == tensor_parallel_degree)]
     stages = set(rows[CPU_OVERHEAD_PIPELINE_STAGE_COLUMN])
     if stages != set(range(num_pipeline_stages)):
+        configured_cpu_file = getattr(config, "cpu_overhead_input_file", None)
+        if configured_cpu_file == DEFAULT_CPU_OVERHEAD_INPUT_FILE:
+            logger.warning(
+                "%s has pipeline stages %s for model=%r, TP=%s, but "
+                "num_pipeline_stages=%s; skipping two-stream eager pricing "
+                "for the auto-discovered table. Provide a complete-stage table "
+                "or disable CPU-overhead modeling.",
+                cpu_overhead_input_file,
+                sorted(stages),
+                model_name,
+                tensor_parallel_degree,
+                num_pipeline_stages,
+            )
+            return False
         raise ValueError(
             f"{cpu_overhead_input_file} has rows for model_name={model_name!r}, "
             f"tensor_parallel_degree={tensor_parallel_degree} at pipeline stages {sorted(stages)}; "
