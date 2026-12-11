@@ -45,21 +45,21 @@ python "$e/verify.py" ffn --output "$e/runs/ffn"
 
 ### 回放另外三项实验
 
-服务仿真会训练随机森林并生成缓存。下面每条 `--output` 指向独立的新目录；保留产出的有效命令、分组表和逐轮数据供核查。算子训练使用的线程数可以用 `--workers` 调整。
+服务仿真会训练随机森林并生成缓存。下面每条 `--output` 指向独立的新目录；保留产出的有效命令、分组表和逐轮数据供核查。算子训练使用的线程数可以用 `--workers` 调整。PD 默认使用 1210 canonical 表；`verify.py pd` 的参考表是 1209 基线，因此完整和单轮 PD 复现都要显式加 `--profile-source archive`。
 
 ```powershell
-python "$e/pd/run_pd.py" --data "$e/inputs" --output "$e/runs/pd"
-python "$e/verify.py" pd --output "$e/runs/pd"
+python "$e/pd/run_pd.py" --data "$e/inputs" --output "$e/runs/pd-archive" --profile-source archive
+python "$e/verify.py" pd --output "$e/runs/pd-archive"
 python "$e/pdaf/run.py" pair --data "$e/inputs" --output "$e/runs/pair"
 python "$e/verify.py" pair --output "$e/runs/pair"
 python "$e/pdaf/run.py" sweep --data "$e/inputs" --output "$e/runs/sweep"
 python "$e/verify.py" sweep --output "$e/runs/sweep"
 ```
 
-只想先观察一个实际批次，可以单独回放 B32 第 1 轮。单轮同样需要对应算子预测缓存，首次运行包含训练时间。
+只想先观察一个实际批次，可以单独回放 B32 第 1 轮。单轮同样需要对应算子预测缓存，首次运行包含训练时间；旧基线同样加 `--profile-source archive`。
 
 ```powershell
-python "$e/pd/run_pd.py" --run-id PD-B32-R01 --data "$e/inputs" --output "$e/runs/pd-one"
+python "$e/pd/run_pd.py" --run-id PD-B32-R01 --data "$e/inputs" --output "$e/runs/pd-one" --profile-source archive
 python "$e/verify.py" pd --partial --output "$e/runs/pd-one"
 python "$e/pdaf/run.py" pair --run-id PD-B32-R01 --data "$e/inputs" --output "$e/runs/pair-one"
 python "$e/verify.py" pair --partial --output "$e/runs/pair-one"

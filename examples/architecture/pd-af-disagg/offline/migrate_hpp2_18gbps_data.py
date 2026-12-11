@@ -20,7 +20,7 @@ The script is idempotent.  It writes:
     network/hpp2_16rank/all_reduce.csv              # die2die 266 GB/s
     network/hpp2_16rank/all_reduce_superlink.csv    # SuperLink 18 GB/s
     cpu_overhead/hpp2_16rank/Qwen3-4B/cpu_overheads_kernel_only.csv
-    cpu_overhead/hpp2_16rank/Qwen3-4B/cpu_overheads_kernel_only_stream{1,2,3}.csv
+    cpu_overhead/hpp2_16rank/Qwen3-4B/cpu_overheads_kernel_only_stream{0,1,2,3}.csv
 
 All inputs are validated and every output is generated in a staging directory
 before any destination file is replaced.  A partial HPP2sim profile therefore
@@ -54,6 +54,7 @@ OUTPUT_FILES = (
     Path("network/hpp2_16rank/all_reduce.csv"),
     Path("network/hpp2_16rank/all_reduce_superlink.csv"),
     Path(f"cpu_overhead/hpp2_16rank/{MODEL}/cpu_overheads_kernel_only.csv"),
+    Path(f"cpu_overhead/hpp2_16rank/{MODEL}/cpu_overheads_kernel_only_stream0.csv"),
     Path(f"cpu_overhead/hpp2_16rank/{MODEL}/cpu_overheads_kernel_only_stream1.csv"),
     Path(f"cpu_overhead/hpp2_16rank/{MODEL}/cpu_overheads_kernel_only_stream2.csv"),
     Path(f"cpu_overhead/hpp2_16rank/{MODEL}/cpu_overheads_kernel_only_stream3.csv"),
@@ -310,6 +311,12 @@ def migrate_stream_cpu_tables(
     for row in weight_rows:
         key = (int(row["num_workers"]), int(row["num_layers"]))
         stream_ms[key] = float(row["time_stats.weight_stream.median"])
+
+    write_csv(
+        dest_dir / "cpu_overheads_kernel_only_stream0.csv",
+        fieldnames,
+        [dict(row) for row in base_rows],
+    )
 
     for depth in (1, 2, 3):
         per_layer_ms = stream_ms[(16, depth)] / LAYERS

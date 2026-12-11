@@ -7,7 +7,7 @@
 | 8 张 H200 | 2 个 TP4 副本 | 权重常驻；跨节点直连 RDMA |
 | 8 张双 die HPP2 | 1 个 TP16 副本 | 2 层权重流式加载；跨节点链路与 HPP2 端点激活搬运均计时 |
 
-每轮用实测请求的相对到达时间和长度，两臂各自运行 Frontier 的调度器。H200 的 DF 计时读取随数据包提供的 TP 分片实测表。HPP2 的 DF 计算使用固定提交的 SOL 估算表，HPP2 组内归约采用 266 GB/s 的解析 ring，`cpu_overheads_kernel_only_stream2.csv` 计入端点搬运与两层串行权重加载。H200 角色按该提交默认的可选 CPU 表路径取值。上游该路径缺 Qwen3-4B 的对应表，这部分开销取零。
+每轮用实测请求的相对到达时间和长度，两臂各自运行 Frontier 的调度器。H200 的 DF 计时读取随数据包提供的 1209 归档表 `inputs/profiles/linear_op_kernel_only.csv`，pair/sweep 必须保留该文件。HPP2 的 DF 计算使用固定提交的 SOL 估算表，HPP2 组内归约采用 266 GB/s 的解析 ring，`cpu_overheads_kernel_only_stream2.csv` 计入端点搬运与两层串行权重加载。H200 角色按该提交默认的可选 CPU 表路径取值。上游该路径缺 Qwen3-4B 的对应表，这部分开销取零。
 
 ## 运行
 

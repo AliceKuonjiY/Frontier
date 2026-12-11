@@ -48,6 +48,15 @@ def test_hpp2_cpu_overhead_is_18_gbps() -> None:
     )
 
 
+def test_hpp2_stream0_cpu_table_matches_no_stream_baseline() -> None:
+    base = (
+        PROFILES
+        / "cpu_overhead/hpp2_16rank/Qwen3-4B/cpu_overheads_kernel_only.csv"
+    )
+    stream0 = base.with_name("cpu_overheads_kernel_only_stream0.csv")
+    assert stream0.read_bytes() == base.read_bytes()
+
+
 def test_hpp2_allreduce_die2die_and_superlink_tables() -> None:
     die2die = _rows(PROFILES / "network/hpp2_16rank/all_reduce.csv")
     superlink = _rows(

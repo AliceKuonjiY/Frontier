@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import csv
+import importlib.util
 import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -95,6 +97,16 @@ def _capture_cli(
 def _option_value(argv: list[str], option: str) -> str:
     index = argv.index(option)
     return argv[index + 1]
+
+
+def _load_pdaf_runner():
+    path = REPO_ROOT / "examples" / "run_experiments" / "run_pdaf_experiments.py"
+    spec = importlib.util.spec_from_file_location("run_pdaf_experiments_test", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 @pytest.mark.parametrize("relative", ALL_CASES)
@@ -370,6 +382,55 @@ def test_qwen3_4b_pdaf_script_uses_network_device_template_for_weight_streaming(
     assert _option_value(argv, "--cluster_config_decode_ffn_replica_config_streamed_ffn_layers") == "3"
 
 
+def test_qwen3_4b_pdaf_script_opts_out_of_canonical_guard_tables(
+    tmp_path: Path,
+) -> None:
+    argv = _capture_cli(
+        tmp_path,
+        "offline/qwen3_4b_pd_af.sh",
+        env_overrides={"OUT_DIR": (tmp_path / "out").as_posix()},
+    )
+    assert _option_value(
+        argv,
+        "--random_forrest_execution_time_predictor_config_kernel_gap_input_file",
+    ) == ""
+    assert _option_value(
+        argv,
+        "--random_forrest_execution_time_predictor_config_cpu_overhead_input_file",
+    ) == ""
+
+
+def test_run_pdaf_build_command_keeps_guard_opt_outs_and_stream0() -> None:
+    runner = _load_pdaf_runner()
+    exp = runner.Experiment(
+        name="unit", stage="core", p_rep=1, p_tp=8, d_rep=1, d_tp=8
+    )
+    argv = runner.build_command(exp)
+    assert _option_value(
+        argv,
+        "--random_forrest_execution_time_predictor_config_kernel_gap_input_file",
+    ) == ""
+    assert _option_value(
+        argv,
+        "--random_forrest_execution_time_predictor_config_cpu_overhead_input_file",
+    ) == ""
+
+    stream0 = runner.Experiment(
+        name="unit-stream0",
+        stage="core",
+        p_rep=1,
+        p_tp=8,
+        d_rep=1,
+        d_tp=8,
+        weight_stream_layers=0,
+    )
+    argv0 = runner.build_command(stream0)
+    assert _option_value(
+        argv0,
+        "--random_forrest_execution_time_predictor_config_cpu_overhead_kernel_only_input_file",
+    ).endswith("cpu_overheads_kernel_only_stream0.csv")
+
+
 def test_qwen3_4b_pdaf_allows_attention_replica_overrides(tmp_path: Path) -> None:
     argv = _capture_cli(
         tmp_path,
@@ -609,6 +670,10 @@ def test_qwen3_4b_allows_diagnostic_override_for_stream0_with_warning(
     argv = capture_path.read_text(encoding="utf-8").splitlines()
     assert _option_value(argv, "--cluster_config_decode_ffn_replica_config_usable_memory_mb") == "192"
     assert _option_value(argv, "--cluster_config_decode_ffn_replica_config_planning_overhead_mb") == "0"
+    assert _option_value(
+        argv,
+        "--random_forrest_execution_time_predictor_config_cpu_overhead_kernel_only_input_file",
+    ).endswith("cpu_overheads_kernel_only_stream0.csv")
 
 
 @pytest.mark.parametrize(

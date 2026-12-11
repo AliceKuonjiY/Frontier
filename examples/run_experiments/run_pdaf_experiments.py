@@ -617,7 +617,7 @@ def build_command(
         cmd.append("--random_forrest_execution_time_predictor_config_skip_cpu_overhead_modeling")
     else:
         cmd.append("--no-random_forrest_execution_time_predictor_config_skip_cpu_overhead_modeling")
-        if exp.weight_stream_layers in (1, 2, 3):
+        if exp.weight_stream_layers in (0, 1, 2, 3):
             cmd.extend(
                 [
                     "--random_forrest_execution_time_predictor_config_cpu_overhead_kernel_only_input_file",
@@ -1894,11 +1894,11 @@ def preflight(
             errors.append(f"缺少 profiling 文件：{rel}")
 
     # The streamed-weight CPU-overhead tables are scenario-specific.  Missing
-    # tables must fail before any run: the predictor would otherwise price the
-    # HostBounce PCIe segment as zero for that stream depth.
+    # tables must fail before any run: stream0 covers the no-weight-stream
+    # HostBounce path, while stream1-3 add the corresponding stream latency.
     missing_stream_tables: dict[str, list[str]] = {}
     for exp in selected:
-        if exp.skip_cpu_overhead or exp.weight_stream_layers not in (1, 2, 3):
+        if exp.skip_cpu_overhead or exp.weight_stream_layers not in (0, 1, 2, 3):
             continue
         rel = (
             "data/profiling/cpu_overhead/hpp2_16rank/Qwen3-4B/"

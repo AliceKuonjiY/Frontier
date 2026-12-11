@@ -166,15 +166,14 @@ if ! grep -qi "hostbounce" "$HPP2_CPU_OVERHEAD_TABLE"; then
 fi
 
 case "$WEIGHT_STREAM_LAYERS" in
-  0) CPU_OVERHEAD_TEMPLATE="" ;;
-  1|2|3)
+  0|1|2|3)
     STREAM_CPU_OVERHEAD_FILE="data/profiling/cpu_overhead/hpp2_16rank/Qwen3-4B/cpu_overheads_kernel_only_stream${WEIGHT_STREAM_LAYERS}.csv"
     if [ ! -f "$STREAM_CPU_OVERHEAD_FILE" ]; then
       echo "ERROR: missing stream CPU-overhead table: $STREAM_CPU_OVERHEAD_FILE" >&2
       exit 2
     fi
     # Keep {NETWORK_DEVICE}/{MODEL} placeholders so only hpp2_16rank resolves
-    # the HPP2 streaming table while h200_dgx stays unpopulated (host term = 0).
+    # the HPP2 table while h200_dgx stays unpopulated (host term = 0).
     CPU_OVERHEAD_TEMPLATE="./data/profiling/cpu_overhead/{NETWORK_DEVICE}/{MODEL}/cpu_overheads_kernel_only_stream${WEIGHT_STREAM_LAYERS}.csv"
     ;;
   *)
