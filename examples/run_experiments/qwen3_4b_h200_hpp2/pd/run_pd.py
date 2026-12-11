@@ -61,17 +61,17 @@ def load_inputs(data):
     return requests, measured
 
 
-def prepare(folder, rows, data, workers):
+def prepare(folder, rows, data, workers, repo):
     folder.mkdir(parents=True, exist_ok=True)
     config = json.loads((HERE / "config.json").read_text(encoding="utf-8"))
     flags = []
-    substitutions = dict(data=data, output=folder.parent, round=folder, run_id=folder.name, workers=workers)
+    substitutions = dict(data=data, output=folder.parent, round=folder, run_id=folder.name, workers=workers, repo=repo)
     for name, value in config.items():
         flags.append("--" + name)
         if value is None:
             continue
         values = value if isinstance(value, list) else [value.format(**substitutions)]
-        if isinstance(value, str) and any(key in value for key in ("{data}", "{output}", "{round}")):
+        if isinstance(value, str) and any(key in value for key in ("{data}", "{output}", "{round}", "{repo}")):
             path = Path(values[0]).resolve()
             if name.endswith("_input_file") and not path.is_file():
                 raise FileNotFoundError(path)
@@ -206,7 +206,7 @@ def main():
     rounds, audits = [], []
     for run_id in ids:
         folder = out / run_id
-        prepare(folder, requests[run_id], data, args.workers)
+        prepare(folder, requests[run_id], data, args.workers, repo)
         if args.prepare_only:
             continue
         command = [sys.executable, "-B", str(Path(__file__).resolve()), "--repo", str(repo),

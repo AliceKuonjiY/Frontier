@@ -1,0 +1,2 @@
+# Keep shell scripts LF-only so backslash continuations parse on every host.
+*.sh text eol=lf

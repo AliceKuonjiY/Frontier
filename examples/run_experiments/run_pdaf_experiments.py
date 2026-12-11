@@ -562,6 +562,14 @@ def build_command(
         "3",
         "--random_forrest_execution_time_predictor_config_num_training_job_threads",
         str(training_threads),
+        # PD-AF rejects any existing kernel_gap table. The canonical
+        # Qwen3-4B H200 table is for CO/PD; use an empty path here.
+        "--random_forrest_execution_time_predictor_config_kernel_gap_input_file",
+        "",
+        # The canonical CUDA_EVENT CPU table carries forward_launch, which
+        # PD-AF rejects; keep the kernel-only table and disable this one.
+        "--random_forrest_execution_time_predictor_config_cpu_overhead_input_file",
+        "",
         # Metrics
         "--metrics_config_output_dir",
         str(metrics_output_dir or OUT_ROOT),

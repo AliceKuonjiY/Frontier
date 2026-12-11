@@ -347,6 +347,13 @@ CMD=(
   # will log a warning and price their host terms as 0.
   --no-random_forrest_execution_time_predictor_config_skip_cpu_overhead_modeling
   --random_forrest_execution_time_predictor_config_k_fold_cv_splits 3
+  # The canonical Qwen3-4B H200 kernel_gap.csv is for CO/PD. PD-AF rejects
+  # any existing gap table, so point the predictor at an empty path.
+  --random_forrest_execution_time_predictor_config_kernel_gap_input_file ""
+  # The canonical CUDA_EVENT CPU table carries forward_launch, which PD-AF
+  # rejects for two-stream eager pricing. PD-AF keeps the kernel-only HPP2
+  # table below; disable the CUDA_EVENT table.
+  --random_forrest_execution_time_predictor_config_cpu_overhead_input_file ""
 
   --metrics_config_output_dir "$OUT_DIR"
   --metrics_config_run_id "$RUN_ID"

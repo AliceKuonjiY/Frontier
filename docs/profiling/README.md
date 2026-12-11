@@ -4,6 +4,9 @@
 
 | Date       | Summary of Changes |
 | ---------- | ------------------ |
+| 2026-12-11 | Pointed the PD experiment config at canonical 1210 data by default and retained `inputs/profiles` as the 1209 archive. |
+| 2026-12-10 | Merged the 2026-12-10 Qwen3-4B H200 re-test into the canonical data layout and documented PD-AF opt-outs. |
+| 2026-12-09 | Added the Qwen3-4B H200 kernel-gap correction and vLLM CustomAllreduce table usage for CO/PD/PD-AF runs. |
 | 2026-10-15 | Updated the release version to `pre-release-v0.4`. |
 | 2026-10-14 | Documented the measurement methods and their output files, the kernel-gap and CPU-overhead producers, the full input taxonomy, and the checked-in H200 tables. |
 | 2026-10-10 | Documented the padded grouped-GEMM columns and the BLOCK_SIZE_M ranges the simulator requires. |
@@ -74,6 +77,12 @@ Checked-in H200 tables follow this layout for `llama2_7b_dense_example`,
 `data/profiling/compute/h200/` and `data/profiling/cpu_overhead/h200_dgx/`.
 They come from the profiling runs of the vLLM accuracy gate in
 `tests/comparison/e2e_gate/`.
+
+The Qwen3-4B H200 data is stored in the canonical
+`data/profiling/compute/h200/Qwen3-4B/kernel_gap.csv` path. PD-AF scripts
+explicitly opt out of the gap and CUDA_EVENT CPU tables because PD-AF rejects
+both. See
+[Canonical Qwen3-4B H200 Data](#canonical-qwen3-4b-h200-data-2026-12-10).
 
 ### Measurement methods
 
@@ -477,6 +486,98 @@ bash examples/profiling/smoke_simulator_moe_csv.sh \
   --moe-csv data/profiling/compute/<device>/<model>/moe.csv \
   --metrics-output-dir outputs/examples/profiling-simulator \
   --run-id my_moe_csv_smoke
+```
+
+## Canonical Qwen3-4B H200 Data (2026-12-10)
+
+The 2026-12-09 correction and the 2026-12-10 standard re-test are merged into
+the canonical `data/profiling/` layout. The `backfill_1210/` side tree and
+`kernel_gap.co_pd.csv` have been removed; the previous versions remain
+recoverable from git history.
+
+Provenance: NVIDIA H200, driver `595.71.05`, PyTorch `2.11.0+cu130`, CUDA
+`13.0`, vLLM `0.25.1`. The 2-node measurements ran on
+`gpu-lg-cmc-h-h200-1671` and `gpu-l-lg-cmc-h-h200-0393` across a shared
+RoCEv2 spine (`same_leaf=False`). Existing checked-in H200 tables for other
+models use an older stack (driver `570.124.06`, PyTorch `2.8.0+cu128`,
+CUDA `12.8`).
+
+| Canonical file | Content | Runtime use |
+|------|---------|-------------|
+| `compute/h200/Qwen3-4B/kernel_gap.csv` | 10 rows, TP1/2/4/8; TP16 empty | CO/PD auto-read; PD-AF scripts opt out. |
+| `compute/h200/Qwen3-4B/linear_op_kernel_only.csv` | 60 × 84 | CO/PD and H200 decode; adds the MLP columns. |
+| `compute/h200/Qwen3-4B/linear_op_ffn_tp16_2node_kernel_only.csv` | 15 × 84 | FFN-only TP16; attention/emb columns empty. |
+| `cpu_overhead/h200_dgx/Qwen3-4B/cpu_overheads.csv` | 96 × 25 | CO/PD; PD-AF scripts opt out (table has `forward_launch`). |
+| `cpu_overhead/h200_dgx/Qwen3-4B/cpu_overheads_kernel_only.csv` | 36 × 21 | TP1/2/4/8; the 9 all-empty TP16 rows were dropped so the schema validates. |
+| `network/h200_dgx/all_reduce_vllm_custom_ar.csv` | 45 × 13 | Vidur CC backend only; default `analytical` ignores it. |
+| `network/h200_prefill_to_decode_attn/kv_connector_p2p_slowdown.csv` | 16 × 23, 8 populated | Source for the scalar `kv_send_slowdown_per_layer_ms`; not auto-read. |
+| `network/a2f_h200_to_h200/ai_lab_h200_m2n_expanded.csv` | 61 × 25, 44 populated | Fitting/analysis source; the analytical M2N predictor does not read it. |
+
+### Mode matrix
+
+- **CO / PDD:** the canonical `kernel_gap.csv`, `linear_op_kernel_only.csv`,
+  and CPU-overhead tables are auto-discovered. The new `linear_op_kernel_only`
+  is a superset of the old columns; attention/norm values are unchanged, MLP
+  small-token values are higher. Retrain the predictor cache after the swap.
+- **AF / PD-AF:** the canonical `kernel_gap.csv` must not be used. The
+  Qwen3-4B PD-AF example and `examples/run_experiments/run_pdaf_experiments.py`
+  pass an empty kernel-gap path explicitly:
+
+  ```bash
+  --random_forrest_execution_time_predictor_config_kernel_gap_input_file ""
+  ```
+
+  PD-AF also rejects a CUDA_EVENT CPU table carrying `forward_launch` for
+  two-stream eager pricing. The same entry points pass:
+
+  ```bash
+  --random_forrest_execution_time_predictor_config_cpu_overhead_input_file ""
+  ```
+
+  and keep the kernel-only HPP2 CPU table. Do not remove either opt-out. A
+  custom PD-AF command that omits them will stop with the existing guards.
+- **TP16 FFN:** `linear_op_ffn_tp16_2node_kernel_only.csv` is FFN-only and
+  must be pointed at explicitly for the `DECODE_FFN` role. The canonical
+  `cpu_overheads_kernel_only.csv` has no TP16 rows, so a TP16 H200 FFN arm has
+  compute timing but no measured host overhead.
+- **KV / M2N:** `kv_connector_p2p_slowdown.csv` and
+  `ai_lab_h200_m2n_expanded.csv` are source data, not automatic LUTs. For KV,
+  select the row matching the P/D topology and set
+  `kv_connector=p2p_nccl`; the measurements used NIXL/UCX async, so this is a
+  calibrated approximation. Leave the eight 32G rows unused. For M2N, use the
+  clean P10/floors for `AF-08-RTT`, `N2-8x8-AF08/16/32-A2F`, and
+  `N2-4to8-AF08-A2F`; the 17 four-node rows are empty.
+
+### vLLM CustomAllreduce
+
+Default `analytical` runs ignore the custom table. To use it:
+
+```bash
+--cc_backend_config_type vidur \
+--vidur_cc_backend_config_all_reduce_input_file \
+  data/profiling/network/h200_dgx/all_reduce_vllm_custom_ar.csv
+```
+
+Per-role clusters use the role prefix. `VidurCCBackend` filters by
+`num_workers`, `devices_per_node`, and `collective`, and ignores `config_role`;
+the 11 CustomAllreduce and 4 NCCL-fallback rows per TP train one `num_tokens`
+regressor, so the 8 MiB transition may be smoothed. If exact piecewise
+behavior is required, split the table.
+
+### PD experiment inputs
+
+`examples/run_experiments/qwen3_4b_h200_hpp2/pd/config.json` defaults to the
+canonical `{repo}/data/profiling/...` Qwen3-4B H200 tables. The
+`inputs/profiles/` copies are the 2026-12-09 archive used by
+`tables.json`/`check_data.py` and to reproduce the old baseline; they are not
+the default runtime input. The PD-AF experiment does not read that copy.
+
+Relevant checks:
+
+```bash
+pytest tests/unit/test_kernel_gap_pricing.py \
+       tests/unit/test_hpp2_18gbps_profile_data.py \
+       tests/unit/test_e2e_gate.py -q
 ```
 
 ## Common Overrides
