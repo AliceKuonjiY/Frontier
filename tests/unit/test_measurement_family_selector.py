@@ -10,8 +10,10 @@ import pytest
 from frontier.config import global_vars
 from frontier.config.device_sku_config import H800DeviceSKUConfig
 from frontier.entities import EPBatchGroup
+from frontier.execution_time_predictor import measurement_input_paths as measurement_paths
 from frontier.execution_time_predictor.measurement_input_paths import (
     DEFAULT_CPU_OVERHEAD_INPUT_FILE,
+    resolve_measurement_input_paths,
     uses_two_stream_eager_pricing,
 )
 from frontier.moe_ep_workload import materialize_layer_ep_workload
@@ -797,12 +799,50 @@ def test_two_stream_eager_pricing_skips_incomplete_auto_table_for_pp(tmp_path) -
         )
         is False
     )
+    empty = _stage_table(tmp_path / "empty.csv", ())
+    with pytest.raises(ValueError, match=r"stages \[\]; num_pipeline_stages=1"):
+        uses_two_stream_eager_pricing(
+            _predictor_config(
+                cpu_overhead_input_file=DEFAULT_CPU_OVERHEAD_INPUT_FILE
+            ),
+            empty,
+            sys_arch="co-location",
+            replica_config=_replica(1),
+        )
     with pytest.raises(ValueError, match=r"stages \[0\]; num_pipeline_stages=2"):
         uses_two_stream_eager_pricing(
             _predictor_config(cpu_overhead_input_file=first),
             first,
             **layout,
         )
+
+
+def test_resolver_removes_incomplete_auto_cpu_table_for_pp2(
+    tmp_path, monkeypatch
+) -> None:
+    first = _stage_table(tmp_path / "first.csv", (0,))
+    monkeypatch.setattr(
+        measurement_paths, "DEFAULT_CPU_OVERHEAD_INPUT_FILE", first
+    )
+    config = _predictor_config(cpu_overhead_input_file=first)
+    kwargs = {
+        "device": "h200",
+        "model": "m",
+        "network_device": "h200_dgx",
+    }
+
+    assert (
+        resolve_measurement_input_paths(
+            config, MeasurementType.CUDA_EVENT, replica_config=_replica(2), **kwargs
+        ).cpu_overhead
+        == ""
+    )
+    assert (
+        resolve_measurement_input_paths(
+            config, MeasurementType.CUDA_EVENT, replica_config=_replica(1), **kwargs
+        ).cpu_overhead
+        == first
+    )
 
 
 def test_two_stream_eager_pricing_needs_rows_for_the_replica_model_and_tp(tmp_path) -> None:

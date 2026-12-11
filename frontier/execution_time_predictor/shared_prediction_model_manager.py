@@ -293,6 +293,7 @@ class ExecutionTimePredictionModelManager(
             device=replica_config.device,
             model=replica_config.model_config.get_name(),
             network_device=replica_config.network_device,
+            replica_config=replica_config,
         )
         return (
             paths.compute,
@@ -631,4 +632,5 @@ class ExecutionTimePredictionModelManager(
             device=replica_config.device,
             model=replica_config.model_config.get_name(),
             network_device=replica_config.network_device,
+            replica_config=replica_config,
         )

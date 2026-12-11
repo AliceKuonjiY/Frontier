@@ -520,8 +520,9 @@ CUDA `12.8`).
   is a superset of the old columns; attention/norm values are unchanged, MLP
   small-token values are higher. Retrain the predictor cache after the swap.
   The CPU-overhead table has `pipeline_stage_id=0` only; for `num_pipeline_stages>1`
-  the auto-discovered two-stream pricing is skipped with a warning. An explicit
-  incomplete table still fails fast. Provide a full-stage table when PP>1.
+  the auto-discovered table is disabled for that replica (CPU-overhead modeling
+  off) with a warning. An explicit incomplete table still fails fast. Provide a
+  full-stage table when PP>1.
 - **AF / PD-AF:** the canonical `kernel_gap.csv` must not be used. The
   Qwen3-4B PD-AF example and `examples/run_experiments/run_pdaf_experiments.py`
   pass an empty kernel-gap path explicitly:

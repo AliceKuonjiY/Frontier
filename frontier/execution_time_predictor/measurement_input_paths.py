@@ -56,6 +56,54 @@ def substitute_input_path(
     return resolved
 
 
+def _auto_cpu_overhead_lacks_stages(
+    cpu_overhead_file: str,
+    config: Any,
+    replica_config: Any | None,
+) -> bool:
+    """Whether the default CPU table cannot cover this replica's pipeline."""
+    if replica_config is None:
+        return False
+    if getattr(config, "cpu_overhead_input_file", None) != DEFAULT_CPU_OVERHEAD_INPUT_FILE:
+        return False
+    num_pipeline_stages = int(getattr(replica_config, "num_pipeline_stages", 1) or 1)
+    if num_pipeline_stages <= 1 or not os.path.exists(cpu_overhead_file):
+        return False
+    try:
+        columns = pd.read_csv(cpu_overhead_file, nrows=0).columns
+        if CPU_OVERHEAD_PIPELINE_STAGE_COLUMN not in columns:
+            return False
+        rows = pd.read_csv(
+            cpu_overhead_file,
+            usecols=[
+                "model_name",
+                "tensor_parallel_degree",
+                CPU_OVERHEAD_PIPELINE_STAGE_COLUMN,
+            ],
+        )
+        rows = rows[
+            (rows["model_name"] == replica_config.model_config.get_name())
+            & (
+                rows["tensor_parallel_degree"]
+                == replica_config.attn_tensor_parallel_size
+            )
+        ]
+        stages = set(rows[CPU_OVERHEAD_PIPELINE_STAGE_COLUMN])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    if stages == set(range(num_pipeline_stages)):
+        return False
+    logger.warning(
+        "%s has pipeline stages %s for the auto-discovered CPU-overhead path, "
+        "but num_pipeline_stages=%s; disabling CPU-overhead modeling for this "
+        "replica. Provide a complete-stage table to enable it.",
+        cpu_overhead_file,
+        sorted(stages),
+        num_pipeline_stages,
+    )
+    return True
+
+
 def resolve_measurement_input_paths(
     config: Any,
     measurement_type: MeasurementType,
@@ -64,6 +112,7 @@ def resolve_measurement_input_paths(
     model: str,
     network_device: str,
     overrides: Mapping[str, str] | None = None,
+    replica_config: Any | None = None,
 ) -> MeasurementInputPaths:
     """Resolve one canonical set of profiling paths.
 
@@ -122,19 +171,26 @@ def resolve_measurement_input_paths(
             device=device, model=model, network_device=network_device,
         )
 
+    cpu_overhead_path = selected("cpu_overhead", cpu_overhead_file)
+    if measurement_type == MeasurementType.CUDA_EVENT and _auto_cpu_overhead_lacks_stages(
+        cpu_overhead_path, config, replica_config
+    ):
+        cpu_overhead_path = ""
+
     return MeasurementInputPaths(
         compute=selected("compute", compute),
         attention=selected("attention", attention),
         moe=selected("moe", moe),
         all_reduce=common("all_reduce"),
         send_recv=common("send_recv"),
-        cpu_overhead=selected("cpu_overhead", cpu_overhead_file),
+        cpu_overhead=cpu_overhead_path,
     )
 
 
 def resolve_training_file_paths(
     config: Any, *, device: str, model: str, network_device: str,
     overrides: Mapping[str, str] | None = None,
+    replica_config: Any | None = None,
 ) -> dict[str, str]:
     """Project canonical family paths into the established public dictionary."""
     resolved = {}
@@ -146,6 +202,7 @@ def resolve_training_file_paths(
         paths = resolve_measurement_input_paths(
             config, measurement_type, device=device, model=model,
             network_device=network_device, overrides=overrides,
+            replica_config=replica_config,
         )
         for name in ("compute", "attention", "moe"):
             resolved[f"{name}{suffix}_input_file"] = getattr(paths, name)
@@ -204,7 +261,10 @@ def uses_two_stream_eager_pricing(
     stages = set(rows[CPU_OVERHEAD_PIPELINE_STAGE_COLUMN])
     if stages != set(range(num_pipeline_stages)):
         configured_cpu_file = getattr(config, "cpu_overhead_input_file", None)
-        if configured_cpu_file == DEFAULT_CPU_OVERHEAD_INPUT_FILE:
+        if (
+            num_pipeline_stages > 1
+            and configured_cpu_file == DEFAULT_CPU_OVERHEAD_INPUT_FILE
+        ):
             logger.warning(
                 "%s has pipeline stages %s for model=%r, TP=%s, but "
                 "num_pipeline_stages=%s; skipping two-stream eager pricing "
