@@ -696,3 +696,91 @@ def test_calibration8_names_cover_exactly_eight_experiments() -> None:
     names = {c.name for c in runner.build_all_configs()}
     assert len(runner.CALIBRATION8_NAMES) == 8
     assert runner.CALIBRATION8_NAMES <= names
+
+
+def test_force_withdraws_old_published_row_when_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exp = _experiment()
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    metrics = output_dir / "outputs" / "qwen3_4b" / "offline_batch" / exp.name
+    attempt_metrics = (
+        output_dir / "attempts" / "old" / "qwen3_4b" / "offline_batch" / exp.name
+    )
+    for path in (metrics, attempt_metrics):
+        path.mkdir(parents=True)
+        (path / "system_metrics.json").write_text("{}", encoding="utf-8")
+        (path / "request_metrics.csv").write_text(
+            "Request Id\n", encoding="utf-8"
+        )
+
+    row = {
+        "name": exp.name,
+        "stage": exp.stage,
+        "run_fingerprint": "rfp",
+        "metrics_dir": str(attempt_metrics),
+        "published_dir": str(metrics),
+    }
+    runner.write_publish_marker(row)
+    runner.save_csv([row], output_dir / "sweep_results.csv")
+
+    old_metrics_root = runner.METRICS_ROOT
+    runner.METRICS_ROOT = metrics.parent
+    try:
+        assert runner.published_matches(row, output_dir, exp, "rfp")
+    finally:
+        runner.METRICS_ROOT = old_metrics_root
+
+    source = _source()
+    monkeypatch.setattr(runner, "git_info", lambda *args, **kwargs: {})
+    monkeypatch.setattr(runner, "current_source", lambda *args, **kwargs: source)
+    monkeypatch.setattr(runner, "source_fingerprint", lambda _source: "sfp")
+    monkeypatch.setattr(runner, "run_fingerprint", lambda _exp, _source: "rfp")
+    monkeypatch.setattr(runner, "config_fingerprint", lambda _exp: "cfp")
+    monkeypatch.setattr(runner, "preflight", lambda *args, **kwargs: None)
+    monkeypatch.setattr(runner, "write_summary", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        runner,
+        "build_command",
+        lambda _exp, **kwargs: ["python", "-m", "frontier.main"],
+    )
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(runner, "run_one", interrupted)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_pdaf_experiments.py",
+            "--name",
+            exp.name,
+            "--force",
+            "--output-dir",
+            str(output_dir),
+            "--workers",
+            "1",
+        ],
+    )
+    runner.CANCEL_EVENT.clear()
+
+    try:
+        assert runner.main() == 130
+    finally:
+        runner.CANCEL_EVENT.clear()
+
+    with (output_dir / "current_results.csv").open(
+        encoding="utf-8", newline=""
+    ) as handle:
+        current = list(csv.DictReader(handle))
+    assert current == []
+
+    manifest = json.loads((output_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["interrupted"] is True
+    assert exp.name not in manifest["valid_current_names"]
+    assert exp.name in manifest["invalid_current_names"]
+    assert exp.name in manifest["pending"]
+    assert not metrics.exists()
+    assert list((output_dir / "withdrawn").glob(f"{exp.name}.*"))
