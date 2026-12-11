@@ -37,10 +37,18 @@ python examples/run_experiments/qwen3_4b_h200_hpp2/verify.py pd \
 
 相对 `1209 corrected`，canonical 表降低 B16/B32 的吞吐高估，但 B64 从低误差转为吞吐低估（6421.42 vs 6807.32 TPS）。因此默认数值与旧 reference 不可混用。
 
-复核一个指定轮次时使用独立输出目录。可以重复传入 `--run-id` 选择多轮。旧基线单轮同样加 `--profile-source archive`。
+复核一个指定轮次时使用独立输出目录。可以重复传入 `--run-id` 选择多轮。当前 canonical 单轮：
 
 ```bash
 python examples/run_experiments/qwen3_4b_h200_hpp2/pd/run_pd.py --data DATA --output results/pd-b16-r01 --run-id PD-B16-R01 --workers 8
+```
+
+复现旧基线单轮时同样加 `--profile-source archive`：
+
+```bash
+python examples/run_experiments/qwen3_4b_h200_hpp2/pd/run_pd.py \
+  --data DATA --output results/pd-b16-r01-archive --profile-source archive \
+  --run-id PD-B16-R01 --workers 8
 ```
 
 `requests.csv` 提供请求相对到达时间、输入输出长度、Prefill 和 Decode 副本。默认从仓库 canonical `data/profiling/` 读取 1210 H200 表；`inputs/profiles/` 只是 1209 归档副本，供 `tables.json`/`check_data.py` 和旧结果复现使用。`pd_measured.csv` 提供同轮实测吞吐，用于评分。每轮独立启动 Frontier。每端使用 2 个 TP2 副本，保留原生 vLLM V1 单副本调度、事件时序、算子估时和默认 RF 网格，仅按实测记录指定每个请求在两个阶段的服务副本。种子为 42，随机森林使用三折交叉验证。B32 参与预测和诊断，各档共用由算子 profiling 训练的模型。
