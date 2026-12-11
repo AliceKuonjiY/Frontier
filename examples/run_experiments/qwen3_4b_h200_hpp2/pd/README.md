@@ -19,15 +19,23 @@ python examples/run_experiments/qwen3_4b_h200_hpp2/verify.py pd \
 
 ### 1210 canonical 的 PD 数值影响
 
-下表是 5 轮中位数，TTFT/TPOT/E2E 单位为 ms。`measured` 是同轮真机目标。
+`1209 archive` 是 `inputs/profiles` 的未修正 `kernel_gap`，也是 `verify.py pd` 的 reference。`1209 corrected` 是先前 A/B 使用的修正 `kernel_gap`/CPU 表，不是 reference。下表为 5 轮中位数：
 
-| Batch | measured TPS | 1209 TPS | 1210 TPS | 1209 TTFT / TPOT / E2E | 1210 TTFT / TPOT / E2E |
-|---:|---:|---:|---:|---|---|
-| B16 | 2955.03 | 3267.46 | 3009.09 | 39.47 / 4.199 / 309.22 | 40.83 / 4.580 / 335.29 |
-| B32 | 4652.24 | 5159.49 | 4766.81 | 53.53 / 5.046 / 377.79 | 54.99 / 5.475 / 406.51 |
-| B64 | 6807.32 | 6728.34 | 6421.42 | 81.11 / 7.604 / 568.75 | 84.74 / 7.908 / 592.15 |
+| Batch | measured TPS | 1209 archive TPS | 1209 corrected TPS | 1210 canonical TPS |
+|---:|---:|---:|---:|---:|
+| B16 | 2955.03 | 2006.03 | 3267.46 | 3009.09 |
+| B32 | 4652.24 | 3382.06 | 5159.49 | 4766.81 |
+| B64 | 6807.32 | 4803.91 | 6728.34 | 6421.42 |
 
-canonical 表降低 B16/B32 的吞吐高估，但 B64 从低误差转为高估；因此默认数值与旧 reference 不可混用。
+`1209 corrected` 与 `1210 canonical` 的时延中位数（TTFT / TPOT / E2E，ms）：
+
+| Batch | 1209 corrected | 1210 canonical |
+|---:|---|---|
+| B16 | 39.47 / 4.199 / 309.22 | 40.83 / 4.580 / 335.29 |
+| B32 | 53.53 / 5.046 / 377.79 | 54.99 / 5.475 / 406.51 |
+| B64 | 81.11 / 7.604 / 568.75 | 84.74 / 7.908 / 592.15 |
+
+相对 `1209 corrected`，canonical 表降低 B16/B32 的吞吐高估，但 B64 从低误差转为吞吐低估（6421.42 vs 6807.32 TPS）。因此默认数值与旧 reference 不可混用。
 
 复核一个指定轮次时使用独立输出目录。可以重复传入 `--run-id` 选择多轮。旧基线单轮同样加 `--profile-source archive`。
 

@@ -280,14 +280,14 @@ def test_git_info_marks_missing_repository_unavailable(
     assert source["source_nogit_session"]
 
 
-def test_summary_reuses_valid_rows_regardless_of_fingerprint(
+def test_summary_reuses_matching_fingerprint_rows(
     tmp_path: Path,
 ) -> None:
     rows = [
         {
             "name": "case",
             "stage": "parallelism",
-            "run_fingerprint": "old-source",
+            "run_fingerprint": "new-source",
             "ttft_mean_ms": "1",
             "tpot_mean_ms": "1",
             "e2e_mean_ms": "1",
@@ -315,6 +315,41 @@ def test_summary_reuses_valid_rows_regardless_of_fingerprint(
     text = out.read_text()
     assert "| case |" in text
     assert "可复用" in text
+
+
+def test_summary_excludes_stale_fingerprint_rows(tmp_path: Path) -> None:
+    rows = [
+        {
+            "name": "case",
+            "stage": "parallelism",
+            "run_fingerprint": "old-source",
+            "ttft_mean_ms": "1",
+            "tpot_mean_ms": "1",
+            "e2e_mean_ms": "1",
+            "decode_tokens_per_second": "1",
+            "wall_seconds": "1",
+        }
+    ]
+    manifest = {
+        "current_fingerprints": {"case": "new-source"},
+        "valid_current_names": ["case"],
+        "invalid_current_names": [],
+        "pending": [],
+        "experiments": [],
+        "git": {},
+        "selection_mode": "profile",
+        "profile_requested": "core",
+        "workers": 1,
+        "num_run": 0,
+        "num_cached": 0,
+        "num_cancelled": 0,
+        "num_attempts": 0,
+    }
+    out = tmp_path / "summary.md"
+    runner.write_summary(rows, out, manifest, [])
+    text = out.read_text()
+    assert "| case | — | — | — | old-source | 旧/不匹配 |" in text
+    assert "| case | — | — | — | old-source | 可复用 |" not in text
 
 
 def test_summary_handles_na_and_empty_numeric_fields(tmp_path: Path) -> None:
@@ -452,13 +487,13 @@ def test_ensure_published_rejects_empty_paths(
         runner, "METRICS_ROOT", out / "outputs" / "qwen3_4b" / "offline_batch"
     )
     published = out / "outputs" / "qwen3_4b" / "offline_batch" / exp.name
-    assert not runner.published_matches({}, out, exp)
-    assert not runner.ensure_published({}, out, exp)
+    assert not runner.published_matches({}, out, exp, "fp")
+    assert not runner.ensure_published({}, out, exp, "fp")
     assert not runner.ensure_published(
-        {"metrics_dir": "", "published_dir": str(published)}, out, exp
+        {"metrics_dir": "", "published_dir": str(published)}, out, exp, "fp"
     )
     assert not runner.ensure_published(
-        {"metrics_dir": None, "published_dir": str(published)}, out, exp
+        {"metrics_dir": None, "published_dir": str(published)}, out, exp, "fp"
     )
     assert not published.exists()
 
@@ -466,7 +501,7 @@ def test_ensure_published_rejects_empty_paths(
     partial.mkdir(parents=True)
     (partial / "system_metrics.json").write_text("{}")
     assert not runner.ensure_published(
-        {"metrics_dir": str(partial), "published_dir": str(published)}, out, exp
+        {"metrics_dir": str(partial), "published_dir": str(published)}, out, exp, "fp"
     )
     assert not published.exists()
 
@@ -475,7 +510,7 @@ def test_ensure_published_rejects_empty_paths(
     (external / "system_metrics.json").write_text("{}")
     (external / "request_metrics.csv").write_text("Request Id\n")
     assert not runner.ensure_published(
-        {"metrics_dir": str(external), "published_dir": str(published)}, out, exp
+        {"metrics_dir": str(external), "published_dir": str(published)}, out, exp, "fp"
     )
     assert not published.exists()
 
@@ -506,16 +541,17 @@ def test_ensure_published_restores_matching_attempt(
         "run_fingerprint": "fp-b",
     }
 
-    assert runner.ensure_published(row_b, out, exp)
+    assert runner.ensure_published(row_b, out, exp, "fp-b")
     assert (published / "value.txt").read_text() == "B"
-    assert runner.ensure_published(row_a, out, exp)
+    assert runner.ensure_published(row_a, out, exp, "fp-a")
     assert (published / "value.txt").read_text() == "A"
-    assert runner.published_matches(row_a, out, exp)
-    assert not runner.published_matches(row_b, out, exp)
+    assert runner.published_matches(row_a, out, exp, "fp-a")
+    assert not runner.published_matches(row_b, out, exp, "fp-b")
+    assert not runner.ensure_published(row_a, out, exp, "stale-fingerprint")
 
     (published / "request_metrics.csv").unlink()
-    assert not runner.published_matches(row_a, out, exp)
-    assert runner.ensure_published(row_a, out, exp)
+    assert not runner.published_matches(row_a, out, exp, "fp-a")
+    assert runner.ensure_published(row_a, out, exp, "fp-a")
     assert (published / "request_metrics.csv").is_file()
 
 

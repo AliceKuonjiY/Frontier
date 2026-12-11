@@ -12,4 +12,4 @@
 
 其他输入取自同一提交的 Frontier `data/profiling/`。H200 的 Attention 表和模型配置随上游仓库提供。HPP2 的 TP16 计算、die-to-die 归约、权重流式与端点开销采用上游估算。通信实验扫描的是解析模型的链路有效带宽，详见 `pdaf/config.py`。
 
-`reference/` 是这版配置的对照答案。PD 与 16 卡系统各有逐轮和分组两张表，独立 FFN 有一张六档表，通信有一张三档带宽表。运行时模拟器默认使用仓库 canonical `data/profiling/` 的 1210 表；`inputs/profiles/` 仅保留 2026-12-09 归档用于 `tables.json`/旧结果复现。`verify.py` 在产生结果后才读取对照答案。`tables.json` 记录每个归档文件及参考表的 SHA-256 和数据行数，可用 `python check_data.py` 核对。
+`reference/` 是这版配置的对照答案。PD 与 16 卡系统各有逐轮和分组两张表，独立 FFN 有一张六档表，通信有一张三档带宽表。PD 回放（`pd/run_pd.py`）默认使用仓库 canonical `data/profiling/` 的 1210 表；`inputs/profiles/` 保留 2026-12-09 归档，仍用于 `pdaf/run.py`（pair/sweep）、`run_pd.py --profile-source archive` 与 `tables.json` 校验。`verify.py` 在产生结果后才读取对照答案。`tables.json` 记录每个输入文件及参考表的 SHA-256 和数据行数，可用 `python check_data.py` 核对。

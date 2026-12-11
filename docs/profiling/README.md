@@ -536,13 +536,27 @@ CUDA `12.8`).
 
   and keep the kernel-only HPP2 CPU table. Do not remove either opt-out. A
   custom PD-AF command that omits them will stop with the existing guards.
-  `WEIGHT_STREAM_LAYERS=0` uses the HPP2 `cpu_overheads_kernel_only_stream0.csv`
-  (the no-weight-stream HostBounce table); stream1-3 add the matching stream
-  latency. The template keeps H200 at zero and only resolves the HPP2 file.
-- **TP16 FFN:** `linear_op_ffn_tp16_2node_kernel_only.csv` is FFN-only and
-  must be pointed at explicitly for the `DECODE_FFN` role. The canonical
-  `cpu_overheads_kernel_only.csv` has no TP16 rows, so a TP16 H200 FFN arm has
-  compute timing but no measured host overhead.
+  It must also pin the kernel-only CPU table, because the canonical H200
+  `cpu_overheads_kernel_only.csv` now exists and would otherwise be
+  auto-discovered for every role:
+
+  ```bash
+  --random_forrest_execution_time_predictor_config_cpu_overhead_kernel_only_input_file \
+    ./data/profiling/cpu_overhead/{NETWORK_DEVICE}/{MODEL}/cpu_overheads_kernel_only_stream0.csv
+  ```
+
+  Use `stream1`/`stream2`/`stream3` when matching the FFN weight-stream depth.
+  `WEIGHT_STREAM_LAYERS=0` uses the HPP2
+  `cpu_overheads_kernel_only_stream0.csv` (the no-weight-stream HostBounce
+  table); stream1-3 add the matching stream latency. The template keeps H200
+  at zero and only resolves the HPP2 file.
+- **TP16 FFN:** `linear_op_ffn_tp16_2node_kernel_only.csv` is FFN-only source
+  data. The current CLI exposes `linear_op_kernel_only_input_file` globally,
+  not per role; pointing a mixed PD-AF run at this table also feeds the
+  `DECODE_ATTN` role, which lacks its attention rows. Do not use it as a
+  mixed-run role override without adding a role-specific path configuration.
+  The canonical `cpu_overheads_kernel_only.csv` has no TP16 rows, so a TP16
+  H200 FFN arm has compute timing but no measured host overhead.
 - **KV / M2N:** `kv_connector_p2p_slowdown.csv` and
   `ai_lab_h200_m2n_expanded.csv` are source data, not automatic LUTs. For KV,
   select the row matching the P/D topology and set
@@ -568,8 +582,10 @@ switched to Vidur while the global backend stays `analytical`, that role uses
 Vidur's default path instead of this table. `VidurCCBackend` filters by
 `num_workers`, `devices_per_node`, and `collective`, and ignores `config_role`;
 the 11 CustomAllreduce and 4 NCCL-fallback rows per TP train one `num_tokens`
-regressor, so the 8 MiB transition may be smoothed. If exact piecewise
-behavior is required, split the table.
+regressor. Vidur only precomputes `num_tokens` 1–100,000 (data sizes up to
+200,000 bytes); larger messages, including the 8 MiB CustomAllreduce/NCCL
+transition, use the analytical fallback. Splitting the CSV does not extend
+that prediction range.
 
 ### PD experiment inputs
 

@@ -939,6 +939,7 @@ def published_matches(
     row: dict[str, Any],
     output_dir: Path,
     exp: Experiment,
+    expected_run_fingerprint: str,
 ) -> bool:
     paths = safe_row_paths(row, output_dir, exp)
     if paths is None:
@@ -956,6 +957,7 @@ def published_matches(
     return (
         meta.get("attempt_dir") == row.get("metrics_dir")
         and meta.get("run_fingerprint") == row.get("run_fingerprint")
+        and row.get("run_fingerprint") == expected_run_fingerprint
     )
 
 
@@ -963,10 +965,13 @@ def ensure_published(
     row: dict[str, Any],
     output_dir: Path,
     exp: Experiment,
+    expected_run_fingerprint: str,
 ) -> bool:
     if not row:
         return False
-    if published_matches(row, output_dir, exp):
+    if row.get("run_fingerprint") != expected_run_fingerprint:
+        return False
+    if published_matches(row, output_dir, exp, expected_run_fingerprint):
         return True
     paths = safe_row_paths(row, output_dir, exp)
     if paths is None:
@@ -1495,13 +1500,15 @@ def write_summary(rows: list[dict[str, Any]], path: Path, manifest: dict[str, An
     pending_set = set(manifest.get("pending", []))
     valid_names = set(manifest.get("valid_current_names", []))
     invalid_names = set(manifest.get("invalid_current_names", []))
-    # Same-directory reuse: any published row with complete metrics is usable,
-    # regardless of its historical source fingerprint.
+    current_fps = manifest.get("current_fingerprints", {})
+    # Same-directory reuse is valid only for rows produced by the current
+    # working tree and experiment configuration.
     rows = [
         r for r in all_rows
         if r.get("name") in valid_names
         and r["name"] not in pending_set
         and r["name"] not in invalid_names
+        and r.get("run_fingerprint") == current_fps.get(r["name"])
     ]
     by_name = {r["name"]: r for r in rows}
     out: list[str] = []
@@ -1703,7 +1710,7 @@ def write_summary(rows: list[dict[str, Any]], path: Path, manifest: dict[str, An
                 state = "指标缺失"
             elif not fp:
                 state = "无指纹"
-            elif name in valid_names:
+            elif name in valid_names and fp == (manifest.get("current_fingerprints") or {}).get(name):
                 state = "可复用"
             else:
                 state = "旧/不匹配"
@@ -2155,14 +2162,19 @@ def main() -> int:
         rows_by_name: dict[str, dict[str, Any]] = latest_by_name(history_rows)
         cfg_by_name = {c.name: c for c in all_cfgs}
 
-        # Simplified resume rule: the same output directory is authoritative.
-        # Reuse the latest completed row whenever its attempt metrics and fixed
-        # publication can be validated, regardless of source fingerprint.
+        # Reuse only when the stored run fingerprint matches the current
+        # working-tree and experiment fingerprint. A profiling-table or source
+        # change invalidates old published attempts instead of mixing rows.
         current_by_name: dict[str, dict[str, Any]] = {}
         invalid_current: set[str] = set()
         for name, existing_row in rows_by_name.items():
             exp = cfg_by_name.get(name)
-            if exp is not None and ensure_published(existing_row, output_dir, exp):
+            expected_fp = all_run_fps.get(name)
+            if (
+                exp is not None
+                and expected_fp is not None
+                and ensure_published(existing_row, output_dir, exp, expected_fp)
+            ):
                 current_by_name[name] = existing_row
                 pending_path(exp).unlink(missing_ok=True)
             else:

@@ -390,8 +390,9 @@ The Qwen3-4B PD-AF example and `run_pdaf_experiments.py` set both
 automatically. The vLLM CustomAllreduce table at
 `data/profiling/network/h200_dgx/all_reduce_vllm_custom_ar.csv` is ignored by
 the default `analytical` backend; use the Vidur backend and its
-`all_reduce_input_file` option. The TP16 FFN and KV/M2N tables are explicit
-source data, not automatic LUTs. See
+`all_reduce_input_file` option. The TP16 FFN table is explicit source data and
+cannot be bound to only `DECODE_FFN` through the current global linear-op path;
+the KV/M2N tables are also source data, not automatic LUTs. See
 [Canonical Qwen3-4B H200 Data](../profiling/README.md#canonical-qwen3-4b-h200-data-2026-12-10).
 
 ### Metrics output
