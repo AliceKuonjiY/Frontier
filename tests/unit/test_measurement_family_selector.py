@@ -785,15 +785,19 @@ def test_two_stream_eager_pricing_takes_stage_tables_covering_every_stage(tmp_pa
     ) is True
 
 
-def test_two_stream_eager_pricing_skips_incomplete_auto_table_for_pp(tmp_path) -> None:
+def test_two_stream_eager_pricing_skips_incomplete_auto_table_for_pp(
+    tmp_path, monkeypatch
+) -> None:
     first = _stage_table(tmp_path / "first.csv", (0,))
+    explicit = _stage_table(tmp_path / "explicit.csv", (0,))
+    monkeypatch.setattr(
+        measurement_paths, "DEFAULT_CPU_OVERHEAD_INPUT_FILE", first
+    )
     layout = {"sys_arch": "co-location", "replica_config": _replica(2)}
 
     assert (
         uses_two_stream_eager_pricing(
-            _predictor_config(
-                cpu_overhead_input_file=DEFAULT_CPU_OVERHEAD_INPUT_FILE
-            ),
+            _predictor_config(cpu_overhead_input_file=first),
             first,
             **layout,
         )
@@ -802,9 +806,7 @@ def test_two_stream_eager_pricing_skips_incomplete_auto_table_for_pp(tmp_path) -
     empty = _stage_table(tmp_path / "empty.csv", ())
     with pytest.raises(ValueError, match=r"stages \[\]; num_pipeline_stages=1"):
         uses_two_stream_eager_pricing(
-            _predictor_config(
-                cpu_overhead_input_file=DEFAULT_CPU_OVERHEAD_INPUT_FILE
-            ),
+            _predictor_config(cpu_overhead_input_file=first),
             empty,
             sys_arch="co-location",
             replica_config=_replica(1),
@@ -812,7 +814,7 @@ def test_two_stream_eager_pricing_skips_incomplete_auto_table_for_pp(tmp_path) -
     with pytest.raises(ValueError, match=r"stages \[0\]; num_pipeline_stages=2"):
         uses_two_stream_eager_pricing(
             _predictor_config(cpu_overhead_input_file=first),
-            first,
+            explicit,
             **layout,
         )
 
@@ -842,6 +844,54 @@ def test_resolver_removes_incomplete_auto_cpu_table_for_pp2(
             config, MeasurementType.CUDA_EVENT, replica_config=_replica(1), **kwargs
         ).cpu_overhead
         == first
+    )
+    assert (
+        resolve_measurement_input_paths(
+            config,
+            MeasurementType.CUDA_EVENT,
+            replica_config=_replica(2),
+            sys_arch="pd-af-disaggregation",
+            **kwargs,
+        ).cpu_overhead
+        == first
+    )
+
+
+def test_resolver_removes_incomplete_auto_kernel_cpu_for_pp2(
+    tmp_path, monkeypatch
+) -> None:
+    kernel = _stage_table(tmp_path / "kernel.csv", (0,))
+    monkeypatch.setattr(
+        measurement_paths, "DEFAULT_CPU_OVERHEAD_KERNEL_ONLY_INPUT_FILE", kernel
+    )
+    config = _predictor_config(cpu_overhead_kernel_only_input_file=kernel)
+    kwargs = {
+        "device": "h200",
+        "model": "m",
+        "network_device": "h200_dgx",
+    }
+
+    assert (
+        resolve_measurement_input_paths(
+            config, MeasurementType.KERNEL_ONLY, replica_config=_replica(2), **kwargs
+        ).cpu_overhead
+        == ""
+    )
+    assert (
+        resolve_measurement_input_paths(
+            config, MeasurementType.KERNEL_ONLY, replica_config=_replica(1), **kwargs
+        ).cpu_overhead
+        == kernel
+    )
+    assert (
+        resolve_measurement_input_paths(
+            config,
+            MeasurementType.KERNEL_ONLY,
+            replica_config=_replica(2),
+            overrides={"cpu_overhead_kernel_only_input_file": kernel},
+            **kwargs,
+        ).cpu_overhead
+        == kernel
     )
 
 

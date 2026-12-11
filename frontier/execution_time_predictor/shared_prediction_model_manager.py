@@ -294,6 +294,7 @@ class ExecutionTimePredictionModelManager(
             model=replica_config.model_config.get_name(),
             network_device=replica_config.network_device,
             replica_config=replica_config,
+            sys_arch=global_vars.get_sys_arch(),
         )
         return (
             paths.compute,
@@ -633,4 +634,5 @@ class ExecutionTimePredictionModelManager(
             model=replica_config.model_config.get_name(),
             network_device=replica_config.network_device,
             replica_config=replica_config,
+            sys_arch=global_vars.get_sys_arch(),
         )

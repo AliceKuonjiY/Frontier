@@ -2168,11 +2168,16 @@ def main() -> int:
         # Reuse only when the stored run fingerprint matches the current
         # working-tree and experiment fingerprint. A profiling-table or source
         # change invalidates old published attempts instead of mixing rows.
+        # A pending marker from a failed forced rerun also blocks reuse of the
+        # older successful row with the same fingerprint.
         current_by_name: dict[str, dict[str, Any]] = {}
         invalid_current: set[str] = set()
         for name, existing_row in rows_by_name.items():
             exp = cfg_by_name.get(name)
             expected_fp = all_run_fps.get(name)
+            if exp is not None and pending_path(exp).exists():
+                invalid_current.add(name)
+                continue
             if (
                 exp is not None
                 and expected_fp is not None
