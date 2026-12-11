@@ -2188,6 +2188,16 @@ def main() -> int:
             else:
                 invalid_current.add(name)
 
+        # Publish the reduced current view before moving stale fixed paths.
+        save_csv(
+            [
+                row
+                for name, row in current_by_name.items()
+                if name not in invalid_current
+            ],
+            current_csv,
+        )
+
         # Pending entries without a reusable completed row must not expose a
         # fixed published directory.
         for marker in pending_dir.glob("*.json"):
