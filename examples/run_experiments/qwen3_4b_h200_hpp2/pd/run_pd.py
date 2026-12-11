@@ -19,6 +19,15 @@ ROLES = {"PREFILL": "prefill_replica", "DECODE": "decode_replica"}
 RF_GRID = {"num_estimators": [250, 500, 750], "max_depth": [8, 16, 32],
            "min_samples_split": [2, 5, 10]}
 RUN_ID = re.compile(r"PD-B(16|32|64)-R0[1-5]")
+PROFILE_SOURCE_OVERRIDES = {
+    "canonical": {},
+    "archive": {
+        "random_forrest_execution_time_predictor_config_kernel_gap_input_file": "{data}/profiles/kernel_gap.csv",
+        "random_forrest_execution_time_predictor_config_linear_op_kernel_only_input_file": "{data}/profiles/linear_op_kernel_only.csv",
+        "random_forrest_execution_time_predictor_config_cpu_overhead_input_file": "{data}/profiles/cpu_overheads.csv",
+        "random_forrest_execution_time_predictor_config_cpu_overhead_kernel_only_input_file": "{data}/profiles/cpu_overheads_kernel_only.csv",
+    },
+}
 
 
 def read_csv(path):
@@ -61,17 +70,19 @@ def load_inputs(data):
     return requests, measured
 
 
-def prepare(folder, rows, data, workers):
+def prepare(folder, rows, data, workers, repo, profile_source):
     folder.mkdir(parents=True, exist_ok=True)
     config = json.loads((HERE / "config.json").read_text(encoding="utf-8"))
+    overrides = PROFILE_SOURCE_OVERRIDES[profile_source]
     flags = []
-    substitutions = dict(data=data, output=folder.parent, round=folder, run_id=folder.name, workers=workers)
-    for name, value in config.items():
+    substitutions = dict(data=data, output=folder.parent, round=folder, run_id=folder.name, workers=workers, repo=repo)
+    for name, config_value in config.items():
+        value = overrides.get(name, config_value)
         flags.append("--" + name)
         if value is None:
             continue
         values = value if isinstance(value, list) else [value.format(**substitutions)]
-        if isinstance(value, str) and any(key in value for key in ("{data}", "{output}", "{round}")):
+        if isinstance(value, str) and any(key in value for key in ("{data}", "{output}", "{round}", "{repo}")):
             path = Path(values[0]).resolve()
             if name.endswith("_input_file") and not path.is_file():
                 raise FileNotFoundError(path)
@@ -86,7 +97,7 @@ def prepare(folder, rows, data, workers):
         for r in rows
     ])
     (folder / "command.json").write_text(json.dumps(
-        dict(frontier_flags=flags, effective_default_grid=RF_GRID, cv=3), ensure_ascii=False, indent=2
+        dict(frontier_flags=flags, effective_default_grid=RF_GRID, cv=3, profile_source=profile_source), ensure_ascii=False, indent=2
     ) + "\n", encoding="utf-8")
 
 
@@ -184,6 +195,12 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--run-id", action="append", help="Select a round; repeat to select several (default: all)")
     parser.add_argument("--workers", type=int, default=8, help="Random forest GridSearchCV training jobs")
+    parser.add_argument(
+        "--profile-source",
+        choices=("canonical", "archive"),
+        default="canonical",
+        help="Use the merged 1210 data/profiling tables (default) or the 1209 inputs/profiles archive",
+    )
     parser.add_argument("--prepare-only", action="store_true", help="Generate traces, routes and commands without training or simulation")
     parser.add_argument("--worker-round", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -206,7 +223,7 @@ def main():
     rounds, audits = [], []
     for run_id in ids:
         folder = out / run_id
-        prepare(folder, requests[run_id], data, args.workers)
+        prepare(folder, requests[run_id], data, args.workers, repo, args.profile_source)
         if args.prepare_only:
             continue
         command = [sys.executable, "-B", str(Path(__file__).resolve()), "--repo", str(repo),

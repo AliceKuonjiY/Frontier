@@ -399,6 +399,19 @@ def test_build_command_passes_synthetic_seed() -> None:
     assert cmd[idx + 1] == "/tmp/cache"
 
 
+def test_build_command_pins_hpp2_base_cpu_table_for_non_streaming() -> None:
+    exp = dataclasses.replace(_experiment(), weight_stream_layers=0)
+    cmd = runner.build_command(exp)
+    flag = (
+        "--random_forrest_execution_time_predictor_config_"
+        "cpu_overhead_kernel_only_input_file"
+    )
+    assert cmd[cmd.index(flag) + 1] == (
+        "./data/profiling/cpu_overhead/hpp2_16rank/{MODEL}/"
+        "cpu_overheads_kernel_only.csv"
+    )
+
+
 def test_default_output_dirs_are_unique(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

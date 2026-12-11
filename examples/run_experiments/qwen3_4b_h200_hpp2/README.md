@@ -4,7 +4,7 @@
 
 | 实验 | 对照与方法 | 可以得出的结论 |
 |---|---|---|
-| 1 · 8 卡 H200，PD 吞吐准确度 | 4 张做 Prefill，4 张做 Decode，两端各 2 个 TP2 副本。对 AI Lab 同一轮回放相对到达时间和实际 P/D 副本，使用 Frontier 的原生调度队列、算子预测与事件计时。 | B16、B32、B64 的五轮实测中位数为 2955.03、4652.24、6807.32 输出 token/s，预测为 2006.03、3382.06、4803.91。绝对相对误差分别为 32.11%、27.30%、29.43%。两个留出档均超过 5%。 |
+| 1 · 8 卡 H200，PD 吞吐准确度 | 4 张做 Prefill，4 张做 Decode，两端各 2 个 TP2 副本。对 AI Lab 同一轮回放相对到达时间和实际 P/D 副本，使用 Frontier 的原生调度队列、算子预测与事件计时。 | B16、B32、B64 的五轮实测中位数为 2955.03、4652.24、6807.32 输出 token/s；1210 canonical 表预测为 3009.09、4766.81、6421.42。绝对相对误差分别为 1.83%、2.46%、5.67%。B16/B32 在 5% 内，B64 略高于 5%。 |
 | 2 · 独立 Decode FFN | 8 张 H200 比较四种布局，各档取五轮中位数最高者。8 张双 die HPP2 作为 16 个 rank 做 TP16，用上游的算子、归约及权重搬运表计算同一工作量的耗时。 | T32 的 HPP2 预测吞吐高 93.58%，T256 高 15.88%。H200 一侧有真机确认轮，HPP2 一侧是估算。 |
 | 3 · 16 卡整机更换 FFN | 两种部署均保留 4 张 H200 做 Prefill、4 张 H200 做 Decode Attention（DA）。Decode FFN（DF）分别用 8 张 H200（2×TP4）或 8 张 HPP2（1×TP16）。逐轮输入相同，两边自行调度。 | 相对全 H200 部署，异构方案的五轮中位吞吐在 B16、B32、B64 分别变化 +0.58%、−1.59%、+2.05%。两边都是整机预测。 |
 | 4 · 通信带宽敏感性 | 固定实验 3 的 B32 第 1 轮，分别让两种部署使用每方向 9、18、36 GB/s。每档比较双边同带宽，另算 H200 固定在 18 GB/s 的对照。 | 当 HPP2 侧为 36 GB/s，相对 18 GB/s 的 H200 基线高 1.89%；若两边都用 36 GB/s，异构侧低 1.66%。这个结果描述单条轨迹及指定拓扑。 |
@@ -49,18 +49,22 @@ python "$e/verify.py" ffn --output "$e/runs/ffn"
 
 ```powershell
 python "$e/pd/run_pd.py" --data "$e/inputs" --output "$e/runs/pd"
-python "$e/verify.py" pd --output "$e/runs/pd"
+python "$e/pd/run_pd.py" --profile-source archive --data "$e/inputs" --output "$e/runs/pd-archive"
+python "$e/verify.py" pd --output "$e/runs/pd-archive"
 python "$e/pdaf/run.py" pair --data "$e/inputs" --output "$e/runs/pair"
 python "$e/verify.py" pair --output "$e/runs/pair"
 python "$e/pdaf/run.py" sweep --data "$e/inputs" --output "$e/runs/sweep"
 python "$e/verify.py" sweep --output "$e/runs/sweep"
 ```
 
+PD 默认使用 1210 canonical 表，`verify.py pd` 的 `1e-6` reference 对应 1209 archive，因此只有 `--profile-source archive` 的输出参与严格校验。实验 3、4 的 H200 arm 仍使用 `inputs/profiles/linear_op_kernel_only.csv` 归档，验证命令不变。
+
 只想先观察一个实际批次，可以单独回放 B32 第 1 轮。单轮同样需要对应算子预测缓存，首次运行包含训练时间。
 
 ```powershell
 python "$e/pd/run_pd.py" --run-id PD-B32-R01 --data "$e/inputs" --output "$e/runs/pd-one"
-python "$e/verify.py" pd --partial --output "$e/runs/pd-one"
+python "$e/pd/run_pd.py" --profile-source archive --run-id PD-B32-R01 --data "$e/inputs" --output "$e/runs/pd-one-archive"
+python "$e/verify.py" pd --partial --output "$e/runs/pd-one-archive"
 python "$e/pdaf/run.py" pair --run-id PD-B32-R01 --data "$e/inputs" --output "$e/runs/pair-one"
 python "$e/verify.py" pair --partial --output "$e/runs/pair-one"
 ```
@@ -76,10 +80,11 @@ python "$e/verify.py" pair --partial --output "$e/runs/pair-one"
 | 实验 4 的链路带宽和比较分母 | [带宽实验入口](pdaf/run.py)、[两套对照](reference/sweep.csv) |
 | 在另一份源码目录执行 | 各实验入口的 `--repo <Frontier根目录>`、`--data <输入目录>`、`--output <新目录>` |
 
-复现校验读取 `reference/` 中的历史输出并按实验键对齐轮次或负载，默认要求完整覆盖，数值用相对和绝对容差 `1e-6` 验证。表中“预测准确度”的 5% 是模型相对真机的验收线，与复现校验的浮点容差用途不同。实验 1 取五轮预测中位数与五轮实测中位数，绝对相对误差为两者差值的绝对值除以实测中位数。实验 3 的变化百分比用两边各自的五轮中位数计算。改动硬件、带宽、轨迹或依赖后，请将结果保存到新目录并保留有效配置，便于和这份基线对照。
+复现校验读取 `reference/` 中的历史输出并按实验键对齐轮次或负载，默认要求完整覆盖，数值用相对和绝对容差 `1e-6` 验证。PD 的 reference 对应 1209 archive；1210 canonical 的数值变化见 [PD 说明](pd/README.md)。表中“预测准确度”的 5% 是模型相对真机的验收线，与复现校验的浮点容差用途不同。实验 1 取五轮预测中位数与五轮实测中位数，绝对相对误差为两者差值的绝对值除以实测中位数。实验 3 的变化百分比用两边各自的五轮中位数计算。改动硬件、带宽、轨迹或依赖后，请将结果保存到新目录并保留有效配置，便于和这份基线对照。
 
 ### 本次整理时的复核范围
 
-- 用新入口实际回放纯 H200 PD 全部 15 轮，复用原实验的 RF 缓存，逐轮吞吐与参考表完全一致，560 个请求均通过核对。另从空缓存重新训练并运行 PD-B16-R01，得到 2006.010878169664 输出 token/s。
+- 用 `--profile-source archive` 实际回放纯 H200 PD 全部 15 轮，复用原实验的 RF 缓存，逐轮吞吐与 reference 完全一致，560 个请求均通过核对。另从空缓存重新训练并运行 archive 的 PD-B16-R01，得到 2006.010878169664 输出 token/s。
+- 1210 canonical 的五轮中位吞吐为 B16 3009.09、B32 4766.81、B64 6421.42 输出 token/s；相对 1209 corrected 基线改善 B16/B32、B64 略低。逐项对照和时延见 [PD 说明](pd/README.md)。
 - 从本目录的 120 条 H200 实测和基线提交中的 HPP2 表独立重算 FFN，六档结果与参考表一致。
 - 16 卡整机与通信扫描核对了 30 次整机运行和 6 个带宽工况的归档结果。另以可信历史缓存实际重放 B32-R01 的两种 18 GB/s 部署和一个 36 GB/s 异构工况，吞吐分别为 7033.224、6920.661、7166.441 输出 token/s。该项复核未从空缓存重训全部整机工况。

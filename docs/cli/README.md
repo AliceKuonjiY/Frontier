@@ -4,6 +4,8 @@
 
 | Date       | Summary of Changes |
 | ---------- | ------------------ |
+| 2026-12-10 | Documented the canonical Qwen3-4B H200 data merge and the PD-AF kernel-gap/CPU-table opt-outs. |
+| 2026-12-09 | Documented the Qwen3-4B H200 kernel-gap path and the Vidur-only vLLM CustomAllreduce table. |
 | 2026-10-15 | Updated the release version to `pre-release-v0.4`. |
 | 2026-10-14 | Documented `attn_dp`, the device fields, the cluster scheduler choice, and the kernel-only, kernel-gap and CPU-overhead inputs; updated the profiling taxonomy. |
 | 2026-09-27 | Documented the `max_model_len` arrival check of the `vllm_v1` schedulers. |
@@ -373,6 +375,27 @@ Rules that decide which tables a non-dummy run reads:
   error.
 - On a ROCm device such as `mi355x`, the predictor reads the
   `<op>_device_event.csv` tables instead.
+
+Qwen3-4B H200 data (2026-12-09/10) is merged into the canonical
+`data/profiling/` paths. CO/PD auto-read the canonical `kernel_gap.csv`,
+`linear_op_kernel_only.csv`, and CPU-overhead tables. PD-AF must opt out of the
+gap table and the CUDA_EVENT CPU table because the guards reject them:
+
+```bash
+--random_forrest_execution_time_predictor_config_kernel_gap_input_file ""
+--random_forrest_execution_time_predictor_config_cpu_overhead_input_file ""
+```
+
+The Qwen3-4B PD-AF example and `run_pdaf_experiments.py` set both
+automatically, and pass the HPP2 base/stream kernel-only table explicitly so
+the new H200 table is not picked up in the non-streaming arm. The vLLM
+CustomAllreduce table at
+`data/profiling/network/h200_dgx/all_reduce_vllm_custom_ar.csv` is ignored by
+both the public examples' `analytical` backend and the direct CLI default
+`astra_sim_analytical`; use the Vidur backend and its top-level
+`all_reduce_input_file` option. The TP16 FFN and KV/M2N tables are explicit
+source data, not automatic LUTs. See
+[Canonical Qwen3-4B H200 Data](../profiling/README.md#canonical-qwen3-4b-h200-data-2026-12-10).
 
 ### Metrics output
 
