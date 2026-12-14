@@ -16,6 +16,11 @@
 | --training-threads N        | 1                      | 每个仿真 GridSearchCV 的 n_jobs | 冷缓存首跑建议 1；不要与 workers 一起放大         |
 | --timeout N                 | 7200                   | 单次仿真超时秒数              | 0 表示不限制；冷缓存首跑建议加大                  |
 | --force                     | 关闭                   | 强制重跑选中配置              | 保留其他 stage 的结果；详见第 5 节               |
+| --capacity-requests N       | 2000                   | online_capacity 每种子请求数  | 正式评估默认 2000；冒烟验证可传 64/200           |
+| --steady-window-warmup F    | 0.15                   | 稳态窗口起始 warmup 裁切比例  | 避免冷启动影响稳态指标                           |
+| --steady-window-drain F     | 0.15                   | 稳态窗口尾部 drain 裁切比例   | 避免尾部排空拖偏稳态指标                         |
+| --steady-window-start-ms T  | 无                     | 显式稳态窗口起点（ms）        | 设置后覆盖 warmup 比例                           |
+| --steady-window-end-ms T    | 无                     | 显式稳态窗口终点（ms）        | 设置后覆盖 drain 比例                            |
 | --list                      | -                      | 只列出选中的配置              | 不跑仿真                                         |
 | --dry-run                   | -                      | 预检并打印配置和第一条命令    | 不创建输出目录、不跑仿真                         |
 | -h/--help                   | -                      | 帮助                          |                                                  |
@@ -51,7 +56,9 @@ Frontier/outputs/runs/<YYYYmmdd_HHMMSS>_<commit>/
 ├── commands.txt           # 最近一次运行的命令模板
 ├── sweep_results.csv      # 追加式历史：每次成功尝试一行；可断点续跑
 ├── current_results.csv    # 每个配置只保留当前源码+指纹匹配的最新行
-├── summary.md             # 自动生成的汇总表（排名只用 current 行）
+├── online_capacity_summary.csv  # 多种子稳态窗口与 95% t-CI 汇总（含 online_capacity 时生成）
+├── summary.md             # 自动生成的汇总表（含 PD-AF vs 纯 H200 对比与多种子 CI）
+├── figures/               # 可选：generate_report_plots.py 生成的 PNG/SVG 图表
 ├── manifests/<run_id>.json
 ├── summaries/<run_id>.md
 ├── commands/<run_id>.txt
@@ -88,11 +95,26 @@ Frontier/outputs/runs/<YYYYmmdd_HHMMSS>_<commit>/
 # HPP2 stream2 vs stream3
 ./run_experiments.sh --stage hpp2_memory --workers 3
 
-# 400 请求 × 3 种子长跑（显式指定 stage）
+# 400 请求 × 3 种子快速长跑（显式指定 stage）
 ./run_experiments.sh --stage poisson_long --workers 2
+
+# 纯 H200 Co-location 端到端基线（8 卡 TP1/TP2/TP4/TP8 + batch_cap + 16 卡对照）
+./run_experiments.sh --stage h200_colocated --workers 3
+
+# 同一目录联合运行 8 卡 PD-AF + 纯 H200 Co-location，自动生成端到端对比表
+./run_experiments.sh --stage parallelism --stage h200_colocated --output-dir pdaf_vs_h200 --workers 3
+
+# 多种子在线容量与固定稳态窗口分析（4 拓扑 × 5 种子 × 2000 请求，含 95% CI 与排队斜率检测）
+./run_experiments.sh --stage online_capacity --output-dir online_cap --workers 2
+
+# 快速冒烟版多种子在线容量（自定义每种子请求数 + 显式稳态窗口）
+./run_experiments.sh --stage online_capacity --capacity-requests 200 --output-dir online_cap_smoke --workers 2
 
 # 8 卡回归校准集
 ./run_experiments.sh --suite calibration8 --workers 3
+
+# 基于运行结果目录一键生成 Linux 出版级图表（零硬编码路径，无头 Agg + DejaVu Sans）
+python examples/run_experiments/generate_report_plots.py --run-dir outputs/runs/pdaf_vs_h200
 
 # 只看配置，不跑
 ./run_experiments.sh --list
@@ -109,6 +131,8 @@ Frontier/outputs/runs/<YYYYmmdd_HHMMSS>_<commit>/
 | `--profile core`（默认） | 并行策略 + M2N + AllReduce + HPP2 流式           |         23 |
 | `--profile full`         | core + AF2/AF4 对照                              |         25 |
 | `--suite calibration8`   | 8 卡固定回归矩阵                                 |          8 |
+| `--stage h200_colocated` | 纯 H200 Co-location 基线（8 卡 + batch_cap + 16 卡） |          9 |
+| `--stage online_capacity`| 多种子在线容量（4 拓扑 × 5 种子 × 默认 2000 请求） |         20 |
 | `--stage poisson_long`   | 400 请求 × 3 种子（不在任何 profile 里默认跑）   |          3 |
 
 `--stage` 会覆盖 profile 的 stage 过滤；`--name` 再在结果里做交集。  
@@ -189,9 +213,9 @@ python   = Frontier/.venv/bin/python
 
 `sweep_results.csv` 是追加式历史，每次成功尝试都保留一行。续跑规则已简化为：
 
-- 同一个 `--output-dir` 内，只要配置名已有成功记录；
+- 同一个 `--output-dir` 内，只要配置名已有成功记录、核心负载/配置参数（`num_req`/`qps`/`seed`/`sys_arch`/`config_fingerprint`）匹配；
 - 且 `attempts/` 指标完整、可恢复发布目录；
-- 就直接复用，不再比较源码/环境/参数指纹。
+- 就直接复用；若仅修改了 `--steady-window-*`，会直接基于已发布的 `request_metrics.csv` 重算稳态窗口指标而不重跑仿真。若修改了 `--capacity-requests` 等参数，旧结果不会误复用而会自动重跑。
 
 `summary.md` 只使用通过发布校验的已完成行。缺少指标文件或无法恢复发布的
 记录会标记为不可复用并重跑；“数据来源”表仍保留源码/环境指纹用于审计。
@@ -274,22 +298,58 @@ Shell 探测和 Python 预检使用同一组运行时依赖：
 `ddsketch / fasteners / numpy / pandas / plotly / pyyaml / scikit-learn / scipy / tqdm`。
 缺少任意一项会在预检阶段直接报错。
 
-推荐在 `Frontier` 下建 uv 环境：
+推荐在 Linux 下使用 `uv` 或 Conda 基于仓库根 `pyproject.toml` 创建环境：
 
 ```bash
 cd <path-to-Frontier>
+# 方式 A：uv
 uv venv .venv
-uv pip install --python .venv/bin/python -e .
+uv pip install --python .venv/bin/python -e ".[test]"
+# 如需运行 generate_report_plots.py 生成图表，再安装 matplotlib：
+uv pip install --python .venv/bin/python matplotlib
+
+# 方式 B：Conda
+conda env create -f environment.yml
+conda activate frontier
+python -m pip install -e ".[test]" matplotlib
+```
+
+使用自定义 Conda / 虚拟环境复跑时，显式传 `PYTHON_BIN` 即可：
+
+```bash
+PYTHON_BIN=/path/to/conda/envs/frontier/bin/python \
+  ./examples/run_experiments/run_experiments.sh --stage h200_colocated
+```
+
+### Linux 一键端到端复现流程（PD-AF + 纯 H200 + 多种子容量 + 出图）
+
+```bash
+cd <path-to-Frontier>
+export PYTHONPATH="$PWD"
+
+# 1. 同一输出目录内运行 8 卡 PD-AF + 纯 H200 Co-location 端到端基线
+PYTHON_BIN="$PWD/.venv/bin/python" ./examples/run_experiments/run_experiments.sh \
+  --stage parallelism --stage h200_colocated --output-dir linux_repro_e2e --workers 3
+
+# 2. 运行通信敏感性与 HPP2 流式策略（追加到同一目录）
+PYTHON_BIN="$PWD/.venv/bin/python" ./examples/run_experiments/run_experiments.sh \
+  --stage comm_m2n --stage comm_allreduce --stage hpp2_memory --output-dir linux_repro_e2e --workers 3
+
+# 3. 运行 5 种子 × 2000 请求稳态在线容量评估（自动导出 online_capacity_summary.csv）
+PYTHON_BIN="$PWD/.venv/bin/python" ./examples/run_experiments/run_experiments.sh \
+  --stage online_capacity --output-dir linux_repro_e2e --workers 2
+
+# 4. 生成全部 Linux 出版级图表（无头 Agg + DejaVu Sans）
+"$PWD/.venv/bin/python" examples/run_experiments/generate_report_plots.py \
+  --run-dir outputs/runs/linux_repro_e2e --format png
 ```
 
 如果依赖缺失，脚本会在预检阶段直接报错，不会跑一半才失败。
 
 ## 8. 口径与已知限制
 
-- **固定硬件**：所有配置都是 8 张 H200（P+D 合计）+ 8 张 HPP2（1 个 FFN
-  replica，TP16 ranks）。不要再把 12/16/24/32 卡结果混进当前排名。
-- **固定请求**：所有点都是 Poisson QPS 250、128 请求、seed 42；只有
-  `poisson_long` 用 400 请求 × 3 种子。不同到达模式的结果不可直接比较。
+- **固定硬件（默认矩阵）**：默认 `core`/`full`/`calibration8` 均为 8 张 H200（P+D 合计）+ 8 张 HPP2（1 个 FFN replica，TP16 ranks）；显式 `--stage h200_colocated` 额外提供 8 卡与 16 卡纯 H200 co-location 端到端基线。
+- **固定请求（默认短跑）**：默认 `core`/`full`/`calibration8`/`h200_colocated` 为 Poisson QPS 250、128 请求、seed 42；`poisson_long` 为 400 请求 × 3 种子；`--stage online_capacity` 为 2000 请求 × 5 种子（可用 `--capacity-requests` 覆盖）。不同到达模式与请求数的结果不可直接混比。
 - **AF2/AF4**：当前仍受 issue #6 影响。`core` 不含 AF 点，`full` 只保留
   `p4d4_tp2_af2/af4` 作为对照；AF4 的 attention 按微批串行执行，净收益为负。
 - **并行策略**：H200 侧变化 P/D 切分和 P/D 的 TP vs replica；HPP2 FFN 的
@@ -304,9 +364,26 @@ uv pip install --python .venv/bin/python -e .
   跨节点 KV 不在本矩阵内。
 - **HPP2 SRAM**：按 170 MiB 可用 + 10 MiB planning overhead 规划；
   stream0/1 不可行，stream2/3 可行。`mem_stream3` 只用于比较 FFN residence。
+- **纯 H200 Co-location 基线（`--stage h200_colocated`）**：使用完全相同的
+  Frontier 模拟器、Qwen3-4B (512/64) Poisson QPS 250 / 128 请求 / seed 42 负载
+  及 NVLink 2984 Gbps analytical CC；配置 `decode_cuda_graph_mode=none` 以保证
+  100% 使用 H200 `CUDA_EVENT` 表（`linear_op.csv` + `attention.csv`，覆盖 TP 1/2/4/8），
+  零 CE/KO 混用。因当前 H200 `attention.csv` 未包含 true-mixed 样本，默认采用
+  `vllm` 调度器（纯 prefill / 纯 decode 批且严格执行 `batch_size_cap` 8/16/32/128）。
+- **多种子在线容量（`--stage online_capacity`）**：默认 4 个代表拓扑
+  （`p4d4_tp2`、`p4d4_tp1`、`p2d6_tp1`、`h200_coloc_4x_tp2`）× 5 种子
+  （`1..5`）× 2000 请求。`capacity_analysis.py` 直接基于 `request_metrics.csv`
+  还原每请求到达/完成时刻，裁剪 warmup/drain（或按显式固定时间窗）后统计窗口内
+  TTFT/TPOT/E2E（mean/P50/P90/P99）、完成速率/名义 QPS 比值、峰值在途数、
+  在途请求数线性斜率（检测非稳态队列堆积）、排空时长，并导出 95% Student-t CI
+  及成对显著性检验至 `online_capacity_summary.csv` 与 `summary.md`。
+- **关键指标口径加固**：
+  - `prefill_e2e_mean_ms` 同时覆盖 PD-AF 与 co-location，绝不在 TTFT>0 时静默输出 0；
+  - `prefill_util` / `decode_attn_util` / `decode_ffn_util` / `colocated_util` 缺测时写 `NA`（CSV）/`NaN`，绝不写假 0；
+  - `effective_prefill_max_tokens` / `effective_decode_attn_max_tokens` / `effective_colocated_max_tokens` 按 `resolve_replica_scheduler_config()` 语义与 `system_metrics.json` 解析（默认回退 16384），避免 `config.json` 中为 `null` 时丢失有效值；
+  - PD-AF 命令已移除无生效的顶层 `--vllm_v1_scheduler_config_*` 死参数，仅保留各集群真实生效的 `--cluster_config_*_replica_scheduler_config_*` 参数；co-location 则按所选调度器传递对应的 `--<scheduler>_scheduler_config_*` 参数。
 - **HPP2 FFN 表**：是 SOL 估算，不是实测；绝对 FFN 时间不可信（issue #9）。
-- **利用率**：当前 `system_metrics.json` 没有 cluster utilization 字段，
-  CSV 写 `NA`，不要当 0 用。
+- **利用率**：当 `system_metrics.json` 未输出 `cluster_utilization`（如未记录内存时序）时，CSV 写 `NA`，绝不写假 0；若存在则按 `[0,1]` 比例提取。
 
 ## 9. 新增实验
 
@@ -330,6 +407,8 @@ _add(
 
 - `tier="core"`：默认 `core` 会跑；
 - `tier="full"`：只有 `--profile full` 或显式 `--name/--stage` 会跑；
+- `tier="baseline"`：纯 H200 co-location 基线，只有 `--stage h200_colocated` 或显式 `--name` 会跑；
+- `tier="capacity"`：多种子稳态在线容量，只有 `--stage online_capacity` 或显式 `--name` 会跑；
 - `tier="experimental"`：只有 `--include-experimental` 或显式 `--name` 会跑；
 - `tier="long"`：只有 `--stage poisson_long` 或显式 `--name` 会跑。
 
@@ -360,12 +439,10 @@ _add(
 3. 明确所有点都是 8 H200 + 8 HPP2、Poisson QPS 250 / 128 请求；
 4. 并行策略排名同时给出“P/D 切分”和“TP vs replica”两个维度；
 5. 通信敏感性只比较同一拓扑（默认 `p4d4_tp2`）下的 M2N / AllReduce 变化；
-6. 在线容量只引用 `poisson_long` 的 400 请求 × 3 种子，不引用 128 请求短跑；
-7. 保留 issue #6/#9 的限制说明，不要把 HPP2 SOL 估算当实测。
+6. 在线容量引用 `--stage online_capacity` 导出的 `online_capacity_summary.csv`（5 种子 × 2000 请求稳态窗口 + 95% CI + 排队斜率判据），不引用 128 请求短跑；
+7. 保留 issue #6/#9 的限制说明，不要把 HPP2 SOL 估算当实测，并在图表与文字中明确标注纯 H200 Co-location 的零 CE/KO 混用口径。
 
-## 11. 目录中的历史结果
+## 11. 目录与可复现产物
 
-- `outputs/runs/`：新脚本的正式输出目录，每次运行独立，带 `manifest.json`。
-- 旧版 105 点报告包在仓库外的 `report/pdaf_sweep/`
-  （`run_extended_sweep.py`、`sweep_extended_results.csv`、`figures/`）。
-  它是 Windows 路径和旧 AF4 artifact，仅保留用于对照，不要直接复跑。
+- `outputs/runs/`：本脚本的正式输出目录，每次运行独立，带 `manifest.json`、`current_results.csv`、`online_capacity_summary.csv`、`summary.md` 与可选 `figures/`。
+- `examples/run_experiments/` 与 `tests/performance/qwen3_4b_pdaf/` 全部使用相对路径与 CLI 参数，不含任何特定机器或非 POSIX 路径，可在任意 Linux 环境直接复跑与出图。
