@@ -457,3 +457,69 @@ def test_pdaf_moe_af2_e2e_ep2_multi_attn_replica_and_online(tmp_path: Path) -> N
     )
     assert online["simulation_metadata"]["completed_requests"] == 4
     assert online["af_pipeline_overlap_statistics"]["attn_ffn_compute_overlap_time_ms"] > 0.0
+
+
+def test_ffn_hidden_ratio_coarse_metric_bridges_micro_gaps() -> None:
+    tracker = AFOverlapTracker()
+    tracker.record_stage_start(
+        cluster_type=ClusterType.DECODE_ATTN,
+        replica_id=1,
+        replica_local_id=None,
+        stage_id=0,
+        batch_id=30,
+        start_time=0.0,
+    )
+    tracker.record_stage_end(
+        cluster_type=ClusterType.DECODE_ATTN,
+        replica_id=1,
+        replica_local_id=None,
+        stage_id=0,
+        batch_id=30,
+        end_time=0.001,
+    )
+    tracker.record_stage_start(
+        cluster_type=ClusterType.DECODE_ATTN,
+        replica_id=1,
+        replica_local_id=None,
+        stage_id=0,
+        batch_id=31,
+        start_time=0.0010002,
+    )
+    tracker.record_stage_end(
+        cluster_type=ClusterType.DECODE_ATTN,
+        replica_id=1,
+        replica_local_id=None,
+        stage_id=0,
+        batch_id=31,
+        end_time=0.002,
+    )
+    # This FFN stage falls into the 0.2 us gap between the two attention stages.
+    tracker.record_stage_start(
+        cluster_type=ClusterType.DECODE_FFN,
+        replica_id=2,
+        replica_local_id=None,
+        stage_id=0,
+        batch_id=32,
+        start_time=0.0010001,
+    )
+    tracker.record_stage_end(
+        cluster_type=ClusterType.DECODE_FFN,
+        replica_id=2,
+        replica_local_id=None,
+        stage_id=0,
+        batch_id=32,
+        end_time=0.00100015,
+    )
+
+    stats = tracker.summarize(stage_gap_tolerance_ms=0.01)
+    assert stats["ffn_hidden_ratio_strict"] == pytest.approx(0.0)
+    assert stats["ffn_hidden_ratio"] == pytest.approx(1.0)
+    assert stats["stage_gap_tolerance_ms"] == pytest.approx(0.01)
+    assert stats["attention_merged_intervals"] == 2
+    assert stats["attention_coarse_merged_intervals"] == 1
+    assert stats["ffn_zero_overlap_intervals"] == 1
+    assert stats["ffn_zero_overlap_ms"] > 0.0
+    # FFN active is negligible relative to the decode wall, so the ratio is
+    # still flagged diagnostic-only rather than used as a capacity signal.
+    assert stats["ffn_active_share"] < 0.05
+    assert stats["ffn_hidden_ratio_reliable"] is False

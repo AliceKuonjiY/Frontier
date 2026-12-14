@@ -7,6 +7,7 @@ import csv
 import dataclasses
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -247,7 +248,7 @@ def test_environment_identity_includes_venv_prefix(
     assert first["source_sklearn_location"]
     monkeypatch.setattr(runner.sys, "prefix", "/tmp/other-venv")
     second = runner.environment_identity()
-    assert second["source_python_prefix"] == "/tmp/other-venv"
+    assert second["source_python_prefix"] == os.path.abspath("/tmp/other-venv")
     assert first["source_environment_fingerprint"] != second["source_environment_fingerprint"]
 
 
@@ -396,7 +397,7 @@ def test_build_command_passes_synthetic_seed() -> None:
     )
     assert cmd[idx + 1] == "2"
     idx = cmd.index("--metrics_config_cache_dir")
-    assert cmd[idx + 1] == "/tmp/cache"
+    assert cmd[idx + 1] == str(Path("/tmp/cache"))
 
 
 def test_default_output_dirs_are_unique(
@@ -709,6 +710,41 @@ def test_comm_m2n_is_m2n_only_all_resident_directrdma() -> None:
         assert cfg.cc_allreduce_scale == pytest.approx(1.0)
         assert cfg.m2n_protocol == "rdma"
         assert cfg.skip_cpu_overhead is True
+
+
+def test_joint_attainment_m2n_matrix_is_direct_3x3() -> None:
+    cfgs = [
+        c for c in runner.build_all_configs()
+        if c.stage == "joint_attainment_m2n"
+    ]
+    assert len(cfgs) == 9
+    assert {c.sol_attainment for c in cfgs} == {1.0, 0.7, 0.4}
+    assert {c.m2n_latency_ms for c in cfgs} == {0.0, 0.020, 0.050}
+    for cfg in cfgs:
+        assert (cfg.p_rep, cfg.p_tp, cfg.d_rep, cfg.d_tp) == (2, 1, 6, 1)
+        assert cfg.m2n_protocol == "rdma"
+        assert cfg.m2n_bw_gbps == pytest.approx(144.0)
+        assert cfg.skip_cpu_overhead is True
+        assert cfg.weight_stream_layers == 0
+        assert cfg.cc_allreduce_scale == pytest.approx(1.0 / cfg.sol_attainment)
+
+
+def test_cross_topology_m2n_20us_stage_has_three_missing_topologies() -> None:
+    cfgs = [
+        c for c in runner.build_all_configs()
+        if c.stage == "m2n_topology_20us"
+    ]
+    assert {c.name for c in cfgs} == {
+        "m2n_top20_p2d6_tp2",
+        "m2n_top20_p4d4_tp1",
+        "m2n_top20_p4d4_tp2",
+    }
+    assert all(c.m2n_latency_ms == pytest.approx(0.020) for c in cfgs)
+    assert all(c.m2n_bw_gbps == pytest.approx(144.0) for c in cfgs)
+    assert all(c.m2n_protocol == "rdma" for c in cfgs)
+    assert all(c.skip_cpu_overhead is True for c in cfgs)
+    assert all(c.weight_stream_layers == 0 for c in cfgs)
+    assert all(c.sol_attainment == 1.0 for c in cfgs)
 
 
 def test_hpp2_memory_stage_keeps_streaming_diagnostic_budget() -> None:

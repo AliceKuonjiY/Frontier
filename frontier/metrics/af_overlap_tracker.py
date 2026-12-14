@@ -31,6 +31,53 @@ def merge_intervals(intervals: Sequence[Interval]) -> List[Interval]:
     return merged
 
 
+DEFAULT_STAGE_GAP_TOLERANCE_MS = 0.01
+MIN_FFN_ACTIVE_SHARE_FOR_HIDDEN_RATIO = 0.05
+
+
+def merge_intervals_with_gap(
+    intervals: Sequence[Interval], gap_s: float
+) -> List[Interval]:
+    """Merge intervals whose separation is at most ``gap_s`` seconds.
+
+    A PD-AF stage can be shorter than the scheduler's micro-gap between two
+    attention waves.  Treating such sub-tolerance gaps as holes makes the
+    derived overlap ratio depend on phase alignment rather than on actual
+    overlap.  The coarse metric keeps the strict value separately.
+    """
+    merged = merge_intervals(intervals)
+    if gap_s <= 0.0 or len(merged) < 2:
+        return merged
+    out: List[Interval] = [merged[0]]
+    for start, end in merged[1:]:
+        prev_start, prev_end = out[-1]
+        if start - prev_end <= gap_s:
+            out[-1] = (prev_start, max(prev_end, end))
+        else:
+            out.append((start, end))
+    return out
+
+
+def zero_overlap_stats(
+    ffn_intervals: Sequence[Interval],
+    attn_intervals: Sequence[Interval],
+) -> tuple[int, float]:
+    """Return (count, ms) of FFN union intervals with no attention overlap."""
+    count = 0
+    zero_ms = 0.0
+    attn_index = 0
+    for start, end in ffn_intervals:
+        while attn_index < len(attn_intervals) and attn_intervals[attn_index][1] <= start:
+            attn_index += 1
+        if (
+            attn_index >= len(attn_intervals)
+            or attn_intervals[attn_index][0] >= end
+        ):
+            count += 1
+            zero_ms += end - start
+    return count, zero_ms * 1e3
+
+
 def intersect_intervals(
     first: Sequence[Interval],
     second: Sequence[Interval],
@@ -150,7 +197,25 @@ class AFOverlapTracker:
         self,
         *,
         af_pipeline_num_micro_batch: Optional[int] = None,
+        stage_gap_tolerance_ms: float = DEFAULT_STAGE_GAP_TOLERANCE_MS,
     ) -> Dict[str, Any]:
+        """Summarize wall-clock overlap.
+
+        ``ffn_hidden_ratio`` is the coarse metric: attention and FFN intervals
+        separated by at most ``stage_gap_tolerance_ms`` are treated as one
+        continuous activity window.  This prevents a sub-microsecond FFN stage
+        from landing in a scheduler micro-gap and collapsing the ratio even
+        though the FFN work is negligible.  The strict union-intersection
+        metric remains available as ``ffn_hidden_ratio_strict``.
+        """
+        tolerance_ms = float(stage_gap_tolerance_ms)
+        if not tolerance_ms >= 0.0:
+            raise ValueError(
+                "stage_gap_tolerance_ms must be >= 0, "
+                f"got={stage_gap_tolerance_ms!r}"
+            )
+        gap_s = tolerance_ms * 1e-3
+
         attn = merge_intervals(self._decode_attn_intervals)
         ffn = merge_intervals(self._decode_ffn_intervals)
         m2n_a2f = merge_intervals(self._m2n_a2f_intervals)
@@ -176,6 +241,44 @@ class AFOverlapTracker:
             intersect_intervals(m2n_a2f, m2n_f2a)
         )
 
+        # Coarse metric: bridge scheduler micro-gaps before the intersection.
+        attn_coarse = merge_intervals_with_gap(self._decode_attn_intervals, gap_s)
+        ffn_coarse = merge_intervals_with_gap(self._decode_ffn_intervals, gap_s)
+        offload_coarse = merge_intervals_with_gap(
+            [
+                *self._decode_ffn_intervals,
+                *self._m2n_a2f_intervals,
+                *self._m2n_f2a_intervals,
+            ],
+            gap_s,
+        )
+        ffn_coarse_ms = intervals_duration_ms(ffn_coarse)
+        offload_coarse_ms = intervals_duration_ms(offload_coarse)
+        attn_ffn_overlap_coarse_ms = intervals_duration_ms(
+            intersect_intervals(attn_coarse, ffn_coarse)
+        )
+        attn_offload_overlap_coarse_ms = intervals_duration_ms(
+            intersect_intervals(attn_coarse, offload_coarse)
+        )
+
+        ffn_zero_overlap_intervals, ffn_zero_overlap_ms = zero_overlap_stats(ffn, attn)
+        ffn_active_share = (
+            ffn_ms / decode_wall_ms if decode_wall_ms > 0.0 else 0.0
+        )
+        offload_active_share = (
+            offload_ms / decode_wall_ms if decode_wall_ms > 0.0 else 0.0
+        )
+        ffn_hidden_ratio = (
+            attn_ffn_overlap_coarse_ms / ffn_coarse_ms
+            if ffn_coarse_ms > 0.0
+            else 0.0
+        )
+        af_offload_hidden_ratio = (
+            attn_offload_overlap_coarse_ms / offload_coarse_ms
+            if offload_coarse_ms > 0.0
+            else 0.0
+        )
+
         serial_equiv_ms = attn_ms + ffn_ms + m2n_ms
         overlap_savings_ms = max(0.0, serial_equiv_ms - decode_wall_ms)
 
@@ -187,14 +290,36 @@ class AFOverlapTracker:
             "m2n_ffn_to_attn_active_time_ms": m2n_f2a_ms,
             "m2n_bidirectional_overlap_time_ms": m2n_bidir_overlap_ms,
             "attn_ffn_compute_overlap_time_ms": attn_ffn_overlap_ms,
+            "attn_ffn_compute_overlap_time_coarse_ms": attn_ffn_overlap_coarse_ms,
             "attn_m2n_overlap_time_ms": attn_m2n_overlap_ms,
             "attn_with_ffn_or_m2n_overlap_time_ms": attn_offload_overlap_ms,
-            "ffn_hidden_ratio": (
+            "attn_with_ffn_or_m2n_overlap_time_coarse_ms": attn_offload_overlap_coarse_ms,
+            # Headline ratio is the micro-gap-tolerant metric.
+            "ffn_hidden_ratio": ffn_hidden_ratio,
+            "ffn_hidden_ratio_strict": (
                 attn_ffn_overlap_ms / ffn_ms if ffn_ms > 0.0 else 0.0
             ),
-            "af_offload_hidden_ratio": (
+            "af_offload_hidden_ratio": af_offload_hidden_ratio,
+            "af_offload_hidden_ratio_strict": (
                 attn_offload_overlap_ms / offload_ms if offload_ms > 0.0 else 0.0
             ),
+            "stage_gap_tolerance_ms": tolerance_ms,
+            "ffn_active_share": ffn_active_share,
+            "offload_active_share": offload_active_share,
+            "ffn_hidden_ratio_reliable": (
+                ffn_ms > 0.0
+                and ffn_active_share >= MIN_FFN_ACTIVE_SHARE_FOR_HIDDEN_RATIO
+            ),
+            "af_offload_hidden_ratio_reliable": (
+                offload_ms > 0.0
+                and offload_active_share >= MIN_FFN_ACTIVE_SHARE_FOR_HIDDEN_RATIO
+            ),
+            "attention_merged_intervals": len(attn),
+            "ffn_merged_intervals": len(ffn),
+            "attention_coarse_merged_intervals": len(attn_coarse),
+            "ffn_coarse_merged_intervals": len(ffn_coarse),
+            "ffn_zero_overlap_intervals": ffn_zero_overlap_intervals,
+            "ffn_zero_overlap_ms": ffn_zero_overlap_ms,
             "decode_phase_wall_time_ms": decode_wall_ms,
             "serial_equivalent_time_ms": serial_equiv_ms,
             "pipeline_overlap_savings_ms": overlap_savings_ms,

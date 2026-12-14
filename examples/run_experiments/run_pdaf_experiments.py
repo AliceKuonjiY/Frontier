@@ -443,6 +443,55 @@ def build_all_configs() -> list[Experiment]:
             note="400 请求 × 3 种子；仅 --stage poisson_long 或显式 --name",
         )
 
+    # 7) Joint SOL attainment × M2N latency: p2d6_tp1, 3 attainment levels
+    #    × 3 DirectRDMA latency points.  This is a direct joint run, not a
+    #    composition of the two one-dimensional sweeps.
+    for attainment in (1.0, 0.7, 0.4):
+        for latency_ms, latency_tag in ((0.0, "lat0us"), (0.020, "lat20us"), (0.050, "lat50us")):
+            _add(
+                cfgs,
+                f"joint_r{int(round(attainment * 100)):03d}_p2d6_tp1_{latency_tag}",
+                "joint_attainment_m2n",
+                M2N_BASE_PREFILL,
+                M2N_BASE_DECODE,
+                sol_attainment=attainment,
+                m2n_bw_gbps=144.0,
+                m2n_latency_ms=latency_ms,
+                m2n_protocol="rdma",
+                comm_label=f"DirectRDMA_IB144G_{latency_tag}",
+                cc_allreduce_scale=1.0 / attainment,
+                tier="full",
+                note=(
+                    f"Joint compute SOL attainment {attainment:.0%} and "
+                    f"DirectRDMA 144G latency {latency_ms * 1000.0:.0f} us; "
+                    "p2d6_tp1, all-resident SRAM"
+                ),
+            )
+
+    # 8) Cross-topology M2N sensitivity at the 20 us decision boundary.
+    #    The 0 us baselines already exist in the SOL stage; these three runs
+    #    add only the missing 20 us points for the other topologies.
+    for topo, prefill, decode in SOL_ATTAINMENT_TOPOLOGIES:
+        if topo == "p2d6_tp1":
+            continue
+        _add(
+            cfgs,
+            f"m2n_top20_{topo}",
+            "m2n_topology_20us",
+            prefill,
+            decode,
+            sol_attainment=1.0,
+            m2n_bw_gbps=144.0,
+            m2n_latency_ms=0.020,
+            m2n_protocol="rdma",
+            comm_label="DirectRDMA_IB144G_lat20us",
+            tier="full",
+            note=(
+                "Cross-topology M2N sensitivity: 144G DirectRDMA, 20 us, "
+                f"{topo}, all-resident SRAM; 0 us baseline from SOL stage"
+            ),
+        )
+
     return cfgs
 
 
@@ -919,6 +968,34 @@ def extract_metrics(
             "af_m2n_active_ms": float(af.get("m2n_active_time_ms", 0.0)),
             "af_overlap_savings_ms": float(af.get("pipeline_overlap_savings_ms", 0.0)),
             "af_ffn_hidden_ratio": float(af.get("ffn_hidden_ratio", 0.0)),
+            "af_ffn_hidden_ratio_strict": float(
+                af.get("ffn_hidden_ratio_strict", 0.0)
+            ),
+            "af_ffn_hidden_ratio_reliable": bool(
+                af.get("ffn_hidden_ratio_reliable", False)
+            ),
+            "af_ffn_active_share": float(af.get("ffn_active_share", 0.0)),
+            "af_ffn_hidden_ratio_gap_ms": float(
+                af.get("stage_gap_tolerance_ms", 0.0)
+            ),
+            "af_ffn_zero_overlap_ms": float(af.get("ffn_zero_overlap_ms", 0.0)),
+            "af_ffn_zero_overlap_intervals": int(
+                af.get("ffn_zero_overlap_intervals", 0)
+            ),
+            "af_attn_merged_intervals": int(af.get("attention_merged_intervals", 0)),
+            "af_ffn_merged_intervals": int(af.get("ffn_merged_intervals", 0)),
+            "af_attn_coarse_merged_intervals": int(
+                af.get("attention_coarse_merged_intervals", 0)
+            ),
+            "af_ffn_coarse_merged_intervals": int(
+                af.get("ffn_coarse_merged_intervals", 0)
+            ),
+            "af_offload_hidden_ratio": float(
+                af.get("af_offload_hidden_ratio", 0.0)
+            ),
+            "af_offload_hidden_ratio_reliable": bool(
+                af.get("af_offload_hidden_ratio_reliable", False)
+            ),
         }
     )
     return row
@@ -1545,6 +1622,19 @@ def _to_float(value: Any, default: float = float("nan")) -> float:
         return default
 
 
+def _to_bool(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if text in {"true", "1", "yes"}:
+        return True
+    if text in {"false", "0", "no"}:
+        return False
+    return default
+
+
 def _to_int(value: Any, default: int = 1) -> int:
     parsed = _to_float(value, default=float("nan"))
     if math.isnan(parsed):
@@ -1691,7 +1781,7 @@ def write_summary(rows: list[dict[str, Any]], path: Path, manifest: dict[str, An
                 "TPOT",
                 "E2E",
                 "输出 tok/s",
-                "FFN hidden",
+                "FFN hidden (coarse)",
             ],
             [
                 [
@@ -1703,7 +1793,14 @@ def write_summary(rows: list[dict[str, Any]], path: Path, manifest: dict[str, An
                     _fmt(_to_float(r.get("tpot_mean_ms")), 3),
                     _fmt(_to_float(r.get("e2e_mean_ms"))),
                     _fmt(_to_float(r.get("decode_tokens_per_second")), 0),
-                    _fmt(_to_float(r.get("af_ffn_hidden_ratio")), 3),
+                    (
+                        "N/A"
+                        if r.get("af_ffn_hidden_ratio_reliable") is not None
+                        and not _to_bool(
+                            r.get("af_ffn_hidden_ratio_reliable"), default=True
+                        )
+                        else _fmt(_to_float(r.get("af_ffn_hidden_ratio")), 3)
+                    ),
                 ]
                 for r in sorted(
                     attainment,
@@ -1718,7 +1815,9 @@ def write_summary(rows: list[dict[str, Any]], path: Path, manifest: dict[str, An
         out.append(
             "> 该 stage 只缩放 HPP2 compute/all-reduce；M2N 固定 DirectRDMA 144 Gbps，"
             "HPP2 权重全驻留 SRAM（stream0，170 MiB usable + 0 overhead）。"
-            "FFN active 很小时 ffn_hidden_ratio 对区间记账敏感，不要用单点 ratio 做 overlap 排名。"
+            "ffn_hidden_ratio 为 0.01 ms micro-gap 容差的 coarse 口径；"
+            "ffn_hidden_ratio_strict 保留严格交集。ffn_active_share < 5% 时 "
+            "ffn_hidden_ratio_reliable=false，表中显示 N/A，不要用单点 ratio 做 overlap 排名。"
         )
         out.append("")
 
