@@ -220,6 +220,8 @@ def analyze_steady_state_requests(
     nan = float("nan")
     res: dict[str, Any] = {
         "steady_window_fingerprint": cfg.fingerprint(),
+        "steady_window_valid": False,
+        "steady_window_status": "no_timeline",
         "window_start_ms": nan, "window_end_ms": nan, "window_duration_ms": nan,
         "window_request_count": 0, "window_completed_count": 0,
         "window_offered_qps": float(offered_qps) if math.isfinite(offered_qps) else nan,
@@ -235,6 +237,10 @@ def analyze_steady_state_requests(
     t0 = float(cfg.window_start_ms) if cfg.window_start_ms is not None else a_min + span * cfg.warmup_fraction
     t1 = float(cfg.window_end_ms) if cfg.window_end_ms is not None else a_max - span * cfg.drain_fraction
     if t1 <= t0:
+        res["steady_window_status"] = "empty_window"
+        return res
+    if t0 < a_min - 1e-9 or t1 > a_max + 1e-9:
+        res["steady_window_status"] = "out_of_arrival_range"
         return res
 
     dur_s = (t1 - t0) / 1000.0
@@ -245,6 +251,7 @@ def analyze_steady_state_requests(
     infl = _inflight_stats(tl, t0, t1, cfg.inflight_grid_points)
     slope = infl["window_backlog_slope_req_per_s"]
     res.update({
+        "steady_window_valid": True, "steady_window_status": "ok",
         "window_start_ms": t0, "window_end_ms": t1, "window_duration_ms": t1 - t0,
         "window_request_count": len(in_w), "window_completed_count": len(done_w),
         "window_achieved_completion_rps": achieved, "window_completion_ratio": ratio,
@@ -274,8 +281,23 @@ def _group_of(row: dict[str, Any], key: str = "capacity_group") -> str:
     return str(row.get(key) or "").strip() or str(row.get("name") or "").rsplit("_seed", 1)[0]
 
 
+def _is_valid_steady_window_row(row: dict[str, Any]) -> bool:
+    raw_valid = row.get("steady_window_valid")
+    if isinstance(raw_valid, bool):
+        return raw_valid
+    if raw_valid is not None and str(raw_valid).strip():
+        return str(raw_valid).strip().lower() == "true"
+    raw_status = row.get("steady_window_status")
+    if raw_status is not None and str(raw_status).strip():
+        return str(raw_status).strip().lower() == "ok"
+    if "window_start_ms" in row or "window_end_ms" in row:
+        t0, t1 = to_float(row.get("window_start_ms")), to_float(row.get("window_end_ms"))
+        return math.isfinite(t0) and math.isfinite(t1) and t1 > t0
+    return True
+
+
 def aggregate_multiseed_capacity(rows: list[dict[str, Any]], *, group_key: str = "capacity_group", confidence: float = 0.95) -> list[dict[str, Any]]:
-    """Aggregate multi-seed capacity rows; rejects mismatched num_req or qps in a group."""
+    """Aggregate multi-seed capacity rows; rejects mismatched num_req/qps/window or duplicate seeds and excludes invalid-window seeds."""
     groups: dict[str, list[dict[str, Any]]] = {}
     for r in rows:
         g = _group_of(r, group_key)
@@ -290,21 +312,37 @@ def aggregate_multiseed_capacity(rows: list[dict[str, Any]], *, group_key: str =
         qps_vals = {round(to_float(r.get("qps"), -1.0), 9) for r in items}
         if len(qps_vals) != 1 or -1.0 in qps_vals:
             raise ValueError(f"Mismatched or missing qps in capacity group {g!r}: {sorted(qps_vals)}")
-        first = items[0]
-        seeds = sorted({int(to_float(r.get("seed"))) for r in items if math.isfinite(to_float(r.get("seed")))})
-        stat_ok = sum(1 for r in items if str(r.get("is_stationary", "")).strip().lower() == "true")
+        raw_seeds: list[int] = []
+        for r in items:
+            sv = to_float(r.get("seed"))
+            if not math.isfinite(sv) or sv != int(sv):
+                raise ValueError(f"Missing or non-integer seed in capacity group {g!r}: {r.get('seed')!r}")
+            raw_seeds.append(int(sv))
+        if len(set(raw_seeds)) != len(raw_seeds):
+            raise ValueError(f"Duplicate seed in capacity group {g!r}: {sorted(raw_seeds)}")
+        win_fps = {str(r.get("steady_window_fingerprint") or "").strip() for r in items if str(r.get("steady_window_fingerprint") or "").strip()}
+        if len(win_fps) > 1:
+            raise ValueError(f"Mismatched steady_window_fingerprint in capacity group {g!r}: {sorted(win_fps)}")
+        valid_items = [r for r in items if _is_valid_steady_window_row(r)]
+        invalid_count = len(items) - len(valid_items)
+        if not valid_items:
+            continue
+        first = valid_items[0]
+        seeds = sorted(int(to_float(r.get("seed"))) for r in valid_items)
+        stat_ok = sum(1 for r in valid_items if str(r.get("is_stationary", "")).strip().lower() == "true")
         rec: dict[str, Any] = {
             "capacity_group": g, "sys_arch": first.get("sys_arch", "pd-af-disaggregation"),
             "h200_total_cards": int(to_float(first.get("h200_total_cards"), 0)), "hpp2_total_cards": int(to_float(first.get("hpp2_total_cards"), 0)),
-            "n_seeds": len(items), "seeds": ",".join(map(str, seeds)),
+            "n_seeds": len(valid_items), "seeds": ",".join(map(str, seeds)),
+            "excluded_invalid_window_seeds": invalid_count,
             "requests_per_seed": next(iter(num_reqs)), "offered_qps": next(iter(qps_vals)),
-            "stationary_seeds": stat_ok, "all_stationary": stat_ok == len(items),
-            "window_request_count_mean": summarize_samples(to_float(r.get("window_request_count")) for r in items)["mean"],
-            "window_start_ms_mean": summarize_samples(to_float(r.get("window_start_ms")) for r in items)["mean"],
-            "window_end_ms_mean": summarize_samples(to_float(r.get("window_end_ms")) for r in items)["mean"],
+            "stationary_seeds": stat_ok, "all_stationary": stat_ok == len(valid_items),
+            "window_request_count_mean": summarize_samples(to_float(r.get("window_request_count")) for r in valid_items)["mean"],
+            "window_start_ms_mean": summarize_samples(to_float(r.get("window_start_ms")) for r in valid_items)["mean"],
+            "window_end_ms_mean": summarize_samples(to_float(r.get("window_end_ms")) for r in valid_items)["mean"],
         }
         for m in AGG_METRICS:
-            s = summarize_samples((to_float(r.get(m)) for r in items), confidence)
+            s = summarize_samples((to_float(r.get(m)) for r in valid_items), confidence)
             rec.update({f"{m}_{k}": s[k] for k in ("mean", "std", "ci95_half", "min", "max")})
         out.append(rec)
     return out
@@ -312,8 +350,8 @@ def aggregate_multiseed_capacity(rows: list[dict[str, Any]], *, group_key: str =
 
 def compare_capacity_groups(rows: list[dict[str, Any]], baseline_group: str, candidate_group: str, *, metric: str = "window_e2e_mean_ms") -> dict[str, Any] | None:
     """Paired (by seed) or Welch t-test comparison between two capacity groups."""
-    b_rows = [r for r in rows if _group_of(r) == baseline_group]
-    c_rows = [r for r in rows if _group_of(r) == candidate_group]
+    b_rows = [r for r in rows if _group_of(r) == baseline_group and _is_valid_steady_window_row(r)]
+    c_rows = [r for r in rows if _group_of(r) == candidate_group and _is_valid_steady_window_row(r)]
     if not b_rows or not c_rows:
         return None
     b_seed = {int(to_float(r.get("seed"))): to_float(r.get(metric)) for r in b_rows if math.isfinite(to_float(r.get("seed"))) and math.isfinite(to_float(r.get(metric)))}

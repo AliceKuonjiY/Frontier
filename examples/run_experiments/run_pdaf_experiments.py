@@ -1224,6 +1224,68 @@ def publish_metrics(src: Path, dst: Path) -> None:
         shutil.rmtree(backup, ignore_errors=True)
 
 
+def resolve_validation_configs(
+    all_cfgs: list[Experiment],
+    selected: list[Experiment],
+    rows_by_name: dict[str, dict[str, Any]],
+    *,
+    capacity_requests_explicit: bool = False,
+) -> dict[str, Experiment]:
+    """Resolve per-name Experiment specs for validating existing rows on resume.
+
+    When running another stage in an existing output directory without
+    explicitly overriding ``--capacity-requests``, keep unselected
+    ``online_capacity`` groups whose recorded ``num_req`` is consistent across
+    their latest rows so custom-request capacity runs are not silently
+    invalidated and withdrawn.
+    """
+    cfg_by_name = {c.name: c for c in all_cfgs}
+    if capacity_requests_explicit:
+        return cfg_by_name
+    selected_cap_groups = {
+        c.capacity_group
+        for c in selected
+        if c.stage == "online_capacity" and c.capacity_group
+    }
+    group_rows: dict[str, list[tuple[str, Experiment, int]]] = {}
+    for name, row in rows_by_name.items():
+        exp = cfg_by_name.get(name)
+        if (
+            exp is None
+            or exp.stage != "online_capacity"
+            or not exp.capacity_group
+            or exp.capacity_group in selected_cap_groups
+        ):
+            continue
+        raw_n = _to_float(row.get("num_req"), -1.0)
+        rec_n = (
+            int(raw_n)
+            if math.isfinite(raw_n) and raw_n == int(raw_n) and int(raw_n) >= 1
+            else -1
+        )
+        group_rows.setdefault(exp.capacity_group, []).append((name, exp, rec_n))
+    for entries in group_rows.values():
+        recorded = {rec_n for _, _, rec_n in entries}
+        if len(recorded) == 1 and -1 not in recorded:
+            rec_n = next(iter(recorded))
+            for name, exp, _ in entries:
+                cfg_by_name[name] = replace(exp, num_req=rec_n)
+    return cfg_by_name
+
+
+def publish_capacity_summary(
+    rows: list[dict[str, Any]], cap_csv: Path
+) -> list[dict[str, Any]]:
+    """Publish ``online_capacity_summary.csv`` for current rows or remove stale file."""
+    cap_rows = [r for r in rows if r.get("stage") == "online_capacity"]
+    cap_summary = aggregate_multiseed_capacity(cap_rows) if cap_rows else []
+    if cap_summary:
+        export_online_capacity_csv(cap_summary, cap_csv)
+    else:
+        cap_csv.unlink(missing_ok=True)
+    return cap_summary
+
+
 def row_matches_experiment(
     row: dict[str, Any], exp: Experiment, expected_config_fp: str | None = None
 ) -> bool:
@@ -2131,7 +2193,9 @@ def preflight(
 
 
 def select_configs(args: argparse.Namespace) -> list[Experiment]:
-    all_cfgs = build_all_configs(capacity_requests=int(getattr(args, "capacity_requests", CAPACITY_REQUESTS)))
+    raw_cap_req = getattr(args, "capacity_requests", None)
+    cap_req = CAPACITY_REQUESTS if raw_cap_req is None else int(raw_cap_req)
+    all_cfgs = build_all_configs(capacity_requests=cap_req)
     by_name = {c.name: c for c in all_cfgs}
     if len(by_name) != len(all_cfgs):
         raise RuntimeError("实验名重复，请检查 build_all_configs()")
@@ -2203,7 +2267,7 @@ def main() -> int:
                         help="包含 tier=experimental 的配置（例如 DECODE_ATTN PP>1，需要模拟器先支持）")
     parser.add_argument("--force", action="store_true",
                         help="强制重跑选中配置；保留同一目录内其他 stage 的已有结果")
-    parser.add_argument("--capacity-requests", type=int, default=CAPACITY_REQUESTS,
+    parser.add_argument("--capacity-requests", type=int, default=None,
                         help=f"online_capacity 每种子请求数（默认 {CAPACITY_REQUESTS}）")
     parser.add_argument("--steady-window-warmup", type=float, default=0.15)
     parser.add_argument("--steady-window-drain", type=float, default=0.15)
@@ -2214,6 +2278,9 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true",
                         help="只打印将执行的命令，不创建输出目录、不跑仿真")
     args = parser.parse_args()
+    capacity_requests_explicit = args.capacity_requests is not None
+    if args.capacity_requests is None:
+        args.capacity_requests = CAPACITY_REQUESTS
 
     if args.workers < 1 or args.training_threads < 1 or args.capacity_requests < 1:
         parser.error("--workers / --training-threads / --capacity-requests 必须 >= 1")
@@ -2298,6 +2365,7 @@ def main() -> int:
     ATTEMPTS_ROOT = output_dir / "attempts"
     RESULTS_CSV = output_dir / "sweep_results.csv"
     current_csv = output_dir / "current_results.csv"
+    cap_csv = output_dir / "online_capacity_summary.csv"
 
     output_dir.mkdir(parents=True, exist_ok=True)
     OUT_ROOT.mkdir(parents=True, exist_ok=True)
@@ -2345,13 +2413,17 @@ def main() -> int:
         source_fp = source_fingerprint(source)
         predictor_cache_dir = resolve_predictor_cache(output_dir)
         all_cfgs = build_all_configs(capacity_requests=args.capacity_requests)
-        all_run_fps = {c.name: run_fingerprint(c, source) for c in all_cfgs}
-        config_fps = {c.name: config_fingerprint(c) for c in selected}
-        run_fps = {c.name: all_run_fps[c.name] for c in selected}
-
         history_rows = load_existing_rows(RESULTS_CSV)
         rows_by_name: dict[str, dict[str, Any]] = latest_by_name(history_rows)
-        cfg_by_name = {c.name: c for c in all_cfgs}
+        cfg_by_name = resolve_validation_configs(
+            all_cfgs,
+            selected,
+            rows_by_name,
+            capacity_requests_explicit=capacity_requests_explicit,
+        )
+        all_run_fps = {name: run_fingerprint(exp, source) for name, exp in cfg_by_name.items()}
+        config_fps = {c.name: config_fingerprint(c) for c in selected}
+        run_fps = {c.name: all_run_fps[c.name] for c in selected}
 
         # Reuse a completed row only when its workload/config parameters match
         # the requested Experiment and its published metrics validate. If only
@@ -2520,7 +2592,9 @@ def main() -> int:
         # preparation, compare.py must not see the old full ten-case CSV.
         to_run_names = {c.name for c in to_run}
         try:
-            save_csv(current_rows_now(to_run_names), current_csv)
+            prep_rows = current_rows_now(to_run_names)
+            save_csv(prep_rows, current_csv)
+            publish_capacity_summary(prep_rows, cap_csv)
             for exp in to_run:
                 pending_path(exp).write_text(
                     json.dumps(
@@ -2538,7 +2612,9 @@ def main() -> int:
             )
             CANCEL_EVENT.set()
             try:
-                save_csv(current_rows_now(to_run_names), current_csv)
+                prep_rows = current_rows_now(to_run_names)
+                save_csv(prep_rows, current_csv)
+                publish_capacity_summary(prep_rows, cap_csv)
             except OSError:
                 pass
             for exp in to_run:
@@ -2644,11 +2720,7 @@ def main() -> int:
         pending_set = set(pending_names)
         current_rows = current_rows_now()
         save_csv(current_rows, current_csv)
-        cap_rows = [r for r in current_rows if r.get("stage") == "online_capacity"]
-        cap_summary = aggregate_multiseed_capacity(cap_rows) if cap_rows else []
-        cap_csv = output_dir / "online_capacity_summary.csv"
-        if cap_summary:
-            export_online_capacity_csv(cap_summary, cap_csv)
+        cap_summary = publish_capacity_summary(current_rows, cap_csv)
 
         num_cancelled = max(0, len(to_run) - len(ok_names) - len(failures))
         manifest["valid_current_names"] = sorted(current_by_name)
@@ -2675,8 +2747,8 @@ def main() -> int:
         run_manifest_path.write_text(manifest_text, encoding="utf-8")
 
         summary_path = output_dir / "summary.md"
-        write_summary(ordered, summary_path, manifest, failures, capacity_summary=cap_summary or None)
-        write_summary(ordered, run_summary_path, manifest, failures, capacity_summary=cap_summary or None)
+        write_summary(ordered, summary_path, manifest, failures, capacity_summary=cap_summary)
+        write_summary(ordered, run_summary_path, manifest, failures, capacity_summary=cap_summary)
 
         print()
         print(

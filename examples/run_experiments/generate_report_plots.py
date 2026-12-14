@@ -177,11 +177,29 @@ def _plot_capacity(cap_summary: list[dict[str, Any]], out_dir: Path, fmt: str) -
     return _save(fig, out_dir, "04_online_capacity_multiseed", fmt)
 
 
+def _load_csv_rows(path: Path) -> list[dict[str, Any]]:
+    with path.open(encoding="utf-8", newline="") as handle:
+        return list(csv.DictReader(handle))
+
+
+def _dedupe_latest_by_name(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep only the latest attempt per experiment name from append-only CSVs."""
+    latest: dict[str, dict[str, Any]] = {}
+    unnamed: list[dict[str, Any]] = []
+    for row in rows:
+        name = str(row.get("name") or "").strip()
+        if name:
+            latest[name] = row
+        else:
+            unnamed.append(row)
+    return list(latest.values()) + unnamed
+
+
 def generate_plots(*, results_csv: Path | None = None, capacity_csv: Path | None = None, output_dir: Path, fmt: str = "png") -> list[Path]:
     """Generate all applicable charts from sweep CSVs and return saved file paths."""
     _require_matplotlib()
-    rows = list(csv.DictReader(results_csv.open(encoding="utf-8", newline=""))) if results_csv else []
-    cap_summary = list(csv.DictReader(capacity_csv.open(encoding="utf-8", newline=""))) if capacity_csv else []
+    rows = _dedupe_latest_by_name(_load_csv_rows(results_csv)) if results_csv else []
+    cap_summary = _load_csv_rows(capacity_csv) if capacity_csv else []
     if not cap_summary and rows:
         cap_rows = [r for r in rows if r.get("stage") == "online_capacity"]
         if cap_rows:
@@ -206,7 +224,9 @@ def main(argv: list[str] | None = None) -> int:
             p.error(f"--run-dir does not exist: {rd}")
         if res_csv is None:
             res_csv = next((rd / n for n in ("current_results.csv", "sweep_results.csv") if (rd / n).is_file()), None)
-        if cap_csv is None and (rd / "online_capacity_summary.csv").is_file():
+        # Recompute capacity summary from res_csv when present so a stale
+        # online_capacity_summary.csv cannot override current_results.csv.
+        if cap_csv is None and res_csv is None and (rd / "online_capacity_summary.csv").is_file():
             cap_csv = rd / "online_capacity_summary.csv"
         out_dir = out_dir or (rd / "figures")
     for label, path in (("--results-csv", res_csv), ("--capacity-csv", cap_csv)):
@@ -214,7 +234,8 @@ def main(argv: list[str] | None = None) -> int:
             p.error(f"{label} does not exist: {path}")
     if res_csv is None and cap_csv is None:
         p.error("No results CSV found; provide an existing --run-dir, --results-csv, or --capacity-csv.")
-    saved = generate_plots(results_csv=res_csv, capacity_csv=cap_csv, output_dir=out_dir or ((res_csv or cap_csv).resolve().parent / "figures"), fmt=args.format)
+    out_dir = out_dir or ((res_csv or cap_csv).resolve().parent / "figures")
+    saved = generate_plots(results_csv=res_csv, capacity_csv=cap_csv, output_dir=out_dir, fmt=args.format)
     print(f"Generated {len(saved)} figure file(s) in {out_dir}")
     return 0
 

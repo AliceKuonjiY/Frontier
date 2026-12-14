@@ -282,3 +282,277 @@ def test_headless_plot_generation(tmp_path: Path) -> None:
     with pytest.raises(SystemExit) as exc:
         generate_report_plots.main(["--run-dir", str(tmp_path / "nonexistent_dir")])
     assert exc.value.code != 0
+
+
+def test_explicit_window_out_of_arrival_range_and_group_guards() -> None:
+    # Arrivals span [100.0, 896.0], completions extend into drain up to 2096.0.
+    reqs = [
+        {"Request Id": i, "arrived_at_ms": 100.0 + i * 4.0, "completed_at_ms": 150.0 + i * 10.0,
+         "ttft": 10.0, "tpot": 5.0, "request_e2e_time": 50.0 + i * 6.0, "request_num_decode_tokens": 64}
+        for i in range(200)
+    ]
+    # window_end_ms > a_max (896.0) would contaminate rate/slope with drain phase => invalid.
+    past_end = capacity_analysis.analyze_steady_state_requests(
+        reqs, offered_qps=250.0,
+        window_config=capacity_analysis.SteadyStateWindowConfig(window_start_ms=200.0, window_end_ms=1500.0),
+    )
+    assert past_end["steady_window_valid"] is False
+    assert past_end["steady_window_status"] == "out_of_arrival_range"
+    assert past_end["is_stationary"] is False
+    assert math.isnan(past_end["window_completion_ratio"]) and math.isnan(past_end["window_backlog_slope_req_per_s"])
+
+    # window_start_ms < a_min (100.0) => invalid.
+    before_start = capacity_analysis.analyze_steady_state_requests(
+        reqs, offered_qps=250.0,
+        window_config=capacity_analysis.SteadyStateWindowConfig(window_start_ms=50.0, window_end_ms=500.0),
+    )
+    assert before_start["steady_window_valid"] is False and before_start["steady_window_status"] == "out_of_arrival_range"
+
+    # Valid window strictly inside [a_min, a_max].
+    valid = capacity_analysis.analyze_steady_state_requests(
+        reqs, offered_qps=250.0,
+        window_config=capacity_analysis.SteadyStateWindowConfig(window_start_ms=200.0, window_end_ms=700.0),
+    )
+    assert valid["steady_window_valid"] is True and valid["steady_window_status"] == "ok"
+
+    # Invalid-window seed must be excluded from multi-seed summary and significance tests.
+    fp = capacity_analysis.SteadyStateWindowConfig(window_start_ms=200.0, window_end_ms=700.0).fingerprint()
+    rows: list[dict[str, object]] = []
+    for s in (1, 2, 3, 4, 5):
+        rows.append({
+            "name": f"cap_p4d4_tp2_qps250_seed{s}", "stage": "online_capacity", "sys_arch": "pd-af-disaggregation",
+            "capacity_group": "p4d4_tp2", "h200_total_cards": 8, "hpp2_total_cards": 8, "num_req": 200, "qps": 250.0, "seed": s,
+            "steady_window_fingerprint": fp, "steady_window_valid": s != 5,
+            "steady_window_status": "ok" if s != 5 else "out_of_arrival_range",
+            "window_start_ms": 200.0 if s != 5 else float("nan"), "window_end_ms": 700.0 if s != 5 else float("nan"),
+            "window_request_count": 125 if s != 5 else 0, "window_e2e_mean_ms": 500.0 + s * 10.0 if s != 5 else float("nan"),
+            "drain_duration_ms": 9999.0 if s == 5 else 500.0, "is_stationary": False,
+        })
+        rows.append({
+            "name": f"cap_h200_coloc_4x_tp2_qps250_seed{s}", "stage": "online_capacity", "sys_arch": "co-location",
+            "capacity_group": "h200_coloc_4x_tp2", "h200_total_cards": 8, "hpp2_total_cards": 0, "num_req": 200, "qps": 250.0, "seed": s,
+            "steady_window_fingerprint": fp, "steady_window_valid": True, "steady_window_status": "ok",
+            "window_start_ms": 200.0, "window_end_ms": 700.0, "window_request_count": 125,
+            "window_e2e_mean_ms": 900.0 + s * 10.0, "drain_duration_ms": 800.0, "is_stationary": False,
+        })
+    agg = {r["capacity_group"]: r for r in capacity_analysis.aggregate_multiseed_capacity(rows)}
+    assert agg["p4d4_tp2"]["n_seeds"] == 4 and agg["p4d4_tp2"]["seeds"] == "1,2,3,4"
+    assert agg["p4d4_tp2"]["excluded_invalid_window_seeds"] == 1
+    assert agg["p4d4_tp2"]["drain_duration_ms_mean"] == pytest.approx(500.0)
+    cmp_drain = capacity_analysis.compare_capacity_groups(rows, "p4d4_tp2", "h200_coloc_4x_tp2", metric="drain_duration_ms")
+    assert cmp_drain is not None and cmp_drain["n_samples"] == 4 and cmp_drain["baseline_mean"] == pytest.approx(500.0)
+
+    # All seeds invalid => group excluded (no bogus all_stationary=True).
+    all_bad = [dict(r, steady_window_valid=False, steady_window_status="out_of_arrival_range") for r in rows[:5]]
+    assert capacity_analysis.aggregate_multiseed_capacity(all_bad) == []
+
+    # Reject duplicate seeds, missing seeds, and mismatched steady_window_fingerprint.
+    with pytest.raises(ValueError, match="Duplicate seed"):
+        capacity_analysis.aggregate_multiseed_capacity([rows[0], dict(rows[0])])
+    with pytest.raises(ValueError, match="seed"):
+        capacity_analysis.aggregate_multiseed_capacity([dict(rows[0], seed="")])
+    with pytest.raises(ValueError, match="steady_window_fingerprint"):
+        capacity_analysis.aggregate_multiseed_capacity([rows[0], dict(rows[2], steady_window_fingerprint='{"other":1}')])
+
+
+def test_cross_stage_resume_preserves_custom_capacity_requests_and_cleans_stale_summary(tmp_path: Path) -> None:
+    cfgs_200 = runner.build_all_configs(capacity_requests=200)
+    cap_200 = [c for c in cfgs_200 if c.stage == "online_capacity"]
+    rows_by_name = {
+        c.name: {
+            "name": c.name, "stage": c.stage, "capacity_group": c.capacity_group, "sys_arch": c.sys_arch,
+            "h200_total_cards": c.h200_total_cards, "hpp2_total_cards": c.hpp2_total_cards,
+            "num_req": str(c.num_req), "completed_requests": str(c.num_req), "qps": str(c.qps), "seed": str(c.seed),
+            "config_fingerprint": runner.config_fingerprint(c),
+            "window_start_ms": "100.0", "window_end_ms": "600.0", "window_e2e_mean_ms": "500.0",
+            "steady_window_valid": "True", "steady_window_status": "ok", "is_stationary": "False",
+        }
+        for c in cap_200
+    }
+
+    # Appending another stage without --capacity-requests must preserve all 200-req capacity rows.
+    all_default = runner.build_all_configs(capacity_requests=2000)
+    selected_other = [c for c in all_default if c.stage == "comm_m2n"]
+    resolved = runner.resolve_validation_configs(all_default, selected_other, rows_by_name, capacity_requests_explicit=False)
+    for c in cap_200:
+        exp_v = resolved[c.name]
+        assert exp_v.num_req == 200
+        assert runner.row_matches_experiment(rows_by_name[c.name], exp_v, expected_config_fp=runner.config_fingerprint(exp_v))
+
+    # Selecting one capacity seed at default 2000 invalidates its entire group (preventing mixed num_req),
+    # while preserving unselected groups at 200.
+    selected_one_cap = [next(c for c in all_default if c.name == "cap_p4d4_tp2_qps250_seed1")]
+    resolved_partial = runner.resolve_validation_configs(all_default, selected_one_cap, rows_by_name, capacity_requests_explicit=False)
+    for c in cap_200:
+        expected_n = 2000 if c.capacity_group == "p4d4_tp2" else 200
+        assert resolved_partial[c.name].num_req == expected_n
+
+    # Explicitly passing --capacity-requests overrides unselected groups too.
+    all_64 = runner.build_all_configs(capacity_requests=64)
+    resolved_explicit = runner.resolve_validation_configs(all_64, selected_other, rows_by_name, capacity_requests_explicit=True)
+    assert all(resolved_explicit[c.name].num_req == 64 for c in cap_200)
+
+    # Corrupted mixed num_req in an unselected group is not preserved.
+    corrupt_rows = dict(rows_by_name)
+    corrupt_rows["cap_p4d4_tp2_qps250_seed1"] = dict(corrupt_rows["cap_p4d4_tp2_qps250_seed1"], num_req="64")
+    resolved_corrupt = runner.resolve_validation_configs(all_default, selected_other, corrupt_rows, capacity_requests_explicit=False)
+    assert resolved_corrupt["cap_p4d4_tp2_qps250_seed1"].num_req == 2000
+    assert resolved_corrupt["cap_p4d4_tp2_qps250_seed2"].num_req == 2000
+    assert resolved_corrupt["cap_p4d4_tp1_qps250_seed1"].num_req == 200
+
+    # Stale online_capacity_summary.csv must be removed when current capacity rows become empty.
+    cap_csv = tmp_path / "online_capacity_summary.csv"
+    summary = runner.publish_capacity_summary(list(rows_by_name.values()), cap_csv)
+    assert len(summary) == 4 and cap_csv.is_file()
+    empty_summary = runner.publish_capacity_summary([], cap_csv)
+    assert empty_summary == [] and not cap_csv.exists()
+
+
+def test_plot_deduplication_stale_summary_guard_and_default_outdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import generate_report_plots
+
+    # Append-only sweep_results.csv with repeated --force attempts and updated num_req (32 -> 64).
+    sweep_rows = [
+        {"name": "cap_p4d4_tp2_qps250_seed1", "stage": "online_capacity", "capacity_group": "p4d4_tp2",
+         "sys_arch": "pd-af-disaggregation", "h200_total_cards": 8, "hpp2_total_cards": 8,
+         "num_req": 32, "qps": 250.0, "seed": 1, "window_start_ms": 10.0, "window_end_ms": 80.0,
+         "window_e2e_mean_ms": 999.0, "steady_window_valid": True, "is_stationary": False},
+        {"name": "cap_p4d4_tp2_qps250_seed1", "stage": "online_capacity", "capacity_group": "p4d4_tp2",
+         "sys_arch": "pd-af-disaggregation", "h200_total_cards": 8, "hpp2_total_cards": 8,
+         "num_req": 64, "qps": 250.0, "seed": 1, "window_start_ms": 20.0, "window_end_ms": 160.0,
+         "window_e2e_mean_ms": 510.0, "steady_window_valid": True, "is_stationary": False},
+        {"name": "cap_p4d4_tp2_qps250_seed2", "stage": "online_capacity", "capacity_group": "p4d4_tp2",
+         "sys_arch": "pd-af-disaggregation", "h200_total_cards": 8, "hpp2_total_cards": 8,
+         "num_req": 64, "qps": 250.0, "seed": 2, "window_start_ms": 20.0, "window_end_ms": 160.0,
+         "window_e2e_mean_ms": 530.0, "steady_window_valid": True, "is_stationary": False},
+        {"name": "p4d4_tp2", "stage": "parallelism", "e2e_mean_ms": 900.0},
+        {"name": "p4d4_tp2", "stage": "parallelism", "e2e_mean_ms": 540.0},
+    ]
+    deduped = generate_report_plots._dedupe_latest_by_name(sweep_rows)
+    assert len(deduped) == 3
+    assert {r["name"]: r["e2e_mean_ms"] for r in deduped if r["stage"] == "parallelism"} == {"p4d4_tp2": 540.0}
+    cap_agg = capacity_analysis.aggregate_multiseed_capacity([r for r in deduped if r["stage"] == "online_capacity"])
+    assert len(cap_agg) == 1 and cap_agg[0]["n_seeds"] == 2 and cap_agg[0]["requests_per_seed"] == 64
+    assert cap_agg[0]["window_e2e_mean_ms_mean"] == pytest.approx(520.0)
+
+    # --run-dir with current_results.csv (no capacity rows) must NOT load a stale online_capacity_summary.csv;
+    # --results-csv without --output-dir must resolve out_dir before printing.
+    rows, cap_summary = _sample_report_rows()
+    run_dir = tmp_path / "run_stale"
+    run_dir.mkdir()
+    res_csv = run_dir / "current_results.csv"
+    stale_cap_csv = run_dir / "online_capacity_summary.csv"
+    runner.save_csv(rows, res_csv)
+    capacity_analysis.export_online_capacity_csv(cap_summary, stale_cap_csv)
+
+    calls: list[dict[str, object]] = []
+    monkeypatch.setattr(generate_report_plots, "_require_matplotlib", lambda: None)
+
+    def _fake_generate_plots(*, results_csv, capacity_csv, output_dir, fmt):
+        calls.append({"results_csv": results_csv, "capacity_csv": capacity_csv, "output_dir": output_dir, "fmt": fmt})
+        return []
+
+    monkeypatch.setattr(generate_report_plots, "generate_plots", _fake_generate_plots)
+    assert generate_report_plots.main(["--run-dir", str(run_dir)]) == 0
+    assert calls[-1]["results_csv"] == res_csv.resolve()
+    assert calls[-1]["capacity_csv"] is None
+    assert calls[-1]["output_dir"] == (run_dir / "figures").resolve()
+
+    # Without --run-dir or --output-dir, out_dir is resolved before printing (never "in None").
+    import io
+    buf = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", buf)
+    assert generate_report_plots.main(["--results-csv", str(res_csv)]) == 0
+    out_text = buf.getvalue()
+    assert "in None" not in out_text and str((res_csv.resolve().parent / "figures")) in out_text
+
+    # --run-dir containing only online_capacity_summary.csv still loads it.
+    cap_only_dir = tmp_path / "cap_only"
+    cap_only_dir.mkdir()
+    only_cap_csv = cap_only_dir / "online_capacity_summary.csv"
+    capacity_analysis.export_online_capacity_csv(cap_summary, only_cap_csv)
+    assert generate_report_plots.main(["--run-dir", str(cap_only_dir)]) == 0
+    assert calls[-1]["results_csv"] is None and calls[-1]["capacity_csv"] == only_cap_csv.resolve()
+
+
+def test_main_cross_stage_resume_and_stale_capacity_summary_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for attr in ("OUT_ROOT", "METRICS_ROOT", "ATTEMPTS_ROOT", "RESULTS_CSV"):
+        monkeypatch.setattr(runner, attr, getattr(runner, attr))
+    run_dir = tmp_path / "run_e2e"
+    fake_source = {"git_head": "abc123", "source_diff_hash": "0" * 16}
+    monkeypatch.setattr(runner, "preflight", lambda *a, **kw: None)
+    monkeypatch.setattr(runner, "git_info", lambda **kw: {"head": "abc123", "short_head": "abc123", "branch": "qwen3-4b-pd-af-simulator", "dirty": False})
+    monkeypatch.setattr(runner, "current_source", lambda *a, **kw: fake_source)
+    monkeypatch.setattr(runner, "resolve_predictor_cache", lambda out, create=True: out / "cache")
+
+    fail_all = False
+
+    def _fake_run_one(exp, timeout_s, source, run_fp, output_dir, training_threads=1, cache_dir=None, window_config=None):
+        if fail_all:
+            return exp.name, None, "simulated failure", 0.1
+        attempt_dir = output_dir / "attempts" / f"{exp.name}_{exp.num_req}" / "metrics"
+        published_dir = runner.METRICS_ROOT / exp.name
+        req_rows = [
+            {
+                "Request Id": i, "arrived_at_ms": i * 4.0, "completed_at_ms": i * 4.0 + 40.0,
+                "prefill_e2e_time": 10.0, "ttft": 10.0, "ttft_kv_transfer": 0.2,
+                "tpot": 2.0, "tpot_transfer": 0.1, "request_e2e_time": 40.0,
+                "cluster_decode_attn_e2e_time": 20.0, "cluster_decode_ffn_e2e_time": 10.0,
+                "request_num_decode_tokens": 64,
+            }
+            for i in range(exp.num_req)
+        ]
+        _write_run(attempt_dir / exp.name, num_req=exp.num_req, sys_arch=exp.sys_arch, ttft=10.0, req_rows=req_rows)
+        row = runner.extract_metrics(exp, metrics_root=attempt_dir, window_config=window_config)
+        assert row is not None
+        row.update({
+            "metrics_dir": str(attempt_dir / exp.name),
+            "published_dir": str(published_dir),
+            "config_fingerprint": runner.config_fingerprint(exp),
+            "run_fingerprint": run_fp,
+        })
+        return exp.name, row, None, 0.1
+
+    monkeypatch.setattr(runner, "run_one", _fake_run_one)
+
+    # 1) Run 2 seeds of online_capacity at custom --capacity-requests 64.
+    monkeypatch.setattr(
+        sys, "argv",
+        ["run_pdaf_experiments.py", "--name", "cap_p4d4_tp2_qps250_seed1", "--name", "cap_p4d4_tp2_qps250_seed2",
+         "--capacity-requests", "64", "--output-dir", str(run_dir), "--workers", "1"],
+    )
+    assert runner.main() == 0
+    cap_csv = run_dir / "online_capacity_summary.csv"
+    assert cap_csv.is_file()
+    with cap_csv.open(encoding="utf-8", newline="") as f:
+        cap_rows = list(csv.DictReader(f))
+    assert len(cap_rows) == 1 and int(cap_rows[0]["requests_per_seed"]) == 64 and int(cap_rows[0]["n_seeds"]) == 2
+
+    # 2) Append another stage without passing --capacity-requests: custom 64-req capacity rows must remain intact!
+    monkeypatch.setattr(
+        sys, "argv",
+        ["run_pdaf_experiments.py", "--name", "m2n_hostbounce_144_lat0us", "--output-dir", str(run_dir), "--workers", "1"],
+    )
+    assert runner.main() == 0
+    with (run_dir / "current_results.csv").open(encoding="utf-8", newline="") as f:
+        cur_names = {r["name"] for r in csv.DictReader(f)}
+    assert {"cap_p4d4_tp2_qps250_seed1", "cap_p4d4_tp2_qps250_seed2", "m2n_hostbounce_144_lat0us"} <= cur_names
+    assert cap_csv.is_file()
+    assert (run_dir / "outputs" / "qwen3_4b" / "offline_batch" / "cap_p4d4_tp2_qps250_seed1" / "system_metrics.json").is_file()
+
+    # 3) Switch --capacity-requests 64 -> 128 and fail before any seed succeeds: stale online_capacity_summary.csv must be removed!
+    fail_all = True
+    monkeypatch.setattr(
+        sys, "argv",
+        ["run_pdaf_experiments.py", "--name", "cap_p4d4_tp2_qps250_seed1", "--name", "cap_p4d4_tp2_qps250_seed2",
+         "--capacity-requests", "128", "--output-dir", str(run_dir), "--workers", "1"],
+    )
+    assert runner.main() == 1
+    assert not cap_csv.exists()
+    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["online_capacity_summary_csv"] is None
+    with (run_dir / "current_results.csv").open(encoding="utf-8", newline="") as f:
+        cur_names_after = {r["name"] for r in csv.DictReader(f)}
+    assert cur_names_after == {"m2n_hostbounce_144_lat0us"}
