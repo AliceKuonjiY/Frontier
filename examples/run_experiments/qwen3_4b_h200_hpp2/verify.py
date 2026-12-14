@@ -13,7 +13,7 @@ ROUND_TABLES = {
     "pd": ("pd_rounds.csv", "route_pd_rounds.csv", ("run_id",)),
     "pair": ("pair_rounds.csv", "matched_rounds.csv", ("run_id",)),
     "ffn": ("ffn.csv", "h200_measured_vs_hpp2_predicted.csv", ("global_tokens",)),
-    "sweep": ("sweep.csv", "link_sweep.csv", ("run_id", "link_GB_per_s")),
+    "sweep": ("pcie_rounds.csv", "pcie_rounds.csv", ("run_id", "arm", "hpp2_pcie_GB_s")),
 }
 GROUP_TABLES = {
     "pd": ("pd_grouped.csv", "pd_strict_grouped.csv"),
@@ -26,9 +26,10 @@ def read_rows(path, key):
     with path.open(encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
         for row in reader:
-            index = tuple(row[field] for field in key)
-            if "link_GB_per_s" in key:
-                index = (row["run_id"], float(row["link_GB_per_s"]))
+            index = tuple(
+                str(float(row[field])) if field == "hpp2_pcie_GB_s" and row[field] else row[field]
+                for field in key
+            )
             if index in rows:
                 raise ValueError(f"{path.name}: duplicate key {index}")
             rows[index] = row
@@ -86,10 +87,16 @@ def partial_groups(experiment, selected, full_groups):
 
 
 def verify(experiment, output, partial=False):
+    if experiment == "sweep" and partial:
+        raise ValueError("The PCIe sweep requires all four rates and the H200 control.")
     ref, result, key = ROUND_TABLES[experiment]
     expected = read_rows(REFERENCE / ref, key)
     actual = read_rows(output / result, key)
     compare(result, expected, actual, partial)
+    if experiment == "sweep":
+        summary = "pcie_sweep.csv"
+        rates = ("run_id", "hpp2_pcie_GB_s")
+        compare(summary, read_rows(REFERENCE / summary, rates), read_rows(output / summary, rates))
     if experiment in GROUP_TABLES:
         ref, result = GROUP_TABLES[experiment]
         groups = read_rows(REFERENCE / ref, ("batch_requests",))

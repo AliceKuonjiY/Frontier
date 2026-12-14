@@ -470,11 +470,12 @@ python -m frontier.profiling.kernel_gap.main --device h800 --output_dir data/pro
   `num_tensor_parallel_workers` and `kernel_gap_us`, plus provenance columns. One file may hold
   rows of several TP sizes.
 
-The simulator reads the rows whose `num_tensor_parallel_workers` equals the replica's attention TP
-size and needs exactly one `eager` and one `cuda_graph` row there
-(`frontier/execution_time_predictor/kernel_gap.py`). It ignores the file in dummy mode. When the
-file exists, a PD-AF run, a model with GDN layers, or a run with speculative decoding fails with
-an error; remove the file to run those cases without the kernel gap.
+The simulator reads the rows whose `num_tensor_parallel_workers` equals the cluster's TP size
+(`moe_tensor_parallel_size` for `DECODE_FFN`, `attn_tensor_parallel_size` for other roles) and
+needs exactly one `eager` and one `cuda_graph` row there
+(`frontier/execution_time_predictor/kernel_gap.py`), or accepts an explicit `kernel_gap_us` override.
+It ignores the gap in dummy mode. When active, a model with GDN layers or a run with speculative
+decoding fails with an error; remove the file or unset `kernel_gap_us` to run those cases without it.
 
 ## PP Receiver-Head Overhead Materialization
 
@@ -777,8 +778,9 @@ Earlier releases guarded out the disaggregated runtime modes. This release runs
 
 - PD-AF prices its `DECODE_ATTN` decode steps and its `DECODE_FFN` steps from the kernel-only
   tables (`*_kernel_only.csv`), so profile those roles with `--profile_method record_function`.
-- Under PD-AF, a `kernel_gap.csv` file or a CPU-overhead table with `forward_launch` columns stops
-  the run with an error (see [Kernel Gap Profiling](#kernel-gap-profiling)).
+- Under PD-AF, `kernel_gap.csv` or per-cluster `kernel_gap_us` overrides price kernel-only steps on
+  `DECODE_ATTN` and `DECODE_FFN` (each resolving its own device/TP); a CPU-overhead table with
+  `forward_launch` columns still stops the run with an error (see [Kernel Gap Profiling](#kernel-gap-profiling)).
 - `frontier/profiling/example/test_pd_af_profiling.sh` is a legacy per-role profiling script; see
   `frontier/profiling/example/README.md`.
 

@@ -359,6 +359,17 @@ class StageExecutionTime:
         return self.model_time_ms * 1e-3
 
     @property
+    def has_kernel_gap(self) -> bool:
+        return any(layer.has_kernel_gap for layer in self._layer_execution_times)
+
+    @property
+    def kernel_gap_time(self) -> float:
+        """Device idle time before this stage's kernels, in milliseconds."""
+        return self._sum_values(
+            layer.kernel_gap_time for layer in self._layer_execution_times
+        )
+
+    @property
     def total_time(self) -> float:
         return self.model_time + self._owner_cpu_overhead_ms() * 1e-3
 

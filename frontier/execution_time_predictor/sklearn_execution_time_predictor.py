@@ -62,6 +62,7 @@ from frontier.config import (
     global_vars,
     get_quantization_manager,
 )
+from frontier.config.execution_time_predictor_config import normalize_sol_timing_bound
 from frontier.entities import Batch, EPBatchGroup, Request
 from frontier.entities.time_components import (
     AttentionTime,
@@ -88,6 +89,7 @@ from frontier.execution_time_predictor.kernel_gap import (
     KernelCountTraining,
     KernelGapPricing,
     load_kernel_gap_ms,
+    resolve_pdaf_cuda_graph_capture_state,
 )
 from frontier.execution_time_predictor.attention_tp_policy import (
     resolve_effective_attention_tp_size,
@@ -153,6 +155,15 @@ from frontier.spec_decode.mtp_runtime import load_mtp_structural_model_config
 from frontier.execution_time_predictor.profiling_metadata import (
     validate_model_architecture_profile,
 )
+from frontier.execution_time_predictor.timing_source import (
+    TIMING_SOURCE_MISSING,
+    extract_present_compute_ops,
+    extract_present_median_ops,
+    filter_compute_ops_for_cluster_role,
+    infer_timing_sources_by_op,
+    prepare_compute_metadata_registration,
+    resolve_compute_target_column,
+)
 from frontier.entities import ExecutionTime, StageExecutionTime
 from frontier.types import ClusterType, MeasurementType
 
@@ -167,6 +178,7 @@ class ProfilingMetadata:
     profiling_precision_by_op: Mapping[str, PrecisionType] = field(
         default_factory=dict
     )
+    timing_source_by_op: Mapping[str, str] = field(default_factory=dict)
 
 
 def _build_exact_feature_lookup(
@@ -485,7 +497,12 @@ class SklearnExecutionTimePredictor(KernelCountTraining, KernelGapPricing, BaseE
         self._initialize_pp_receiver_head_lookup()
         self._initialize_pp_producer_send_path_lookup()
         self._initialize_pp_prefill_consumer_active_lookup()
-        get_quantization_manager().configure_from_model_config(self._model_config)
+        if model_manager is not None:
+            get_quantization_manager().ensure_configured_from_model_config(
+                self._model_config
+            )
+        else:
+            get_quantization_manager().configure_from_model_config(self._model_config)
         self._log_quantization_details()
 
         self._attention_prefill_batching_overhead_fraction = (
@@ -593,11 +610,18 @@ class SklearnExecutionTimePredictor(KernelCountTraining, KernelGapPricing, BaseE
                 self._moe_input_file_kernel_only,
                 self._cpu_overhead_input_file_eager,
             )
+        override_gap_us = getattr(self._config, "kernel_gap_us", None)
+        self._kernel_gap_source_desc = (
+            f"kernel_gap_us={override_gap_us}"
+            if override_gap_us is not None
+            else self._kernel_gap_input_file
+        )
         self._kernel_gap_ms = load_kernel_gap_ms(
             self._config,
             self._kernel_gap_input_file,
             self._replica_config,
             sys_arch=global_vars.get_sys_arch(),
+            cluster_type=cluster_type,
         )
         if self._kernel_gap_ms is not None:
             logger.info(
@@ -606,7 +630,7 @@ class SklearnExecutionTimePredictor(KernelCountTraining, KernelGapPricing, BaseE
                 cluster_type,
                 self._kernel_gap_ms["eager"] * 1e3,
                 self._kernel_gap_ms["cuda_graph"] * 1e3,
-                self._kernel_gap_input_file,
+                self._kernel_gap_source_desc,
             )
         self._active_measurement_type = self._get_default_measurement_type_for_cluster()
 
@@ -656,9 +680,9 @@ class SklearnExecutionTimePredictor(KernelCountTraining, KernelGapPricing, BaseE
             logger.info(
                 "Skipped ML model training and prediction cache generation in dummy mode"
             )
-
-        if not self._enable_dummy_mode and model_manager is not None:
-            self._register_profiling_metadata_from_files()
+            get_quantization_manager().register_dummy_mode_timing_sources(
+                cluster_type=self._cluster_type
+            )
 
         from collections import defaultdict
 
@@ -667,6 +691,9 @@ class SklearnExecutionTimePredictor(KernelCountTraining, KernelGapPricing, BaseE
         )
         self._activate_measurement_type(self._get_default_measurement_type_for_cluster())
         self._step_measurement_type = self._active_measurement_type
+
+        if not self._enable_dummy_mode and model_manager is not None:
+            self._register_profiling_metadata_from_files()
 
 
     @staticmethod
@@ -1073,61 +1100,14 @@ class SklearnExecutionTimePredictor(KernelCountTraining, KernelGapPricing, BaseE
                 }
             ]
 
-        afd_metadata = getattr(batch, "afd_stage_metadata", None)
-        if afd_metadata is None or cluster_type not in (
-            ClusterType.DECODE_ATTN,
-            ClusterType.DECODE_FFN,
-        ):
+        pdaf_state = resolve_pdaf_cuda_graph_capture_state(batch, cluster_type)
+        if pdaf_state is None:
             return []
-
-        represents_all_stages = bool(
-            getattr(batch, "afd_stage_represents_all_stages", False)
-        )
-        stage_index = getattr(batch, "afd_stage_idx", None)
-        if cluster_type == ClusterType.DECODE_ATTN:
-            graph_enabled = bool(afd_metadata.attention_use_cuda_graph)
-            configured_sizes = afd_metadata.attention_cudagraph_capture_sizes
-            if represents_all_stages:
-                original_tokens = list(
-                    afd_metadata.original_stage_token_lens or []
-                )
-                padded_tokens = list(afd_metadata.padded_stage_token_lens or [])
-            elif stage_index is not None:
-                original_tokens = [
-                    int(afd_metadata.original_stage_token_lens[stage_index])
-                ]
-                padded_tokens = [
-                    int(afd_metadata.padded_stage_token_lens[stage_index])
-                ]
-            else:
-                original_tokens = [int(afd_metadata.original_total_tokens)]
-                padded_tokens = [int(afd_metadata.padded_total_tokens)]
-        else:
-            graph_enabled = bool(afd_metadata.ffn_use_cuda_graph)
-            configured_sizes = afd_metadata.ffn_cudagraph_capture_sizes
-            if represents_all_stages:
-                original_tokens = [int(afd_metadata.padded_total_tokens)]
-                padded_tokens = [int(afd_metadata.ffn_compute_total_tokens)]
-            elif stage_index is not None:
-                original_tokens = [
-                    int(afd_metadata.padded_stage_token_lens[stage_index])
-                ]
-                padded_tokens = [
-                    int(afd_metadata.ffn_compute_stage_token_lens[stage_index])
-                ]
-            else:
-                original_tokens = [int(afd_metadata.padded_total_tokens)]
-                padded_tokens = [int(afd_metadata.ffn_compute_total_tokens)]
-
+        graph_enabled, capture_hit, original_tokens, padded_tokens = pdaf_state
         if not graph_enabled:
             return []
         measurement_family = SklearnExecutionTimePredictor._measurement_family_name(
             measurement_type
-        )
-        capture_hit = SklearnExecutionTimePredictor._cuda_graph_capture_hit(
-            original_tokens,
-            padded_tokens,
-            configured_sizes,
         )
         return [
             {
@@ -1242,9 +1222,18 @@ class SklearnExecutionTimePredictor(KernelCountTraining, KernelGapPricing, BaseE
 
         metadata = self._get_profiling_metadata(df, file_path)
         self._validate_active_measurement_type(metadata, file_path)
-        self._register_profiling_metadata_for_ops(
-            self._get_compute_model_names(), metadata, file_path
+        ops_to_register, metadata = prepare_compute_metadata_registration(
+            df,
+            file_path,
+            self._get_compute_model_names(),
+            metadata,
+            cluster_type=getattr(self, "_cluster_type", None),
+            sys_arch=global_vars.get_sys_arch(),
+            sol_timing_bound=normalize_sol_timing_bound(
+                getattr(getattr(self, "_config", None), "sol_timing_bound", "default")
+            ),
         )
+        self._register_profiling_metadata_for_ops(ops_to_register, metadata, file_path)
 
         logger.debug(f"Length of complete compute df: {len(df)} {file_path}")
         logger.debug(f"self._num_q_heads: {self._model_config.num_q_heads}")
@@ -2467,6 +2456,9 @@ class SklearnExecutionTimePredictor(KernelCountTraining, KernelGapPricing, BaseE
             )
 
         measurement_type = MeasurementType.from_string(measurement_values[0])
+        timing_source_by_op = infer_timing_sources_by_op(
+            df, sorted(extract_present_median_ops(df)), sol_timing_bound="default", file_path=file_path
+        )
 
         return ProfilingMetadata(
             profiling_precision=profiling_precision,
@@ -2475,6 +2467,7 @@ class SklearnExecutionTimePredictor(KernelCountTraining, KernelGapPricing, BaseE
             model_architecture_profile=actual_profile,
             measurement_type=measurement_type,
             profiling_precision_by_op=precision_by_op,
+            timing_source_by_op=timing_source_by_op,
         )
 
     def _validate_active_measurement_type(
@@ -2506,6 +2499,10 @@ class SklearnExecutionTimePredictor(KernelCountTraining, KernelGapPricing, BaseE
             get_moe_gating_base_model_name(op_name): precision
             for op_name, precision in metadata.profiling_precision_by_op.items()
         }
+        timing_source_by_op = {
+            get_moe_gating_base_model_name(op_name): source
+            for op_name, source in getattr(metadata, "timing_source_by_op", {}).items()
+        }
         quant_manager.register_profiling_metadata(
             operation_names=normalized_operation_names,
             profiling_precision=metadata.profiling_precision,
@@ -2513,6 +2510,8 @@ class SklearnExecutionTimePredictor(KernelCountTraining, KernelGapPricing, BaseE
             profiling_quant_signature=metadata.quant_signature,
             expected_quant_signature=expected_quant,
             file_path=file_path,
+            timing_source_by_op=timing_source_by_op,
+            cluster_type=getattr(self, "_cluster_type", None),
         )
 
     def _register_missing_profiling_metadata(
@@ -2527,11 +2526,36 @@ class SklearnExecutionTimePredictor(KernelCountTraining, KernelGapPricing, BaseE
             profiling_quant_signature="missing",
             expected_quant_signature=expected_quant,
             file_path=file_path,
+            timing_source_by_op={op: TIMING_SOURCE_MISSING for op in operation_names},
+            cluster_type=getattr(self, "_cluster_type", None),
         )
 
     def _register_profiling_metadata_from_file(
-        self, file_path: str, operation_names: List[str]
+        self,
+        file_path: str,
+        operation_names: List[str],
+        *,
+        apply_sol_timing_bound: Optional[bool] = None,
+        filter_by_cluster_role: Optional[bool] = None,
     ) -> None:
+        is_compute_file = file_path == getattr(self, "_compute_input_file", None)
+        is_moe_file = bool(file_path) and file_path == getattr(self, "_moe_input_file", None)
+        use_role_filter = is_compute_file if filter_by_cluster_role is None else filter_by_cluster_role
+        use_sol_bound = (
+            (is_compute_file or is_moe_file)
+            if apply_sol_timing_bound is None
+            else apply_sol_timing_bound
+        )
+        if use_role_filter:
+            operation_names = filter_compute_ops_for_cluster_role(
+                operation_names,
+                getattr(self, "_cluster_type", None),
+                sys_arch=global_vars.get_sys_arch(),
+            )
+        if is_moe_file:
+            operation_names = list(
+                dict.fromkeys(get_moe_gating_base_model_name(op) for op in operation_names)
+            )
         if not file_path:
             logger.warning("Profiling file missing: %s", file_path)
             self._register_missing_profiling_metadata(operation_names, file_path)
@@ -2544,25 +2568,29 @@ class SklearnExecutionTimePredictor(KernelCountTraining, KernelGapPricing, BaseE
             return
         metadata = self._get_profiling_metadata(df, file_path)
         self._validate_active_measurement_type(metadata, file_path)
-        present_operations = {
-            column[len("time_stats.") : -len(".median")]
-            for column in df.columns
-            if column.startswith("time_stats.") and column.endswith(".median")
-        }
-        operation_names = [
-            operation_name
-            for operation_name in operation_names
-            if operation_name in present_operations
-        ]
-        if operation_names:
-            self._register_profiling_metadata_for_ops(
-                operation_names, metadata, file_path
+        if use_sol_bound:
+            operation_names, metadata = prepare_compute_metadata_registration(
+                df,
+                file_path,
+                operation_names,
+                metadata,
+                cluster_type=getattr(self, "_cluster_type", None),
+                sys_arch=global_vars.get_sys_arch(),
+                sol_timing_bound=normalize_sol_timing_bound(
+                    getattr(getattr(self, "_config", None), "sol_timing_bound", "default")
+                ),
+                filter_by_cluster_role=use_role_filter,
             )
+        else:
+            present = extract_present_median_ops(df)
+            operation_names = [op for op in operation_names if op in present]
+        if operation_names:
+            self._register_profiling_metadata_for_ops(operation_names, metadata, file_path)
 
     def _register_additional_profiling_metadata_from_files(self) -> None:
         return
 
-    def _register_profiling_metadata_from_files(self) -> None:
+    def _register_active_family_profiling_metadata_from_files(self) -> None:
         self._register_profiling_metadata_from_file(
             self._compute_input_file, self._get_compute_model_names()
         )
@@ -2571,6 +2599,33 @@ class SklearnExecutionTimePredictor(KernelCountTraining, KernelGapPricing, BaseE
                 self._attention_input_file, self._get_attention_model_names()
             )
         self._register_additional_profiling_metadata_from_files()
+
+    def _register_profiling_metadata_from_files(self) -> None:
+        if (
+            not hasattr(self, "_replica_config")
+            or not hasattr(self, "_compute_input_file_eager")
+            or not hasattr(self, "_predictions_eager")
+        ):
+            self._register_active_family_profiling_metadata_from_files()
+            return
+        original_measurement_type = getattr(
+            self, "_active_measurement_type", MeasurementType.CUDA_EVENT
+        )
+        event_measurement_type = self._event_measurement_type_for_replica()
+        enabled_families = [
+            measurement_type
+            for measurement_type in (event_measurement_type, MeasurementType.KERNEL_ONLY)
+            if self._should_enable_measurement_family(measurement_type)
+        ]
+        if not enabled_families:
+            self._register_active_family_profiling_metadata_from_files()
+            return
+        try:
+            for measurement_type in enabled_families:
+                self._activate_measurement_type(measurement_type)
+                self._register_active_family_profiling_metadata_from_files()
+        finally:
+            self._activate_measurement_type(original_measurement_type)
 
     def _get_compute_df_with_derived_features(self, df: pd.DataFrame) -> pd.DataFrame:
         df_with_derived_features = df.copy()
@@ -2905,7 +2960,7 @@ class SklearnExecutionTimePredictor(KernelCountTraining, KernelGapPricing, BaseE
         return model_names
 
     def _get_ffn_tp_key_for_linear_op(self) -> int:
-        if (
+        if self._cluster_type == ClusterType.DECODE_FFN or (
             self._model_config.is_moe
             and self._cluster_type in {
                 ClusterType.PREFILL,
@@ -3364,7 +3419,11 @@ class SklearnExecutionTimePredictor(KernelCountTraining, KernelGapPricing, BaseE
                 )
             return compute_df_cache[cache_key]
 
-        model_names = self._get_compute_model_names()
+        model_names = filter_compute_ops_for_cluster_role(
+            self._get_compute_model_names(),
+            self._cluster_type,
+            sys_arch=global_vars.get_sys_arch(),
+        )
         predictor_attention_extra_ops = self._get_predictor_attention_extra_ops()
         if predictor_attention_extra_ops:
             logger.info(
@@ -3373,41 +3432,66 @@ class SklearnExecutionTimePredictor(KernelCountTraining, KernelGapPricing, BaseE
                 ", share_expert_*" if self._model_config.is_moe else "",
             )
 
+        sol_timing_bound = normalize_sol_timing_bound(
+            getattr(self._config, "sol_timing_bound", "default")
+        )
         for model_name in model_names:
-            target_col = f"time_stats.{model_name}.median"
+            default_target_col = f"time_stats.{model_name}.median"
             tp_key = self._get_linear_op_tp_key(model_name)
             compute_df = _get_compute_df_for_model(model_name, tp_key)
-            if target_col not in compute_df.columns:
-                # For model-arch-required operations, raise error instead of warning.
-                # - Architecture profile attention extras, e.g. attn_inter_norm, attn_wq_proj
-                # - Shared-expert FFN operations when supported
-                if model_name in self._get_predictor_attention_extra_ops():
-                    raise ValueError(
-                        f"Column '{target_col}' not found in compute dataframe. "
-                        f"Architecture profile requires {model_name} profiling data. "
-                        f"Re-run profiling with the selected model_architecture_profile."
+            if sol_timing_bound != "default":
+                present_ops = extract_present_compute_ops(compute_df, sol_timing_bound)
+                is_required_op = (
+                    model_name in self._get_predictor_attention_extra_ops()
+                    or (
+                        model_name in ["share_expert_up_proj", "share_expert_down_proj", "share_expert_act"]
+                        and self._model_config.supports_share_expert()
+                        and self._model_config.is_moe
                     )
-                if (
-                    model_name in ["share_expert_up_proj", "share_expert_down_proj", "share_expert_act"]
-                    and self._model_config.supports_share_expert()
-                    and self._model_config.is_moe
-                ):
-                    raise ValueError(
-                        f"Column '{target_col}' not found in compute dataframe. "
-                        f"Model requires {model_name} profiling data (supports_share_expert=True). "
-                        f"Re-run linear-op profiling with share_expert enabled."
-                    )
-                if model_name in ["mtp_fusion_proj", "lm_head_linear"]:
-                    raise ValueError(
-                        "target-embedded MTP compute profiling columns are missing from "
-                        f"{self._compute_input_file}. Missing column: '{target_col}'. "
-                        "Re-run linear-op profiling with --include_target_embedded_mtp."
-                    )
-                logger.warning(
-                    f"Column '{target_col}' not found in compute dataframe. "
-                    f"Skipping {model_name} model training."
+                    or model_name in ["mtp_fusion_proj", "lm_head_linear"]
                 )
-                continue
+                if model_name not in present_ops and not is_required_op:
+                    logger.warning(
+                        f"Neither '{default_target_col}' nor SOL roofline target for '{model_name}' "
+                        f"found in compute dataframe. Skipping {model_name} model training."
+                    )
+                    continue
+                target_col = resolve_compute_target_column(
+                    compute_df, model_name, sol_timing_bound, file_path=self._compute_input_file
+                )
+            else:
+                target_col = default_target_col
+                if target_col not in compute_df.columns:
+                    # For model-arch-required operations, raise error instead of warning.
+                    # - Architecture profile attention extras, e.g. attn_inter_norm, attn_wq_proj
+                    # - Shared-expert FFN operations when supported
+                    if model_name in self._get_predictor_attention_extra_ops():
+                        raise ValueError(
+                            f"Column '{target_col}' not found in compute dataframe. "
+                            f"Architecture profile requires {model_name} profiling data. "
+                            f"Re-run profiling with the selected model_architecture_profile."
+                        )
+                    if (
+                        model_name in ["share_expert_up_proj", "share_expert_down_proj", "share_expert_act"]
+                        and self._model_config.supports_share_expert()
+                        and self._model_config.is_moe
+                    ):
+                        raise ValueError(
+                            f"Column '{target_col}' not found in compute dataframe. "
+                            f"Model requires {model_name} profiling data (supports_share_expert=True). "
+                            f"Re-run linear-op profiling with share_expert enabled."
+                        )
+                    if model_name in ["mtp_fusion_proj", "lm_head_linear"]:
+                        raise ValueError(
+                            "target-embedded MTP compute profiling columns are missing from "
+                            f"{self._compute_input_file}. Missing column: '{target_col}'. "
+                            "Re-run linear-op profiling with --include_target_embedded_mtp."
+                        )
+                    logger.warning(
+                        f"Column '{target_col}' not found in compute dataframe. "
+                        f"Skipping {model_name} model training."
+                    )
+                    continue
             if compute_df[target_col].isna().all():
                 raise ValueError(
                     f"Column '{target_col}' is all-NaN in compute dataframe for TP={tp_key}. "
@@ -3423,7 +3507,11 @@ class SklearnExecutionTimePredictor(KernelCountTraining, KernelGapPricing, BaseE
                 target_col=target_col,
             )
 
-        model_names = self._get_attention_model_names()
+        model_names = (
+            []
+            if self._cluster_type == ClusterType.DECODE_FFN
+            else self._get_attention_model_names()
+        )
         if (
             model_names
             and self._get_attention_family().family_id
@@ -3848,7 +3936,8 @@ class SklearnExecutionTimePredictor(KernelCountTraining, KernelGapPricing, BaseE
     def _train_models(self) -> Dict[str, BaseEstimator]:
         models = self._train_compute_models()
         models.update(self._train_cpu_overhead_models())
-        models.update(self._train_attention_layer_models())
+        if self._cluster_type != ClusterType.DECODE_FFN:
+            models.update(self._train_attention_layer_models())
 
         return models
 
@@ -7126,7 +7215,7 @@ class SklearnExecutionTimePredictor(KernelCountTraining, KernelGapPricing, BaseE
     # MoE models now use predict_moe_layer_time() and other fine-grained APIs
 
     def to_dict(self) -> dict:
-        return {
+        result = {
             "model_provider": str(self._config.get_type()),
             "cluster_type": str(self._cluster_type) if self._cluster_type else None,
             "num_tensor_parallel_workers": self._replica_config.attn_tensor_parallel_size,
@@ -7157,6 +7246,12 @@ class SklearnExecutionTimePredictor(KernelCountTraining, KernelGapPricing, BaseE
             "max_batch_size": self._config.prediction_max_batch_size,
             "using_shared_models": self._model_manager is not None,
         }
+        sol_timing_bound = normalize_sol_timing_bound(
+            getattr(self._config, "sol_timing_bound", "default")
+        )
+        if sol_timing_bound != "default":
+            result["sol_timing_bound"] = sol_timing_bound
+        return result
 
     # Phase 2.5: Removed deprecated get_execution_time() method
     # All active code paths now use predict_stage_execution_time() instead
@@ -7863,7 +7958,13 @@ class SklearnExecutionTimePredictor(KernelCountTraining, KernelGapPricing, BaseE
             mlp_up_proj_time = self._get_mlp_layer_up_proj_execution_time(batch)
             mlp_down_proj_time = self._get_mlp_layer_down_proj_execution_time(batch)
             mlp_act_time = self._get_mlp_layer_act_execution_time(batch)
-        mlp_norm_time = self._get_mlp_norm_layer_act_execution_time(batch)
+        # In PD-AF, DECODE_ATTN owns post_attention_layernorm; skip looking it
+        # up on DECODE_FFN so its kernel count is never double-counted.
+        mlp_norm_time = (
+            0.0
+            if cluster_type == ClusterType.DECODE_FFN
+            else self._get_mlp_norm_layer_act_execution_time(batch)
+        )
 
         # Operation-level tracing for MLP (dense model FFN) operations
         # This enables comparison with real vLLM operation-level GPU execution traces

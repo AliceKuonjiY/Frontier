@@ -91,6 +91,10 @@ RUN_ID=burst32_16k bash examples/architecture/pd-af-disagg/offline/qwen3_4b_pd_a
 PYTHON_BIN=.venv/bin/python WEIGHT_STREAM_LAYERS=3 \
 WEIGHT_STREAM_BANDWIDTH_MODE=aggregate_limited WEIGHT_STREAM_OVERLAP_MODE=double_buffer \
 RUN_ID=s3_agg_dbl bash examples/architecture/pd-af-disagg/offline/qwen3_4b_pd_af.sh
+
+# HPP2 FFN SOL 边界（default/roofline/serial）与 per-kernel gap（微秒）敏感性
+PYTHON_BIN=.venv/bin/python HPP2_SOL_TIMING_BOUND=serial HPP2_KERNEL_GAP_US=1 \
+RUN_ID=hpp2_serial_gap1 bash examples/architecture/pd-af-disagg/offline/qwen3_4b_pd_af.sh
 ```
 
 Metrics 输出到：
@@ -165,6 +169,24 @@ FFN residence 包含权重流式 + 每层 HostBounce CPU overhead + FFN allreduc
 2× FFN 副本对照（`aggregate_limited` 64 Gbps/rank，每 16-rank HPP2 抽屉独立主机带宽）：
 - `2P×TP4 + 2A×TP4`（16 请求，`stream-3`）：1× FFN 饱和（`FFN_active=243.48 ms`，`TPOT=3.889 ms`，`3,798.57 tok/s`），扩至 2× FFN 后 `TPOT` 降至 `3.669 ms`（`-5.7%`）、吞吐升至 `4,004.46 tok/s`（`+5.4%`）。
 - `2P×TP2 + 4A×TP1`（32 请求，`stream-2`）：1× FFN（`FFN_active=339.87 ms`，`TPOT=5.399 ms`，`5,052.93 tok/s`）扩至 2× FFN 后 `TPOT` 降至 `4.314 ms`（`-20.1%`）、吞吐升至 `6,078.43 tok/s`（`+20.3%`）。
+
+### HPP2 FFN SOL 边界与 kernel gap 敏感性区间（Issue #9）
+
+> **数据口径说明**：当前仓库中 `data/profiling/compute/hpp2/Qwen3-4B/linear_op_kernel_only.csv` 的 `mlp_*` 为解析 SOL 估计（`*_median_source=estimated_sol`，非物理芯片实测；真机 profiling 与实测 `kernel_gap.csv` 仍待 HPP2 上机采集）。`default`/`roofline` 使用 `max(compute, DM)`（`estimated_sol`），`serial` 使用 `compute + DM`（`estimated_sol_serial`，batch 8 TP16 下纯 FFN 计算慢 `1.51×`）。`DECODE_FFN` 每层计 4 个 kernel（`mlp_up_proj`、`mlp_act`、`mlp_down_proj`、`mlp_tensor_parallel_allreduce`，`post_attention_layernorm` 归属 `DECODE_ATTN` 不重复计），36 层共 `144 kernels/step`。
+
+同配置（`WEIGHT_STREAM_LAYERS=2`，8 请求 burst，512/64 token，63 步 decode）实测敏感性矩阵：
+
+| 配置 (`HPP2_SOL_TIMING_BOUND` / `HPP2_KERNEL_GAP_US`) | FFN 计算 (us/layer) | TTFT (ms) | TPOT (ms) | Request E2E (ms) | Decode tok/s | DECODE_ATTN E2E (ms) | DECODE_FFN E2E (ms) | ΔFFN / step (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `default` / unset（baseline） | 0.1972 | 21.300 | 2.381 | 171.326 | 2,988.46 | 94.083 | 44.110 | +0.0000 |
+| `roofline` / `0` | 0.1972 | 21.300 | 2.381 | 171.326 | 2,988.46 | 94.083 | 44.110 | +0.0000 |
+| `roofline` / `1` | 0.1972 | 21.300 | 2.525 | 180.398 | 2,838.17 | 94.083 | 53.182 | +0.1440 |
+| `roofline` / `2` | 0.1972 | 21.300 | 2.669 | 189.470 | 2,702.28 | 94.083 | 62.254 | +0.2880 |
+| `serial` / `0` | 0.2978 | 21.300 | 2.385 | 171.554 | 2,984.49 | 94.083 | 44.338 | +0.0036 |
+| `serial` / `1` | 0.2978 | 21.300 | 2.529 | 180.626 | 2,834.59 | 94.083 | 53.410 | +0.1476 |
+| `serial` / `2` | 0.2978 | 21.300 | 2.673 | 189.698 | 2,699.03 | 94.083 | 62.482 | +0.2916 |
+
+`op_precision_metadata.csv`（新增 `timing_source` / `timing_source_by_cluster` 列）与 `system_metrics.json`（新增 `timing_source_summary` / `operator_timing_sources` 及每集群 `kernel_gap` 配置）自动区分 H200 `measured` 与 HPP2 `estimated_sol` / `estimated_sol_serial`。
 
 ### 历史参考：366/23 GB/s + stream-0
 
@@ -269,6 +291,11 @@ DECODE_FFN E2E    47.830 ms / 63 个后续 decode step
    - `frontier/scheduler/utils/sram_budget.py` 新增 `estimate_ffn_activation_budget()` 替换旧的 `parameter_memory_per_device // 100` 近似：按模型维度与并行度计算每 token 峰值存活激活（Qwen3-4B TP16 为 `3×2560×2 + 3×608×2 = 19,008 B/tok`，对应 `stream-2` 最多 `228` tok、`stream-3` 最多 `474` tok），并支持 `--cluster_config_decode_ffn_replica_config_ffn_activation_bytes_per_token` / `ffn_workspace_bytes`（脚本环境变量 `FFN_ACTIVATION_BYTES_PER_TOKEN` / `FFN_WORKSPACE_BYTES`）实测覆盖与 workspace OOM fail-fast。
    - 新增 `frontier/scheduler/utils/weight_stream_model.py`：支持 `weight_stream_bandwidth_mode`（`per_rank` 默认 144 Gbps / `aggregate_limited` 按 $\min(\text{BW}_{\text{rank}}, \text{BW}_{\text{agg}}/N_{\text{active}}, \text{BW}_{\text{card}}/\min(\text{dies\_per\_card}, N_{\text{active}}))$ 限速）与 `weight_stream_overlap_mode`（`none` / `prefetch` / `double_buffer`），其中 `double_buffer` 物理预留 **2 个暂存缓冲**（TP16 下 `stream-2` 需 36 层超限 fail-fast，`stream-3` 需 35 层可行）；仅对 `prepare_inputs_e2e` 中的流式增量做缩放/重叠，不触碰 HostBounce PCIe 段。
    - `system_metrics.json` 的 `model_weight_memory.DECODE_FFN` 同时在顶层 `utilization_percent` 与 `memory_budget.utilization_percent` 输出 `resident`、`resident+buffer`、`+10 MiB overhead` 对 `nominal 192 MiB / usable 170 MiB` 的全部口径，并附带 `activation_budget`、`weight_stream_model` 与 `staging_buffer_count`；`[ACTIVATION_MEMORY_CAPACITY]` 日志同步输出激活/工作区明细。
+
+9. **PD-AF kernel gap、HPP2 SOL 边界选择与 timing_source 溯源（Issue #9）**
+   - 解除 `load_kernel_gap_ms()` 对 `pd-af-disaggregation` 的拒绝（保留 GDN / spec-decode guard），按集群角色解析 TP 与设备（`DECODE_FFN` 用 `moe_tensor_parallel_size`，其余用 `attn_tensor_parallel_size`），并在共享模型管理器中按集群隔离模型与 kernel-count 映射；`DECODE_FFN` 跳过 `post_attention_layernorm` 查询，避免与 `DECODE_ATTN` 重复计核。
+   - 新增 opt-in `kernel_gap_us`（支持全局与 `decode_ffn` 等集群级覆盖）和 `sol_timing_bound`（`default` / `roofline` / `serial`，缺失列时 fail fast 且独立缓存 hash），并在 `qwen3_4b_pd_af.sh` 暴露 `HPP2_SOL_TIMING_BOUND` 与 `HPP2_KERNEL_GAP_US`（默认行为 100% 不变）。
+   - `op_precision_metadata.csv` 新增 `timing_source` 与 `timing_source_by_cluster`，`system_metrics.json` 新增 `timing_source_summary` 与 `operator_timing_sources`，清晰标注 H200 `measured` 与 HPP2 `estimated_sol` / `estimated_sol_serial`（HPP2 真机实测仍待上机采集）。
 
 ## 从 LUT 拟合的 analytical 参数与 KV LUT 口径
 

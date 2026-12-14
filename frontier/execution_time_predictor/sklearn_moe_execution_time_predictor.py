@@ -651,6 +651,12 @@ class SklearnMoEExecutionTimePredictor(
             add_attn_residual_time = 0.0
             add_ffn_residual_time = add_time
             add_time = 0.0
+            if include_ffn:
+                self._remap_recorded_kernel_count("add", ("add_ffn_residual",))
+        elif include_ffn:
+            self._remap_recorded_kernel_count(
+                "add", ("add_attn_residual", "add_ffn_residual"), scale=0.5
+            )
 
         ffn_tp_allgather_time = 0.0
         share_expert_tp_allreduce_time = 0.0
@@ -1046,8 +1052,10 @@ class SklearnMoEExecutionTimePredictor(
         # Get post_attention_layernorm time (mlp_norm_time) for MoE models
         # This is the normalization layer before the MoE block
         mlp_norm_time = 0.0
-        if self._model_config.post_attn_norm and self._supports_operation(
-            "post_attention_layernorm"
+        if (
+            cluster_type != ClusterType.DECODE_FFN
+            and self._model_config.post_attn_norm
+            and self._supports_operation("post_attention_layernorm")
         ):
             mlp_norm_time = self._get_mlp_norm_layer_act_execution_time(batch)
         # Note: expert_parallel_communication_time is NOT included in MoETime.

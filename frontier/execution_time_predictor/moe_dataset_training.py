@@ -10,10 +10,16 @@ import numpy as np
 import os
 import pandas as pd
 
+from frontier.config import global_vars
+from frontier.config.execution_time_predictor_config import normalize_sol_timing_bound
 from frontier.execution_time_predictor.prediction_model_identity import (
     _get_moe_family_model_names,
     _get_prefill_hot_moe_gating_model_names,
     _is_moe_gating_family_model_name,
+)
+from frontier.execution_time_predictor.timing_source import (
+    prepare_compute_metadata_registration,
+    resolve_compute_target_column,
 )
 from frontier.logger import init_logger
 from frontier.moe_gating_runtime import (
@@ -39,6 +45,8 @@ from frontier.operators.typed_contracts import (
 from sklearn.base import BaseEstimator
 from typing import Any, Dict, List, Optional
 
+
+from frontier.types import ClusterType
 
 logger = init_logger(__name__)
 
@@ -119,7 +127,12 @@ def block_size_m_ranges(op_df: pd.DataFrame) -> tuple[tuple[int, int, int], ...]
     return ranges
 
 
-def _validate_moe_columns(moe_df: pd.DataFrame) -> None:
+def _validate_moe_columns(
+    moe_df: pd.DataFrame,
+    *,
+    sol_timing_bound: str = "default",
+    file_path: str = "",
+) -> None:
     """
     Validate that MoE DataFrame contains required split gating columns.
 
@@ -134,6 +147,13 @@ def _validate_moe_columns(moe_df: pd.DataFrame) -> None:
         ValueError: If required split columns are missing or if legacy
                    moe_gating column is present without split columns
     """
+    bound = normalize_sol_timing_bound(sol_timing_bound)
+    if bound != "default":
+        for operator_name in get_family_profiling_names(MOE_FAMILY):
+            resolve_compute_target_column(
+                moe_df, operator_name, bound, file_path=file_path
+            )
+        return
     required_columns = [
         f"time_stats.{operator_name}.median"
         for operator_name in get_family_profiling_names(MOE_FAMILY)
@@ -171,7 +191,12 @@ class MoeDatasetTraining:
         moe_ep_size: int,
     ) -> pd.DataFrame:
         """Validate op-level MoE key coverage and return model-filtered dataframe."""
-        _validate_moe_columns(moe_df)
+        sol_timing_bound = normalize_sol_timing_bound(
+            getattr(getattr(self, "_config", None), "sol_timing_bound", "default")
+        )
+        _validate_moe_columns(
+            moe_df, sol_timing_bound=sol_timing_bound, file_path=moe_input_file
+        )
         required_columns = [
             "num_experts",
             "router_topk",
@@ -256,8 +281,14 @@ class MoeDatasetTraining:
             if len(op_df) == 0:
                 missing_requirements.append(f"{model_name} requires {requirement}")
                 continue
-            target_col = f"time_stats.{base_model_name}.median"
-            if op_df[target_col].dropna().empty:
+            target_col = (
+                resolve_compute_target_column(
+                    op_df, base_model_name, sol_timing_bound, file_path=moe_input_file
+                )
+                if sol_timing_bound != "default"
+                else f"time_stats.{base_model_name}.median"
+            )
+            if target_col not in op_df.columns or op_df[target_col].dropna().empty:
                 missing_requirements.append(
                     f"{model_name} requires {requirement}, target={target_col} "
                     "to contain at least one non-NaN row"
@@ -340,8 +371,24 @@ class MoeDatasetTraining:
                     moe_input_file,
                 )
 
+        sol_timing_bound = normalize_sol_timing_bound(
+            getattr(getattr(self, "_config", None), "sol_timing_bound", "default")
+        )
+        base_ops = list(
+            dict.fromkeys(get_moe_gating_base_model_name(name) for name in model_names)
+        )
+        ops_to_register, metadata = prepare_compute_metadata_registration(
+            moe_df,
+            moe_input_file,
+            base_ops,
+            metadata,
+            cluster_type=getattr(self, "_cluster_type", None),
+            sys_arch=global_vars.get_sys_arch(),
+            sol_timing_bound=sol_timing_bound,
+            filter_by_cluster_role=False,
+        )
         self._register_profiling_metadata_for_ops(
-            model_names, metadata, moe_input_file
+            ops_to_register, metadata, moe_input_file
         )
 
         requested_routing_runtime_path = (
@@ -418,7 +465,12 @@ class MoeDatasetTraining:
                 )
                 continue
             target_op_name = get_moe_gating_base_model_name(model_name)
-            target_col = f"time_stats.{target_op_name}.median"
+            if sol_timing_bound != "default":
+                target_col = resolve_compute_target_column(
+                    op_df, target_op_name, sol_timing_bound, file_path=moe_input_file
+                )
+            else:
+                target_col = f"time_stats.{target_op_name}.median"
             if target_col not in op_df.columns:
                 ep_desc = "ANY" if moe_ep_key is None else str(moe_ep_key)
                 raise ValueError(
@@ -442,6 +494,10 @@ class MoeDatasetTraining:
         return models
 
     def _register_additional_profiling_metadata_from_files(self) -> None:
+        if not getattr(self._model_config, "is_moe", False) or getattr(
+            self, "_cluster_type", None
+        ) == ClusterType.DECODE_ATTN:
+            return
         moe_input_file = self._moe_input_file
         model_names = _get_moe_family_model_names()
         if should_enable_prefill_hot_moe_gating_contract(

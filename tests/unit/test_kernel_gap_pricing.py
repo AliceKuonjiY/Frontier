@@ -88,8 +88,8 @@ def test_gap_is_active_only_with_the_table_outside_dummy_mode(tmp_path):
         load_kernel_gap_ms(measured, path, _replica(tensor_parallel_size=2), sys_arch="co-location")
     assert load_kernel_gap_ms(SimpleNamespace(enable_dummy_mode=True), path, _replica(), sys_arch="co-location") is None
     assert load_kernel_gap_ms(measured, str(tmp_path / "absent.csv"), _replica(), sys_arch="co-location") is None
+    assert load_kernel_gap_ms(measured, path, _replica(), sys_arch="pd-af-disaggregation") == pytest.approx(GAP_MS)
     for replica, sys_arch, unsupported in (
-        (_replica(), "pd-af-disaggregation", "PD-AF"),
         (_replica(gdn_layers=2), "co-location", "GDN layers"),
         (_replica(spec_decode=True), "pd-disaggregation", "speculative decoding"),
     ):

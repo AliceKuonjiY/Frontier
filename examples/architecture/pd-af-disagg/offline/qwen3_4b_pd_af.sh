@@ -63,6 +63,8 @@ HPP2_USABLE_MEMORY_MB="${HPP2_USABLE_MEMORY_MB:-170}"
 HPP2_PLANNING_OVERHEAD_MB="${HPP2_PLANNING_OVERHEAD_MB:-10}"
 HPP2_M2N_BANDWIDTH_GBPS="${HPP2_M2N_BANDWIDTH_GBPS:-144.0}"
 HPP2_ALLREDUCE_LINK="${HPP2_ALLREDUCE_LINK:-die2die}"
+HPP2_SOL_TIMING_BOUND="${HPP2_SOL_TIMING_BOUND:-default}"
+HPP2_KERNEL_GAP_US="${HPP2_KERNEL_GAP_US:-}"
 AF_MICRO_BATCH="${AF_MICRO_BATCH:-1}"
 DECODE_ATTN_MICRO_BATCH_SIZE="${DECODE_ATTN_MICRO_BATCH_SIZE:-8}"
 MAX_TOKENS_IN_BATCH="${MAX_TOKENS_IN_BATCH:-8192}"
@@ -131,6 +133,19 @@ case "$HPP2_ALLREDUCE_LINK" in
     exit 2
     ;;
 esac
+
+case "$HPP2_SOL_TIMING_BOUND" in
+  default|roofline|serial) ;;
+  *)
+    echo "ERROR: HPP2_SOL_TIMING_BOUND must be default, roofline, or serial; got '$HPP2_SOL_TIMING_BOUND'" >&2
+    exit 2
+    ;;
+esac
+
+if [ -n "$HPP2_KERNEL_GAP_US" ] && [[ ! "$HPP2_KERNEL_GAP_US" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+  echo "ERROR: HPP2_KERNEL_GAP_US must be a non-negative number in microseconds, got '$HPP2_KERNEL_GAP_US'" >&2
+  exit 2
+fi
 
 if [ "$KV_PD_PLACEMENT" = "same_node" ] && [ "$H200_TOTAL_CARDS" -gt 8 ] && [ "$#" -eq 0 ]; then
   if [ "$KV_ALLOW_INFEASIBLE_PLACEMENT" != "1" ]; then
@@ -461,6 +476,20 @@ if [ -n "$CPU_OVERHEAD_TEMPLATE" ]; then
   )
 fi
 
+if [ "$HPP2_SOL_TIMING_BOUND" != "default" ]; then
+  CMD+=(
+    --cluster_config_decode_ffn_execution_time_predictor_config_sol_timing_bound
+    "$HPP2_SOL_TIMING_BOUND"
+  )
+fi
+
+if [ -n "$HPP2_KERNEL_GAP_US" ]; then
+  CMD+=(
+    --cluster_config_decode_ffn_execution_time_predictor_config_kernel_gap_us
+    "$HPP2_KERNEL_GAP_US"
+  )
+fi
+
 if [ "$#" -gt 0 ]; then
   CMD+=("$@")
 fi
@@ -473,6 +502,7 @@ echo " DECODE_ATTN:${DECODE_ATTN_REPLICAS}x h200 TP${DECODE_ATTN_TP} (${H200_DEC
 echo " DECODE_FFN: ${DECODE_FFN_REPLICAS}x hpp2 TP16 (${HPP2_USABLE_MEMORY_MB} MiB usable, ${HPP2_PLANNING_OVERHEAD_MB} MiB overhead, 192 MiB nominal)"
 echo " schedulers: PREFILL=vllm_v1 (max_tokens=${PREFILL_MAX_TOKENS_IN_BATCH}, chunked_prefill=${PREFILL_ENABLE_CHUNKED_PREFILL}, long_prefill_threshold=${PREFILL_LONG_PREFILL_TOKEN_THRESHOLD}, num_blocks=${NUM_BLOCKS}); DECODE_ATTN=vllm_v1 (max_tokens=${DECODE_ATTN_MAX_TOKENS_IN_BATCH}, micro_batch=${DECODE_ATTN_MICRO_BATCH_SIZE}, num_blocks=${NUM_BLOCKS}); DECODE_FFN=orca"
 echo " HPP2 link:  M2N IB ${HPP2_M2N_BANDWIDTH_GBPS} Gbps + PCIe 18 GB/s; allreduce=${HPP2_ALLREDUCE_LINK} (${HPP2_INTRA_NODE_BW_GBPS} Gbps intra, ${HPP2_NETWORK_BW_GBPS} Gbps network)"
+echo " HPP2 FFN:   sol_bound=${HPP2_SOL_TIMING_BOUND}, kernel_gap_us=${HPP2_KERNEL_GAP_US:-disabled}"
 echo " KV link:    placement=${KV_PD_PLACEMENT} (${H200_TOTAL_CARDS} H200), lut=${KV_LUT_PATH:-none}, mode=${KV_LUT_PRICING_MODE}, extra_lat=${KV_EXTRA_LATENCY_MS} ms"
 echo " requests:   $NUM_REQUESTS, prefill=$PREFILL_TOKENS, decode=$DECODE_TOKENS; $ARRIVAL_DESCRIPTION"
 echo " weight stream: $WEIGHT_STREAM_LAYERS layer(s) (bw_mode=$WEIGHT_STREAM_BANDWIDTH_MODE, overlap=$WEIGHT_STREAM_OVERLAP_MODE, staging_buffers=$STAGING_BUFFERS)"
