@@ -406,7 +406,6 @@ def estimate_ffn_activation_budget(replica_config: Any, available_memory_bytes: 
     mc = replica_config.model_config
     emb, gated, is_moe = int(getattr(mc, "embedding_dim", 0)), bool(getattr(mc, "use_gated_mlp", False)), bool(getattr(mc, "is_moe", False))
     ffn_tp = max(1, int(getattr(replica_config, "moe_tensor_parallel_size", 1) or 1))
-    attn_tp = max(1, int(getattr(replica_config, "attn_tensor_parallel_size", 1) or 1))
     ep = max(1, int(getattr(replica_config, "moe_expert_parallel_size", 1) or 1))
     prec = mc.get_default_precision() if hasattr(mc, "get_default_precision") else None
     b_act = max(1, int(math.ceil(float(getattr(prec, "bytes_per_element", 2.0) or 2.0))))
@@ -425,7 +424,24 @@ def estimate_ffn_activation_budget(replica_config: Any, available_memory_bytes: 
         bd["gate_up_intermediate"], bd["act_output"] = slots * gate_up * local_dim * b_act, slots * local_dim * b_act
         share_dim = int(getattr(mc, "share_expert_dim", 0) or 0)
         if share_dim > 0:
-            bd["shared_expert_intermediate"] = (gate_up + 1) * math.ceil(share_dim / attn_tp) * b_act
+            try:
+                from frontier.config.parallel_semantics import (
+                    resolve_shared_expert_tensor_parallel_size,
+                )
+
+                shared_tp = max(
+                    1,
+                    int(
+                        resolve_shared_expert_tensor_parallel_size(
+                            cluster_type=ClusterType.DECODE_FFN,
+                            replica_config=replica_config,
+                            model_config=mc,
+                        )
+                    ),
+                )
+            except (AttributeError, TypeError, ValueError):
+                shared_tp = ffn_tp
+            bd["shared_expert_intermediate"] = (gate_up + 1) * math.ceil(share_dim / shared_tp) * b_act
 
     ov_act, ov_ws = getattr(replica_config, "ffn_activation_bytes_per_token", None), getattr(replica_config, "ffn_workspace_bytes", None)
     act_bytes = validate_ffn_budget_bytes_override(ov_act, "ffn_activation_bytes_per_token", allow_zero=False) if ov_act is not None else max(1, sum(bd.values()))
@@ -439,6 +455,31 @@ def estimate_ffn_activation_budget(replica_config: Any, available_memory_bytes: 
     )
 
 
+def resolve_decode_ffn_batch_activation_bytes(
+    replica_scheduler: Any,
+    batch: Any,
+    *,
+    fallback_bytes: int,
+) -> int:
+    """Resolve peak live activation bytes for a DECODE_FFN batch.
+
+    When ``replica_scheduler`` has a planning-time ``_activation_bytes_per_token``
+    (derived by ``estimate_ffn_activation_budget()`` or ``--ffn_activation_bytes_per_token``)
+    and ``batch`` exposes a token count, bill ``tokens * activation_bytes_per_token``
+    so runtime admission, occupancy metrics, and release stay aligned with the
+    physical SRAM headroom in ``_activation_memory_capacity_bytes``.
+    """
+    bytes_per_token = getattr(replica_scheduler, "_activation_bytes_per_token", None)
+    if type(bytes_per_token) is not int or bytes_per_token <= 0:
+        return fallback_bytes
+    batch_tokens = getattr(batch, "moe_pre_routing_effective_total_tokens", None)
+    if type(batch_tokens) is not int or batch_tokens < 0:
+        batch_tokens = getattr(batch, "total_num_tokens", None)
+    if type(batch_tokens) is not int or batch_tokens < 0:
+        return fallback_bytes
+    return batch_tokens * bytes_per_token
+
+
 def build_decode_ffn_memory_metrics(
     replica_config: Any, param_counter: Any, budget: DeviceMemoryBudget, *,
     num_replicas: int, layer_exec_window_sum_ms: float = 0.0, layer_exec_count: int = 0, predictor_config: Any = None,
@@ -446,7 +487,7 @@ def build_decode_ffn_memory_metrics(
     """Assemble DECODE_FFN residency, activation budget, and weight-stream metrics."""
     from frontier.scheduler.utils.weight_stream_model import resolve_weight_stream_profile
 
-    ws_applied = bool(predictor_config is None or (not getattr(predictor_config, "skip_cpu_overhead_modeling", False) and not getattr(predictor_config, "enable_dummy_mode", False)))
+    ws_applied = bool(predictor_config is None or not getattr(predictor_config, "enable_dummy_mode", False))
     obs_win = (layer_exec_window_sum_ms / float(layer_exec_count)) if layer_exec_count > 0 else None
     profile = resolve_weight_stream_profile(replica_config, cluster_type=ClusterType.DECODE_FFN, num_replicas=num_replicas)
     return {

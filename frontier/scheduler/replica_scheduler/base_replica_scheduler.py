@@ -15,6 +15,7 @@ from frontier.scheduler.replica_stage_scheduler import ReplicaStageScheduler
 from frontier.scheduler.utils.memory_planner import MemoryPlanner
 from frontier.scheduler.utils.sram_budget import (
     format_decode_ffn_budget_log,
+    resolve_decode_ffn_batch_activation_bytes,
     resolve_sram_profile_contract_for_cluster,
 )
 from frontier.spec_decode import (
@@ -334,6 +335,7 @@ class BaseReplicaScheduler(ABC):
         # Activation memory tracking for DECODE_FFN (no KV cache).
         self._activation_bytes_allocated = 0
         self._activation_memory_capacity_bytes = None
+        self._activation_bytes_per_token = None
         if self._cluster_type == ClusterType.DECODE_FFN:
             decode_ffn_budget = memory_planner.get_memory_budget(
                 gpu_memory_utilization=planner_gpu_utilization,
@@ -344,6 +346,9 @@ class BaseReplicaScheduler(ABC):
             )
             self._activation_memory_capacity_bytes = max(
                 0, decode_ffn_activation_budget.remaining_for_tokens_bytes
+            )
+            self._activation_bytes_per_token = int(
+                decode_ffn_activation_budget.activation_bytes_per_token
             )
             logger = get_cluster_logger(
                 __name__, self._cluster_type.name if self._cluster_type else None
@@ -1190,9 +1195,30 @@ class BaseReplicaScheduler(ABC):
             batch: The batch portion assigned to this EP replica
         """
         if self._cluster_type == ClusterType.DECODE_FFN:
-            activation_bytes = getattr(batch, "activation_bytes", None)
-            if activation_bytes is not None:
-                self.add_activation_memory_bytes(int(activation_bytes))
+            raw_activation_bytes = getattr(batch, "activation_bytes", None)
+            if raw_activation_bytes is not None:
+                raw_activation_bytes = int(raw_activation_bytes)
+                if raw_activation_bytes < 0:
+                    raise ValueError(
+                        f"activation_bytes must be non-negative, got {raw_activation_bytes}"
+                    )
+                activation_bytes = resolve_decode_ffn_batch_activation_bytes(
+                    self,
+                    batch,
+                    fallback_bytes=raw_activation_bytes,
+                )
+                self.add_activation_memory_bytes(activation_bytes)
+                if hasattr(batch, "activation_bytes"):
+                    batch.activation_bytes = activation_bytes
+            else:
+                activation_bytes = resolve_decode_ffn_batch_activation_bytes(
+                    self,
+                    batch,
+                    fallback_bytes=-1,
+                )
+                if activation_bytes >= 0:
+                    self.add_activation_memory_bytes(activation_bytes)
+                    batch.activation_bytes = activation_bytes
             self._m2n_immediate_batch_queue.append(batch)
         else:
             # For non-DECODE_FFN clusters, this method should not be called
@@ -1209,17 +1235,20 @@ class BaseReplicaScheduler(ABC):
             )
         capacity = self._activation_memory_capacity_bytes
         if capacity is not None and self._activation_bytes_allocated + activation_bytes > capacity:
+            details = {
+                "cluster_type": ClusterType.DECODE_FFN.name,
+                "allocated_activation_bytes": self._activation_bytes_allocated,
+                "incoming_activation_bytes": activation_bytes,
+                "activation_memory_capacity_bytes": capacity,
+            }
+            if self._activation_bytes_per_token is not None:
+                details["activation_bytes_per_token"] = self._activation_bytes_per_token
             raise FrontierMemoryOOMError(
                 "DECODE_FFN activation bytes exceed remaining SRAM capacity "
                 f"(allocated={self._activation_bytes_allocated} B + "
                 f"incoming={activation_bytes} B > capacity={capacity} B).",
                 reason="insufficient_activation_budget",
-                details={
-                    "cluster_type": ClusterType.DECODE_FFN.name,
-                    "allocated_activation_bytes": self._activation_bytes_allocated,
-                    "incoming_activation_bytes": activation_bytes,
-                    "activation_memory_capacity_bytes": capacity,
-                },
+                details=details,
             )
         self._activation_bytes_allocated += activation_bytes
 

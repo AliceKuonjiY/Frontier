@@ -233,7 +233,11 @@ def adjust_predictor_decode_ffn_prepare_inputs(
     predictor: Any, *, cluster_replica_config: Any, raw_prepare_inputs_ms: float, layer_exec_window_ms: float, include_stage_owned: bool
 ) -> float:
     """Predictor-side helper that caches weight-stream profile/CSV info per predictor."""
-    if not include_stage_owned or getattr(predictor._config, "skip_cpu_overhead_modeling", False) or int(getattr(cluster_replica_config, "streamed_ffn_layers", 0) or 0) <= 0:
+    if (
+        not include_stage_owned
+        or getattr(predictor._config, "enable_dummy_mode", False)
+        or int(getattr(cluster_replica_config, "streamed_ffn_layers", 0) or 0) <= 0
+    ):
         return float(raw_prepare_inputs_ms)
     profile = getattr(predictor, "_decode_ffn_weight_stream_profile", None)
     if profile is None:
@@ -241,17 +245,23 @@ def adjust_predictor_decode_ffn_prepare_inputs(
         num_replicas = int(getattr(cc, "decode_ffn_cluster_num_replicas", None) or getattr(cc, "num_replicas", 1) or 1)
         profile = resolve_weight_stream_profile(cluster_replica_config, cluster_type=ClusterType.DECODE_FFN, num_replicas=num_replicas)
         predictor._decode_ffn_weight_stream_profile = profile
-    cpu_file = (
-        getattr(predictor, "_cpu_overhead_input_file_kernel_only", None)
-        if getattr(predictor, "_step_measurement_type", None) == MeasurementType.KERNEL_ONLY
-        else getattr(predictor, "_cpu_overhead_input_file_eager", None)
-    ) or getattr(predictor, "_cpu_overhead_input_file", None)
-    tp = int(getattr(cluster_replica_config, "moe_tensor_parallel_size", 1) or 1)
-    cache = getattr(predictor, "_decode_ffn_weight_stream_baked_cache", None)
-    if cache is None:
-        cache = predictor._decode_ffn_weight_stream_baked_cache = {}
-    if (cpu_file, tp) not in cache:
-        cache[(cpu_file, tp)] = detect_baked_weight_stream_info(cpu_file, tp, cluster_replica_config)
+    if getattr(predictor._config, "skip_cpu_overhead_modeling", False):
+        # Decouple weight-stream DMA timing from optional CPU-overhead CSV modeling:
+        # raw_prepare_inputs_ms is 0 with no baked CSV increment, so add modeled DMA directly.
+        baked_info = (0, 0, 0.0)
+    else:
+        cpu_file = (
+            getattr(predictor, "_cpu_overhead_input_file_kernel_only", None)
+            if getattr(predictor, "_step_measurement_type", None) == MeasurementType.KERNEL_ONLY
+            else getattr(predictor, "_cpu_overhead_input_file_eager", None)
+        ) or getattr(predictor, "_cpu_overhead_input_file", None)
+        tp = int(getattr(cluster_replica_config, "moe_tensor_parallel_size", 1) or 1)
+        cache = getattr(predictor, "_decode_ffn_weight_stream_baked_cache", None)
+        if cache is None:
+            cache = predictor._decode_ffn_weight_stream_baked_cache = {}
+        if (cpu_file, tp) not in cache:
+            cache[(cpu_file, tp)] = detect_baked_weight_stream_info(cpu_file, tp, cluster_replica_config)
+        baked_info = cache[(cpu_file, tp)]
     return adjust_decode_ffn_prepare_inputs_ms(
-        raw_prepare_inputs_ms=raw_prepare_inputs_ms, profile=profile, baked_info=cache[(cpu_file, tp)], layer_exec_window_ms=layer_exec_window_ms
+        raw_prepare_inputs_ms=raw_prepare_inputs_ms, profile=profile, baked_info=baked_info, layer_exec_window_ms=layer_exec_window_ms
     )

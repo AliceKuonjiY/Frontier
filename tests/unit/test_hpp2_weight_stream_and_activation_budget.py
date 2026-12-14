@@ -5,6 +5,7 @@ HostBounce non-double-counting, and 4-perspective memory utilization.
 
 from __future__ import annotations
 
+from collections import deque
 import json, logging, math, os, subprocess, sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,18 +18,22 @@ from frontier.config import (
     ReplicaConfig, SimulationConfig, SyntheticRequestGeneratorConfig, global_vars,
 )
 from frontier.config.device_sku_config import BINARY_MIB_BYTES
+from frontier.entities import Batch, Request
 from frontier.entities.replica import Replica
 from frontier.errors import FrontierMemoryOOMError
 from frontier.metrics.metrics_store import MetricsStore
+from frontier.scheduler.cluster_scheduler.round_robin_cluster_scheduler import (
+    RoundRobinClusterScheduler,
+)
 from frontier.scheduler.replica_scheduler.orca_replica_scheduler import OrcaReplicaScheduler
 from frontier.scheduler.replica_stage_scheduler.stage_execution_context import StageExecutionContext
 from frontier.scheduler.utils.memory_planner import MemoryPlanner
 from frontier.scheduler.utils.sram_budget import estimate_ffn_activation_budget
 from frontier.scheduler.utils.weight_stream_model import (
-    adjust_decode_ffn_prepare_inputs_ms, detect_baked_weight_stream_info,
-    evaluate_step_dma_timing, resolve_weight_stream_profile,
+    adjust_decode_ffn_prepare_inputs_ms, adjust_predictor_decode_ffn_prepare_inputs,
+    detect_baked_weight_stream_info, evaluate_step_dma_timing, resolve_weight_stream_profile,
 )
-from frontier.types import ClusterType
+from frontier.types import ClusterType, MeasurementType
 from frontier.utils.param_counter import ParamCounter
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -54,6 +59,27 @@ def test_physical_ffn_activation_budget_overrides_and_sub_token_oom() -> None:
     assert estimate_ffn_activation_budget(_ffn(0, moe_tensor_parallel_size=1), 10 * BINARY_MIB_BYTES).tensor_breakdown_bytes_per_token["tp_allreduce_buffer"] == 0
     moe_cfg = ReplicaConfig(model_name="step-moe-noquant", cluster_prefix="decode_ffn", device="h200", network_device="h200_dgx", moe_tensor_parallel_size=2, moe_expert_parallel_size=4, memory_margin_fraction=0.0)
     assert estimate_ffn_activation_budget(moe_cfg, 64 * BINARY_MIB_BYTES).tensor_breakdown_bytes_per_token["ep_dispatch_buffer"] > 0
+
+    # Shared-expert activations on DECODE_FFN shard by moe_tensor_parallel_size, never attn_tensor_parallel_size.
+    moe_tp8_a1 = ReplicaConfig(
+        model_name="step-moe-noquant", cluster_prefix="decode_ffn", device="h200", network_device="h200_dgx",
+        attn_tensor_parallel_size=1, moe_tensor_parallel_size=8, moe_expert_parallel_size=4, memory_margin_fraction=0.0,
+    )
+    moe_tp8_a4 = ReplicaConfig(
+        model_name="step-moe-noquant", cluster_prefix="decode_ffn", device="h200", network_device="h200_dgx",
+        attn_tensor_parallel_size=4, moe_tensor_parallel_size=8, moe_expert_parallel_size=4, memory_margin_fraction=0.0,
+    )
+    moe_tp2_a8 = ReplicaConfig(
+        model_name="step-moe-noquant", cluster_prefix="decode_ffn", device="h200", network_device="h200_dgx",
+        attn_tensor_parallel_size=8, moe_tensor_parallel_size=2, moe_expert_parallel_size=4, memory_margin_fraction=0.0,
+    )
+    b_a1 = estimate_ffn_activation_budget(moe_tp8_a1, 64 * BINARY_MIB_BYTES)
+    b_a4 = estimate_ffn_activation_budget(moe_tp8_a4, 64 * BINARY_MIB_BYTES)
+    b_tp2 = estimate_ffn_activation_budget(moe_tp2_a8, 64 * BINARY_MIB_BYTES)
+    assert b_a1.tensor_breakdown_bytes_per_token["shared_expert_intermediate"] == 3 * math.ceil(5120 / 8) * 2
+    assert b_a4.tensor_breakdown_bytes_per_token["shared_expert_intermediate"] == b_a1.tensor_breakdown_bytes_per_token["shared_expert_intermediate"]
+    assert b_a4.activation_bytes_per_token == b_a1.activation_bytes_per_token
+    assert b_tp2.tensor_breakdown_bytes_per_token["shared_expert_intermediate"] == 3 * math.ceil(5120 / 2) * 2
 
     ov = MemoryPlanner(_ffn(2, ffn_activation_bytes_per_token=32_768, ffn_workspace_bytes=BINARY_MIB_BYTES), None, ClusterType.DECODE_FFN)
     assert ov.get_max_batch_size() == (4_341_760 - BINARY_MIB_BYTES) // 32_768
@@ -167,7 +193,14 @@ def test_metrics_store_scheduler_log_cli_and_shell_contract(tmp_path: Path) -> N
         store2 = MetricsStore(sim_cfg, clusters)
         store2._write_system_metrics()
         ws_skip = json.loads((Path(store2._config.output_dir) / "system_metrics.json").read_text())["model_weight_memory"]["DECODE_FFN"]["weight_stream_model"]
-        assert ws_skip["applied"] is False and ws_skip["modeled_exposed_dma_ms_per_step"] == 0.0
+        assert ws_skip["applied"] is True and ws_skip["modeled_exposed_dma_ms_per_step"] > 0.0
+
+        clusters_dummy = sim_cfg.get_clusters()
+        clusters_dummy[ClusterType.DECODE_FFN].execution_time_predictor_config.enable_dummy_mode = True
+        store3 = MetricsStore(sim_cfg, clusters_dummy)
+        store3._write_system_metrics()
+        ws_dummy = json.loads((Path(store3._config.output_dir) / "system_metrics.json").read_text())["model_weight_memory"]["DECODE_FFN"]["weight_stream_model"]
+        assert ws_dummy["applied"] is False and ws_dummy["modeled_exposed_dma_ms_per_step"] == 0.0
 
         msgs: list[str] = []
         handler = logging.Handler()
@@ -187,5 +220,142 @@ def test_metrics_store_scheduler_log_cli_and_shell_contract(tmp_path: Path) -> N
             log.removeHandler(handler)
         cap = [m for m in msgs if "[ACTIVATION_MEMORY_CAPACITY]" in m]
         assert len(cap) == 1 and "activation_bytes_per_token=19008B" in cap[0] and "max_batch_tokens_from_sram=228" in cap[0]
+    finally:
+        global_vars.reset_global_vars()
+
+
+def test_weight_stream_dma_decoupled_from_skip_cpu_overhead_modeling() -> None:
+    """Direct CLI default (skip_cpu_overhead_modeling=True) must still price weight-stream DMA."""
+    baked_csv = str(CPU_DIR / "cpu_overheads_kernel_only_stream2.csv")
+    for cfg in (
+        _ffn(2),
+        _ffn(2, weight_stream_bandwidth_mode="aggregate_limited"),
+        _ffn(3, weight_stream_bandwidth_mode="aggregate_limited", weight_stream_overlap_mode="double_buffer"),
+    ):
+        pred = SimpleNamespace(
+            _config=RandomForrestExecutionTimePredictorConfig(
+                skip_cpu_overhead_modeling=True, enable_dummy_mode=False
+            ),
+            _cluster_config=SimpleNamespace(decode_ffn_cluster_num_replicas=1),
+            _step_measurement_type=MeasurementType.KERNEL_ONLY,
+            _cpu_overhead_input_file_kernel_only=baked_csv,
+        )
+        expected = evaluate_step_dma_timing(resolve_weight_stream_profile(cfg), 0.005)[2]
+        actual = adjust_predictor_decode_ffn_prepare_inputs(
+            pred,
+            cluster_replica_config=cfg,
+            raw_prepare_inputs_ms=0.0,
+            layer_exec_window_ms=0.005,
+            include_stage_owned=True,
+        )
+        assert expected > 0.0 and actual == pytest.approx(expected, rel=1e-9)
+
+    dummy_pred = SimpleNamespace(
+        _config=RandomForrestExecutionTimePredictorConfig(
+            skip_cpu_overhead_modeling=True, enable_dummy_mode=True
+        ),
+        _cluster_config=SimpleNamespace(decode_ffn_cluster_num_replicas=1),
+    )
+    assert adjust_predictor_decode_ffn_prepare_inputs(
+        dummy_pred,
+        cluster_replica_config=_ffn(2, weight_stream_bandwidth_mode="aggregate_limited"),
+        raw_prepare_inputs_ms=0.0,
+        layer_exec_window_ms=0.005,
+        include_stage_owned=True,
+    ) == 0.0
+
+
+def test_decode_ffn_runtime_enqueue_enforces_peak_activation_budget() -> None:
+    """Runtime DECODE_FFN enqueue enforces peak per-token SRAM bounds (228 ok, 229 OOM)."""
+    global_vars.reset_global_vars()
+    try:
+        def _make_sched(cfg: ReplicaConfig) -> OrcaReplicaScheduler:
+            gen_cfg = SyntheticRequestGeneratorConfig(num_requests=1)
+            return OrcaReplicaScheduler(
+                replica_config=cfg,
+                replica_scheduler_config=OrcaSchedulerConfig(),
+                request_generator_config=gen_cfg,
+                replica=Replica(cfg, gen_cfg, ClusterType.DECODE_FFN),
+                predictor=SimpleNamespace(_config=RandomForrestExecutionTimePredictorConfig(enable_dummy_mode=True)),
+                cluster_scheduler=SimpleNamespace(
+                    get_stage_execution_context=lambda rid, sid: StageExecutionContext(replica_id=rid, stage_id=sid, ep_size=1)
+                ),
+                cluster_type=ClusterType.DECODE_FFN,
+            )
+
+        def _make_cs(replica_scheduler: OrcaReplicaScheduler) -> RoundRobinClusterScheduler:
+            cs = object.__new__(RoundRobinClusterScheduler)
+            cs._cluster_type = ClusterType.DECODE_FFN
+            cs._cluster = SimpleNamespace(replicas={0: object()})
+            cs._batch_group_creation_counter = 0
+            cs._raw_batch_waiting_for_m2n_back = {}
+            stage_ctx = StageExecutionContext(replica_id=0, stage_id=0, ep_size=1)
+            cs.get_full_stage_replica_scheduler = lambda rid: replica_scheduler
+            cs.get_stage_execution_context = lambda rid, sid: stage_ctx
+            cs._aggregate_decode_ffn_afd_metadata = lambda raw_batches: (None, False)
+            return cs
+
+        def _ready_group(n_tokens: int) -> deque:
+            reqs = [Request(arrived_at=0.0, num_prefill_tokens=0, num_decode_tokens=2) for _ in range(n_tokens)]
+            batch = Batch(replica_id=0, requests=reqs, num_tokens=[1] * n_tokens, is_moe=False)
+            batch.afd_stage_idx = 0
+            transfer = SimpleNamespace(
+                layer_id=0, afd_stage_idx=0, target_ffn_replica_id=0, activation_size_bytes=n_tokens * 5120
+            )
+            return deque([[(batch, transfer)]])
+
+        log = logging.getLogger(__name__)
+        sched = _make_sched(_ffn(2))
+        assert sched._activation_memory_capacity_bytes == 4_341_760
+        assert sched._activation_bytes_per_token == 19_008
+        cs = _make_cs(sched)
+
+        # 229 tokens: M2N payload (1,172,480 B) fits, but peak FFN activation (4,352,832 B) exceeds 4,341,760 B.
+        rg_229 = _ready_group(229)
+        with pytest.raises(FrontierMemoryOOMError) as oom:
+            cs._schedule_dense_ffn_from_m2n_group(rg_229, log)
+        assert oom.value.reason == "insufficient_activation_budget"
+        assert oom.value.details["incoming_activation_bytes"] == 229 * 19_008
+        assert sched._activation_bytes_allocated == 0 and sched._m2n_immediate_batch_queue == [] and len(rg_229) == 1
+
+        # 228 tokens: peak FFN activation (4,333,824 B) fits and releases cleanly back to 0.
+        rg_228 = _ready_group(228)
+        assert cs._schedule_dense_ffn_from_m2n_group(rg_228, log) == [(0, None)]
+        assert sched._activation_bytes_allocated == 228 * 19_008
+        assert sched._m2n_immediate_batch_queue[0].activation_bytes == 228 * 19_008
+        assert sched.memory_usage_percent == pytest.approx((228 * 19_008 * 100.0) / 4_341_760)
+        sched.release_activation_memory_bytes(sched._m2n_immediate_batch_queue.pop().activation_bytes)
+        assert sched._activation_bytes_allocated == 0
+
+        # Concurrent queued batches: 100 + 129 -> OOM (first batch untouched), 100 + 128 -> admitted.
+        assert cs._schedule_dense_ffn_from_m2n_group(_ready_group(100), log) == [(0, None)]
+        rg_129 = _ready_group(129)
+        with pytest.raises(FrontierMemoryOOMError) as multi_oom:
+            cs._schedule_dense_ffn_from_m2n_group(rg_129, log)
+        assert multi_oom.value.reason == "insufficient_activation_budget"
+        assert sched._activation_bytes_allocated == 100 * 19_008 and len(sched._m2n_immediate_batch_queue) == 1 and len(rg_129) == 1
+        assert cs._schedule_dense_ffn_from_m2n_group(_ready_group(128), log) == [(0, None)]
+        assert sched._activation_bytes_allocated == 228 * 19_008 and len(sched._m2n_immediate_batch_queue) == 2
+
+        # Measured overrides (32,768 B/tok + 1 MiB workspace -> 100 tok max) enforced on direct enqueue.
+        sched_ov = _make_sched(_ffn(2, ffn_activation_bytes_per_token=32_768, ffn_workspace_bytes=BINARY_MIB_BYTES))
+        assert sched_ov._activation_memory_capacity_bytes == 4_341_760 - BINARY_MIB_BYTES
+        assert sched_ov._activation_bytes_per_token == 32_768
+        b_101 = SimpleNamespace(total_num_tokens=101, activation_bytes=101 * 5120)
+        with pytest.raises(FrontierMemoryOOMError) as ov_oom:
+            sched_ov.add_batch_to_m2n_queue(b_101)
+        assert ov_oom.value.reason == "insufficient_activation_budget"
+        assert sched_ov._activation_bytes_allocated == 0 and sched_ov._m2n_immediate_batch_queue == [] and b_101.activation_bytes == 101 * 5120
+        b_100 = SimpleNamespace(total_num_tokens=100, activation_bytes=100 * 5120)
+        sched_ov.add_batch_to_m2n_queue(b_100)
+        assert b_100.activation_bytes == 100 * 32_768 and sched_ov._activation_bytes_allocated == 100 * 32_768
+
+        # EP pre-routing source-token enforcement in atomic queue commit.
+        sched_ep = _make_sched(_ffn(2))
+        ep_stub = SimpleNamespace(moe_pre_routing_effective_total_tokens=229, total_num_tokens=50, activation_bytes=50 * 5120)
+        with pytest.raises(FrontierMemoryOOMError) as ep_oom:
+            RoundRobinClusterScheduler._commit_decode_ffn_m2n_queue_operations(SimpleNamespace(), [(sched_ep, ep_stub)])
+        assert ep_oom.value.reason == "insufficient_activation_budget" and ep_oom.value.details["incoming_activation_bytes"] == 229 * 19_008
+        assert sched_ep._activation_bytes_allocated == 0 and ep_stub.activation_bytes == 50 * 5120
     finally:
         global_vars.reset_global_vars()
