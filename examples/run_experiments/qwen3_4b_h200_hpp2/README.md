@@ -1,6 +1,6 @@
 # Qwen3-4B 在 H200 与 HPP2 上的四项复现实验
 
-四项实验使用同一版 Qwen3-4B，评估纯 H200 服务的预测误差、用 HPP2 替换 Decode FFN 的收益，以及主机与 HPP2 之间的 PCIe 带宽对整机吞吐的影响。服务请求各含 512 个输入 token 和 64 个输出 token。引擎基线为 `fix/pdaf-kernel-gap-and-timing-source` 的 `a1afa39dabdf998c350cbf9119fdef9fafd493c1`。回放可在 CPU 上运行，输入和参考结果均在本目录。
+四项实验使用同一版 Qwen3-4B，评估纯 H200 服务的预测误差、用 HPP2 替换 Decode FFN 的收益，以及主机与 HPP2 之间的 PCIe 带宽对整机吞吐的影响。服务请求各含 512 个输入 token 和 64 个输出 token。当前分支为 `qwen3-4b-pd-af-simulator`（历史参考基线见 `a1afa39dabdf998c350cbf9119fdef9fafd493c1` 与 1210 canonical 表说明）。回放可在 CPU 上运行，输入和参考结果均在本目录。
 
 | 实验 | 对照与方法 | 可以得出的结论 |
 |---|---|---|
@@ -24,7 +24,7 @@ B16、B32、B64 是一次突发有 16、32、64 个服务请求。T32 是一次�
 首次复现时可直接克隆实验分支。若收到的是固定提交的 GitHub 链接，可在克隆后运行 `git switch --detach <链接中的提交号>`，锁定同一份引擎、示例和数据。后续命令均从 Frontier 仓库根目录运行。
 
 ```sh
-git clone --branch fix/pdaf-kernel-gap-and-timing-source https://github.com/AliceKuonjiY/Frontier.git
+git clone --branch qwen3-4b-pd-af-simulator https://github.com/AliceKuonjiY/Frontier.git
 cd Frontier
 git rev-parse HEAD
 ```

@@ -32,6 +32,68 @@ from frontier.types import ClusterType, MeasurementType
 KERNEL_COUNT_STAT = "kernel_count"
 
 
+def resolve_pdaf_cuda_graph_capture_state(
+    batch: Any,
+    cluster_type: ClusterType | None,
+) -> tuple[bool, bool, list[int], list[int]] | None:
+    """Resolve ``(graph_enabled, capture_hit, original_tokens, padded_tokens)`` for a PD-AF batch."""
+    afd_metadata = getattr(batch, "afd_stage_metadata", None) if batch is not None else None
+    if afd_metadata is None or cluster_type not in (
+        ClusterType.DECODE_ATTN,
+        ClusterType.DECODE_FFN,
+    ):
+        return None
+    represents_all_stages = bool(
+        getattr(batch, "afd_stage_represents_all_stages", False)
+    )
+    stage_index = getattr(batch, "afd_stage_idx", None)
+    if cluster_type == ClusterType.DECODE_ATTN:
+        graph_enabled = bool(afd_metadata.attention_use_cuda_graph)
+        configured_sizes = afd_metadata.attention_cudagraph_capture_sizes
+        if represents_all_stages:
+            original_tokens = list(afd_metadata.original_stage_token_lens or [])
+            padded_tokens = list(afd_metadata.padded_stage_token_lens or [])
+        elif stage_index is not None:
+            original_tokens = [
+                int(afd_metadata.original_stage_token_lens[stage_index])
+            ]
+            padded_tokens = [
+                int(afd_metadata.padded_stage_token_lens[stage_index])
+            ]
+        else:
+            original_tokens = [int(afd_metadata.original_total_tokens)]
+            padded_tokens = [int(afd_metadata.padded_total_tokens)]
+    else:
+        graph_enabled = bool(afd_metadata.ffn_use_cuda_graph)
+        configured_sizes = afd_metadata.ffn_cudagraph_capture_sizes
+        if represents_all_stages:
+            original_tokens = [int(afd_metadata.padded_total_tokens)]
+            padded_tokens = [int(afd_metadata.ffn_compute_total_tokens)]
+        elif stage_index is not None:
+            original_tokens = [
+                int(afd_metadata.padded_stage_token_lens[stage_index])
+            ]
+            padded_tokens = [
+                int(afd_metadata.ffn_compute_stage_token_lens[stage_index])
+            ]
+        else:
+            original_tokens = [int(afd_metadata.padded_total_tokens)]
+            padded_tokens = [int(afd_metadata.ffn_compute_total_tokens)]
+    if not graph_enabled:
+        return (False, False, original_tokens, padded_tokens)
+    configured_size_set = {int(size) for size in (configured_sizes or ())}
+    capture_hit = (
+        bool(original_tokens)
+        and len(original_tokens) == len(padded_tokens)
+        and bool(configured_size_set)
+        and all(
+            original >= 0 and padded >= original and padded in configured_size_set
+            for original, padded in zip(original_tokens, padded_tokens)
+        )
+    )
+    return (True, capture_hit, original_tokens, padded_tokens)
+
+
 def kernel_gap_tensor_parallel_size(replica_config: Any, cluster_type: ClusterType | None = None) -> int:
     if cluster_type == ClusterType.DECODE_FFN or getattr(replica_config, "cluster_prefix", None) == "decode_ffn":
         return int(getattr(replica_config, "moe_tensor_parallel_size", getattr(replica_config, "attn_tensor_parallel_size", 1)))
@@ -273,10 +335,49 @@ class KernelGapPricing:
         if self._kernel_count_scopes:
             self._kernel_count_scopes[-1].attention = kernel_count
 
-    def _kernel_gap_execution_mode(self) -> str:
+    def _remap_recorded_kernel_count(
+        self,
+        source_op: str,
+        target_ops: Sequence[str],
+        *,
+        scale: float = 1.0,
+    ) -> None:
+        """Move a recorded compute kernel count (e.g. ``add``) onto concrete residual op(s)."""
+        if not self._kernel_count_scopes:
+            return
+        operators = self._kernel_count_scopes[-1].operators
+        count = operators.pop(source_op, None)
+        if count is None:
+            return
+        for target_op in target_ops:
+            operators[target_op] = operators.get(target_op, 0.0) + count * scale
+
+    def _kernel_gap_execution_mode(
+        self,
+        batch: Any = None,
+        cluster_type: ClusterType | None = None,
+    ) -> str:
         """Select eager vs cuda_graph kernel-gap mode for the active kernel-only step."""
         if global_vars.get_sys_arch() == "pd-af-disaggregation":
-            return "cuda_graph" if global_vars.get_use_cuda_graph() else "eager"
+            if not global_vars.get_use_cuda_graph():
+                return "eager"
+            afd_batch = batch
+            if (
+                afd_batch is not None
+                and getattr(afd_batch, "afd_stage_metadata", None) is None
+                and hasattr(self, "_forward_step_batch")
+            ):
+                afd_batch = self._forward_step_batch(afd_batch)
+            role = (
+                cluster_type
+                if isinstance(cluster_type, ClusterType)
+                else getattr(self, "_cluster_type", None)
+            )
+            state = resolve_pdaf_cuda_graph_capture_state(afd_batch, role)
+            if state is not None:
+                graph_enabled, capture_hit, _, _ = state
+                return "cuda_graph" if (graph_enabled and capture_hit) else "eager"
+            return "cuda_graph"
         # An eager step's device stream runs eager launches; a graph step replays a CUDA graph.
         return (
             "eager"
@@ -291,6 +392,14 @@ class KernelGapPricing:
         with self._counting_kernels() as counts:
             layer = predict_layer(*args, **kwargs)
         if self._active_measurement_type is MeasurementType.KERNEL_ONLY:
-            execution_mode = self._kernel_gap_execution_mode()
+            batch = kwargs.get("batch", args[0] if args else None)
+            cluster_type = kwargs.get(
+                "cluster_type",
+                args[2] if len(args) > 2 else getattr(self, "_cluster_type", None),
+            )
+            execution_mode = self._kernel_gap_execution_mode(
+                batch=batch,
+                cluster_type=cluster_type,
+            )
             layer.add_kernel_gap(self._kernel_gap_ms[execution_mode], counts.attention, counts.operators)
         return layer

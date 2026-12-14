@@ -16,19 +16,25 @@ from frontier.config import (
 )
 from frontier.config.model_config import BaseModelConfig
 from frontier.config.precision_type import PrecisionType
+from frontier.entities.batch import AFDStageMetadata
 from frontier.entities.execution_time import ExecutionTime
 from frontier.entities.stage_execution_time import StageExecutionTime
+from frontier.entities.time_components import CommunicationOperatorTimes
+from frontier.execution_time_predictor import prediction_family_trainers as pft_mod
 from frontier.execution_time_predictor.kernel_gap import (
     KernelGapPricing, describe_kernel_gap_config, kernel_count_column, load_kernel_gap_ms,
+    resolve_pdaf_cuda_graph_capture_state,
 )
+from frontier.execution_time_predictor.moe_dataset_training import MoeDatasetTraining, _validate_moe_columns
+from frontier.execution_time_predictor.prediction_family_trainers import PredictionFamilyTrainers
 from frontier.execution_time_predictor.prediction_model_registry import PredictionModelRegistry
 from frontier.execution_time_predictor.random_forrest_execution_time_predictor import RandomForrestExecutionTimePredictor
 from frontier.execution_time_predictor.shared_prediction_model_manager import ExecutionTimePredictionModelManager
 from frontier.execution_time_predictor.sklearn_execution_time_predictor import SklearnExecutionTimePredictor
 from frontier.execution_time_predictor.sklearn_moe_execution_time_predictor import SklearnMoEExecutionTimePredictor
 from frontier.execution_time_predictor.timing_source import (
-    build_system_metrics_timing_provenance, filter_compute_ops_for_cluster_role,
-    infer_timing_sources_by_op, resolve_compute_target_column,
+    build_system_metrics_timing_provenance, extract_present_compute_ops, filter_compute_ops_for_cluster_role,
+    infer_operator_timing_source, infer_timing_sources_by_op, resolve_compute_target_column,
 )
 from frontier.training.base_trainer import BaseTrainer
 from frontier.types import ClusterType, MeasurementType
@@ -36,6 +42,9 @@ from frontier.types import ClusterType, MeasurementType
 REPO_ROOT = Path(__file__).resolve().parents[2]
 HPP2_CSV = REPO_ROOT / "data/profiling/compute/hpp2/Qwen3-4B/linear_op_kernel_only.csv"
 H200_CSV = REPO_ROOT / "data/profiling/compute/h200/Qwen3-4B/linear_op_kernel_only.csv"
+H200_ATTN_CSV = REPO_ROOT / "data/profiling/compute/h200/Qwen3-4B/attention.csv"
+H200_ATTN_KO_CSV = REPO_ROOT / "data/profiling/compute/h200/Qwen3-4B/attention_kernel_only.csv"
+MOE_TINY_KO_CSV = REPO_ROOT / "data/profiling/compute/h200/Qwen3-30B-A3B-tiny/moe_kernel_only.csv"
 SCRIPT_PATH = REPO_ROOT / "examples/architecture/pd-af-disagg/offline/qwen3_4b_pd_af.sh"
 
 
@@ -302,3 +311,468 @@ def test_qwen3_4b_pd_af_script_sol_bound_and_kernel_gap_flags(tmp_path):
     assert lines[lines.index("--cluster_config_decode_ffn_execution_time_predictor_config_kernel_gap_us") + 1] == "1.5"
     assert _run({"HPP2_SOL_TIMING_BOUND": "bogus"}).returncode == 2
     assert _run({"HPP2_KERNEL_GAP_US": "-1"}).returncode == 2
+
+
+def _make_moe_execution_time(*, add_time: float = 0.05, add_ffn_residual_time: float = 0.0) -> ExecutionTime:
+    zero_args = dict.fromkeys(
+        ("attention_rope_execution_time", "attention_kv_cache_save_execution_time", "attention_decode_execution_time",
+         "attention_prefill_execution_time", "attention_layer_pre_proj_execution_time", "attention_layer_post_proj_execution_time",
+         "attn_norm_time", "mlp_norm_time", "tensor_parallel_communication_time", "pipeline_parallel_communication_time",
+         "moe_shuffling_time", "schedule_time", "sampler_e2e_time", "prepare_inputs_e2e_time",
+         "process_model_outputs_time", "ray_comm_time"), 0.0,
+    )
+    return ExecutionTime(
+        num_layers_per_pipeline_stage=1,
+        is_moe=True,
+        add_time=add_time,
+        add_ffn_residual_time=add_ffn_residual_time,
+        expert_parallel_communication_time=0.5,
+        communication_operator_times=CommunicationOperatorTimes(
+            {"expert_parallel_alltoall_dispatch": 0.2, "expert_parallel_alltoall_combine": 0.3}
+        ),
+        moe_gating_time=0.1,
+        moe_gating_linear_time=0.1,
+        moe_grouped_gemm_time=0.5,
+        **zero_args,
+    )
+
+
+def test_non_fused_moe_residual_add_remaps_kernel_gap_without_error(monkeypatch):
+    """P0 fix: non-fused-residual MoE remaps 'add' onto concrete EP residual phase op(s)."""
+    # Without remapping, a raw 'add' count crashes MoE add_kernel_gap().
+    raw_layer = _make_moe_execution_time()
+    with pytest.raises(ValueError, match=r"No EP phase of a MoE layer runs operators \['add'\]"):
+        raw_layer.add_kernel_gap(0.002, 0.0, {"moe_gating_linear": 2.0, "moe_grouped_gemm": 3.0, "add": 1.0})
+
+    class _Pricing(KernelGapPricing):
+        _is_event_measurement_type = staticmethod(SklearnExecutionTimePredictor._is_event_measurement_type)
+        _measurement_family_name = staticmethod(SklearnExecutionTimePredictor._measurement_family_name)
+        _kernel_gap_ms = {"eager": 0.002, "cuda_graph": 0.0005}
+        _active_measurement_type = MeasurementType.KERNEL_ONLY
+        _step_measurement_type = MeasurementType.KERNEL_ONLY
+        _runtime_cache = defaultdict(lambda: defaultdict(dict))
+
+    monkeypatch.setattr(global_vars, "get_sys_arch", lambda: "pd-af-disaggregation")
+    monkeypatch.setattr(global_vars, "get_use_cuda_graph", lambda: False)
+    pricing = _Pricing()
+
+    def _run_with_remap(target_ops: tuple[str, ...], *, scale: float = 1.0) -> ExecutionTime:
+        def _predict(_batch, _stage, _cluster):
+            pricing._kernel_count_scopes[-1].operators["moe_gating_linear"] = 2.0
+            pricing._kernel_count_scopes[-1].operators["moe_grouped_gemm"] = 3.0
+            pricing._kernel_count_scopes[-1].operators["add"] = 1.0
+            pricing._remap_recorded_kernel_count("add", target_ops, scale=scale)
+            return _make_moe_execution_time()
+
+        return pricing._predict_layer_with_kernel_gap(_predict, None, 0, ClusterType.DECODE_FFN)
+
+    # DECODE_FFN MoE: residual add runs once in post_combine (1 kernel).
+    ffn_layer = _run_with_remap(("add_ffn_residual",))
+    assert ffn_layer.moe_phase_kernel_gap_time("pre_dispatch") == pytest.approx(3.0 * 0.002)
+    assert ffn_layer.moe_phase_kernel_gap_time("routed_compute") == pytest.approx(4.0 * 0.002)
+    assert ffn_layer.moe_phase_kernel_gap_time("post_combine") == pytest.approx(1.0 * 0.002)
+    assert ffn_layer.kernel_gap_time == pytest.approx(8.0 * 0.002)
+
+    # Co-location/PDD MoE STANDARD: 0.5 each across pre_dispatch and post_combine (total 1.0 add kernel).
+    coloc_layer = _run_with_remap(("add_attn_residual", "add_ffn_residual"), scale=0.5)
+    assert coloc_layer.moe_phase_kernel_gap_time("pre_dispatch") == pytest.approx(3.5 * 0.002)
+    assert coloc_layer.moe_phase_kernel_gap_time("post_combine") == pytest.approx(0.5 * 0.002)
+    assert coloc_layer.kernel_gap_time == pytest.approx(8.0 * 0.002)
+
+    # Disaggregated PREFILL MoE: two residual adds (1.0 each).
+    prefill_layer = _run_with_remap(("add_attn_residual", "add_ffn_residual"), scale=1.0)
+    assert prefill_layer.moe_phase_kernel_gap_time("pre_dispatch") == pytest.approx(4.0 * 0.002)
+    assert prefill_layer.moe_phase_kernel_gap_time("post_combine") == pytest.approx(1.0 * 0.002)
+    assert prefill_layer.kernel_gap_time == pytest.approx(9.0 * 0.002)
+
+
+def test_pdaf_kernel_gap_uses_eager_rate_on_cuda_graph_capture_miss(monkeypatch):
+    """High fix: PD-AF batches exceeding max capture size fall back to eager gap rate."""
+    class _Pricing(KernelGapPricing):
+        _is_event_measurement_type = staticmethod(SklearnExecutionTimePredictor._is_event_measurement_type)
+        _kernel_gap_ms = {"eager": 0.002, "cuda_graph": 0.0005}
+        _active_measurement_type = MeasurementType.KERNEL_ONLY
+        _step_measurement_type = MeasurementType.KERNEL_ONLY
+        _runtime_cache = defaultdict(lambda: defaultdict(dict))
+
+    monkeypatch.setattr(global_vars, "get_sys_arch", lambda: "pd-af-disaggregation")
+    monkeypatch.setattr(global_vars, "get_use_cuda_graph", lambda: True)
+    pricing = _Pricing()
+
+    hit_meta = AFDStageMetadata.from_batch_params(
+        num_reqs=8, num_tokens_per_req=[1] * 8, num_stages=1,
+        use_cuda_graph=True, cudagraph_capture_sizes=[8, 16, 32],
+        ffn_use_cuda_graph=True, ffn_cudagraph_capture_sizes=[8, 16, 32],
+    )
+    miss_meta = AFDStageMetadata.from_batch_params(
+        num_reqs=64, num_tokens_per_req=[1] * 64, num_stages=1,
+        use_cuda_graph=True, cudagraph_capture_sizes=[8, 16, 32],
+        ffn_use_cuda_graph=True, ffn_cudagraph_capture_sizes=[8, 16, 32],
+    )
+    ffn_off_meta = AFDStageMetadata.from_batch_params(
+        num_reqs=8, num_tokens_per_req=[1] * 8, num_stages=1,
+        use_cuda_graph=True, cudagraph_capture_sizes=[8, 16, 32],
+        ffn_use_cuda_graph=False, ffn_cudagraph_capture_sizes=[8, 16, 32],
+    )
+    hit_batch = SimpleNamespace(id=1, afd_stage_metadata=hit_meta, afd_stage_idx=0, afd_stage_represents_all_stages=False)
+    miss_batch = SimpleNamespace(id=2, afd_stage_metadata=miss_meta, afd_stage_idx=0, afd_stage_represents_all_stages=False)
+    ffn_off_batch = SimpleNamespace(id=3, afd_stage_metadata=ffn_off_meta, afd_stage_idx=0, afd_stage_represents_all_stages=False)
+
+    assert resolve_pdaf_cuda_graph_capture_state(hit_batch, ClusterType.DECODE_ATTN)[:2] == (True, True)
+    assert resolve_pdaf_cuda_graph_capture_state(miss_batch, ClusterType.DECODE_FFN)[:2] == (True, False)
+    assert pricing._kernel_gap_execution_mode(hit_batch, ClusterType.DECODE_ATTN) == "cuda_graph"
+    assert pricing._kernel_gap_execution_mode(hit_batch, ClusterType.DECODE_FFN) == "cuda_graph"
+    assert pricing._kernel_gap_execution_mode(miss_batch, ClusterType.DECODE_ATTN) == "eager"
+    assert pricing._kernel_gap_execution_mode(miss_batch, ClusterType.DECODE_FFN) == "eager"
+    assert pricing._kernel_gap_execution_mode(ffn_off_batch, ClusterType.DECODE_ATTN) == "cuda_graph"
+    assert pricing._kernel_gap_execution_mode(ffn_off_batch, ClusterType.DECODE_FFN) == "eager"
+
+    zero_args = dict.fromkeys(
+        ("attention_rope_execution_time", "attention_kv_cache_save_execution_time", "attention_decode_execution_time",
+         "attention_prefill_execution_time", "attention_layer_pre_proj_execution_time", "attention_layer_post_proj_execution_time",
+         "attn_norm_time", "mlp_norm_time", "add_time", "pipeline_parallel_communication_time", "expert_parallel_communication_time",
+         "moe_gating_time", "moe_shuffling_time", "schedule_time", "sampler_e2e_time", "prepare_inputs_e2e_time",
+         "process_model_outputs_time", "ray_comm_time"), 0.0,
+    )
+
+    def _predict_dense(_batch, _stage, _cluster):
+        pricing._kernel_count_scopes[-1].operators.update({"mlp_up_proj": 1.0, "mlp_act": 1.0, "mlp_down_proj": 1.0})
+        return ExecutionTime(
+            num_layers_per_pipeline_stage=1, tensor_parallel_communication_time=0.01, is_moe=False,
+            mlp_layer_up_proj_execution_time=0.1, mlp_layer_down_proj_execution_time=0.1,
+            mlp_layer_act_execution_time=0.05, moe_tensor_parallel_allreduce_time=0.01, **zero_args,
+        )
+
+    hit_layer = pricing._predict_layer_with_kernel_gap(_predict_dense, hit_batch, 0, ClusterType.DECODE_FFN)
+    miss_layer = pricing._predict_layer_with_kernel_gap(_predict_dense, miss_batch, 0, ClusterType.DECODE_FFN)
+    assert hit_layer.kernel_gap_time == pytest.approx(4.0 * 0.0005)
+    assert miss_layer.kernel_gap_time == pytest.approx(4.0 * 0.002)
+
+
+def test_infer_operator_timing_source_ignores_declared_measured_under_sol_bounds():
+    """High fix: explicit roofline/serial bounds always label analytical SOL, never 'measured'."""
+    df = pd.DataFrame({
+        "num_tokens": [8],
+        "timing_source": ["measured"],
+        "mlp_up_proj_median_source": ["measured"],
+        "mlp_act_median_source": ["measured"],
+        "time_stats.mlp_up_proj.median": [0.1],
+        "time_stats.mlp_act.median": [0.01],
+        "roofline.mlp_up_proj.rank_fp16_roofline_ms": [0.05],
+        "roofline.mlp_up_proj.rank_fp16_serial_ms": [0.08],
+        "roofline.mlp_act.rank_dm_ms": [0.005],
+    })
+    assert infer_operator_timing_source(df, "mlp_up_proj", sol_timing_bound="default") == "measured"
+    assert infer_operator_timing_source(df, "mlp_up_proj", sol_timing_bound="roofline") == "estimated_sol"
+    assert infer_operator_timing_source(df, "mlp_up_proj", sol_timing_bound="serial") == "estimated_sol_serial"
+    assert infer_operator_timing_source(df, "mlp_act", sol_timing_bound="roofline") == "estimated_sol"
+    assert infer_operator_timing_source(df, "mlp_act", sol_timing_bound="serial") == "estimated_sol"
+
+    df_serial_declared = df.assign(mlp_up_proj_median_source="estimated_sol_serial")
+    assert infer_operator_timing_source(df_serial_declared, "mlp_up_proj", sol_timing_bound="roofline") == "estimated_sol"
+
+
+def test_quantization_manager_aggregates_and_shared_predictor_registers_all_enabled_families(tmp_path, monkeypatch):
+    """High fix: aggregate per-cluster sources and register all enabled measurement families."""
+    QuantizationManager.reset()
+    try:
+        qm, model_cfg = QuantizationManager(), BaseModelConfig.create_from_name("Qwen3-4B")
+        qm.configure_from_model_config(model_cfg)
+        sig = model_cfg.get_quant_signature()
+        # Order-independent aggregation: measured must not overwrite estimated_sol.
+        qm.register_profiling_metadata(
+            ["mlp_up_proj"], PrecisionType.FP8, sig, sig, "ko.csv",
+            timing_source_by_op={"mlp_up_proj": "estimated_sol"}, cluster_type=ClusterType.MONOLITHIC,
+        )
+        qm.register_profiling_metadata(
+            ["mlp_up_proj"], PrecisionType.FP8, sig, sig, "eager.csv",
+            timing_source_by_op={"mlp_up_proj": "measured"}, cluster_type=ClusterType.MONOLITHIC,
+        )
+        assert qm.get_cluster_operation_timing_sources()["MONOLITHIC"]["mlp_up_proj"] == "estimated_sol"
+
+        # Shared model_manager predictor registers both CUDA_EVENT (measured) and KERNEL_ONLY (estimated_sol).
+        QuantizationManager.reset()
+        qm = QuantizationManager()
+        qm.configure_from_model_config(model_cfg)
+        base_df = pd.read_csv(H200_CSV)
+        eager_csv = tmp_path / "linear_op_eager.csv"
+        ko_csv = tmp_path / "linear_op_ko_sol.csv"
+        base_df.assign(measurement_type="CUDA_EVENT").to_csv(eager_csv, index=False)
+        base_df.assign(measurement_type="KERNEL_ONLY", timing_source="estimated_sol").to_csv(ko_csv, index=False)
+
+        monkeypatch.setattr(global_vars, "get_sys_arch", lambda: "co-location")
+        monkeypatch.setattr(global_vars, "get_decode_cuda_graph_mode", lambda: "full_decode_only")
+        monkeypatch.setattr(global_vars, "get_use_cuda_graph", lambda: False)
+
+        class _FakeModelManager:
+            def get_gdn_predictor(self, _cluster_type):
+                return None
+
+            def get_models(self):
+                return {"eager": {}, "device_event": {}, "kernel_only": {}}
+
+            def get_models_for_cluster(self, _cluster_type):
+                return {"eager": {}, "device_event": {}, "kernel_only": {}}
+
+        replica_cfg = ReplicaConfig(
+            model_name="Qwen3-4B", device="h200", network_device="h200_dgx",
+            num_pipeline_stages=1, attn_tensor_parallel_size=8, moe_tensor_parallel_size=8,
+            moe_expert_parallel_size=1, total_expert_num=1, router_topk=1,
+        )
+        pred_cfg = RandomForrestExecutionTimePredictorConfig(
+            enable_dummy_mode=False,
+            skip_cpu_overhead_modeling=True,
+            linear_op_input_file=str(eager_csv),
+            linear_op_kernel_only_input_file=str(ko_csv),
+            atten_input_file=str(H200_ATTN_CSV),
+            atten_kernel_only_input_file=str(H200_ATTN_KO_CSV),
+            kernel_gap_input_file="",
+        )
+        metrics_cfg = MetricsConfig(cache_dir=str(tmp_path / "cache"), output_dir=str(tmp_path / "out"), write_metrics=False)
+        pred = RandomForrestExecutionTimePredictor(
+            predictor_config=pred_cfg, replica_config=replica_cfg,
+            replica_scheduler_config=SarathiSchedulerConfig(), metrics_config=metrics_cfg,
+            cluster_type=ClusterType.MONOLITHIC, model_manager=_FakeModelManager(),
+        )
+        assert pred._active_measurement_type == MeasurementType.CUDA_EVENT
+        prov = build_system_metrics_timing_provenance(
+            {ClusterType.MONOLITHIC: SimpleNamespace(replica_config=replica_cfg, execution_time_predictor_config=pred_cfg)},
+            qm, sys_arch="co-location",
+        )
+        assert prov["timing_source_summary"]["contains_estimated_sol"] is True
+        assert prov["timing_source_summary"]["by_cluster"]["MONOLITHIC"]["operators"]["mlp_up_proj"] == "estimated_sol"
+    finally:
+        QuantizationManager.reset()
+
+
+def test_sol_timing_bound_roofline_only_csv_moe_and_attn_extra_ops(tmp_path, monkeypatch):
+    """High fix: roofline-only compute CSVs, standalone/shared MoE SOL targets, and attn MTP/extra ops."""
+    # 1. Roofline-only compute CSV (no time_stats.*.median columns) in standalone predictor.
+    hpp2_df = pd.read_csv(HPP2_CSV)
+    roofline_only_df = hpp2_df.drop(
+        columns=[c for c in hpp2_df.columns if c.startswith("time_stats.") and c.endswith(".median")]
+    )
+    assert extract_present_compute_ops(roofline_only_df, "serial") >= {"mlp_up_proj", "mlp_down_proj", "mlp_act"}
+    assert infer_timing_sources_by_op(
+        roofline_only_df, ["mlp_up_proj", "mlp_down_proj", "mlp_act"], sol_timing_bound="serial"
+    ) == {"mlp_up_proj": "estimated_sol_serial", "mlp_down_proj": "estimated_sol_serial", "mlp_act": "estimated_sol"}
+
+    roofline_csv = tmp_path / "hpp2_roofline_only.csv"
+    roofline_only_df.to_csv(roofline_csv, index=False)
+    monkeypatch.setattr(global_vars, "get_sys_arch", lambda: "pd-af-disaggregation")
+    QuantizationManager.reset()
+    try:
+        replica_cfg = ReplicaConfig(
+            model_name="Qwen3-4B", device="hpp2", network_device="hpp2_16rank", cluster_prefix="decode_ffn",
+            num_pipeline_stages=1, attn_tensor_parallel_size=1, moe_tensor_parallel_size=16,
+            moe_expert_parallel_size=1, total_expert_num=1, router_topk=1,
+            streamed_ffn_layers=2, usable_memory_mb=170.0, planning_overhead_mb=10.0, memory_margin_fraction=0.0,
+        )
+        pred_cfg = RandomForrestExecutionTimePredictorConfig(
+            sol_timing_bound="serial", kernel_gap_us=1.0, k_fold_cv_splits=2,
+            num_estimators=[10], max_depth=[4], min_samples_split=[2],
+            skip_cpu_overhead_modeling=True, linear_op_kernel_only_input_file=str(roofline_csv),
+        )
+        metrics_cfg = MetricsConfig(cache_dir=str(tmp_path / "c_ro"), output_dir=str(tmp_path / "o_ro"), write_metrics=False)
+        pred = RandomForrestExecutionTimePredictor(
+            predictor_config=pred_cfg, replica_config=replica_cfg, replica_scheduler_config=SarathiSchedulerConfig(),
+            metrics_config=metrics_cfg, cluster_type=ClusterType.DECODE_FFN, model_manager=None,
+        )
+        assert set(pred._models_kernel_only) >= {"mlp_up_proj", "mlp_down_proj", "mlp_act"}
+        rows = {r["operation"]: r for r in QuantizationManager().get_operation_precision_metadata()}
+        assert rows["mlp_up_proj"]["timing_source"] == "estimated_sol_serial"
+        assert rows["mlp_act"]["timing_source"] == "estimated_sol"
+    finally:
+        QuantizationManager.reset()
+
+    # 2. Standalone MoE training + _register_profiling_metadata_from_file on _moe_input_file with sol_timing_bound='serial'.
+    moe_raw = pd.read_csv(MOE_TINY_KO_CSV)
+    moe_slice = moe_raw[
+        (moe_raw["num_tensor_parallel_workers"] == 1)
+        & (moe_raw["expert_parallel_size"] == 1)
+        & (moe_raw["gating_runtime_context"] == "standalone_legacy")
+    ].head(4).copy()
+    for op in ("moe_gating_linear", "moe_gating_routing_topk", "moe_shuffling", "moe_grouped_gemm"):
+        moe_slice[f"roofline.{op}.rank_fp16_serial_ms"] = moe_slice[f"time_stats.{op}.median"] * 2.0
+    moe_roofline_only = moe_slice.drop(
+        columns=[c for c in moe_slice.columns if c.startswith("time_stats.") and c.endswith(".median")]
+    )
+    _validate_moe_columns(moe_roofline_only, sol_timing_bound="serial")
+    with pytest.raises(ValueError, match="sol_timing_bound='serial'"):
+        _validate_moe_columns(moe_raw.head(2), sol_timing_bound="serial")
+
+    moe_csv = tmp_path / "moe_serial.csv"
+    moe_roofline_only.to_csv(moe_csv, index=False)
+    QuantizationManager.reset()
+    try:
+        moe_model_cfg = BaseModelConfig.create_from_name("Qwen3-30B-A3B-tiny")
+        qm = QuantizationManager()
+        qm.configure_from_model_config(moe_model_cfg)
+        trained_targets: dict[str, str] = {}
+
+        class _StandaloneMoeStub(MoeDatasetTraining, SklearnExecutionTimePredictor):
+            def _get_estimator(self):
+                return None
+
+            def _get_grid_search_params(self):
+                return {}
+
+            def _train_model(self, model_name, df, feature_cols, target_col):
+                trained_targets[model_name] = target_col
+                return SimpleNamespace()
+
+        stub = object.__new__(_StandaloneMoeStub)
+        stub._moe_input_file = str(moe_csv)
+        stub._compute_input_file = ""
+        stub._model_config = moe_model_cfg
+        stub._replica_config = SimpleNamespace(
+            model_name="Qwen3-30B-A3B-tiny",
+            moe_tensor_parallel_size=1,
+            moe_expert_parallel_size=1,
+            attn_tensor_parallel_size=1,
+            moe_routing_distribution_type="balanced",
+        )
+        stub._config = SimpleNamespace(sol_timing_bound="serial")
+        stub._cluster_type = ClusterType.DECODE_FFN
+        stub._active_measurement_type = MeasurementType.KERNEL_ONLY
+        stub._get_moe_op_tp_key = lambda *_a, **_k: 1
+        stub._is_moe_op_ep_agnostic = lambda op: op in ("moe_gating_linear", "moe_gating_routing_topk")
+        stub._get_requested_moe_gating_routing_runtime_path = lambda: "standard_fused_topk"
+
+        stub._train_moe_models()
+        assert trained_targets == {
+            "moe_gating_linear": "roofline.moe_gating_linear.rank_fp16_serial_ms",
+            "moe_gating_routing_topk": "roofline.moe_gating_routing_topk.rank_fp16_serial_ms",
+            "moe_shuffling": "roofline.moe_shuffling.rank_fp16_serial_ms",
+            "moe_grouped_gemm": "roofline.moe_grouped_gemm.rank_fp16_serial_ms",
+        }
+        assert qm.get_cluster_operation_timing_sources()["DECODE_FFN"]["moe_grouped_gemm"] == "estimated_sol_serial"
+
+        # Shared-manager metadata registration path for _moe_input_file also applies sol_timing_bound.
+        qm.clear_timing_sources()
+        stub._register_profiling_metadata_from_file(
+            str(moe_csv),
+            ["moe_gating_linear", "moe_gating_linear__prefill_hot", "moe_grouped_gemm"],
+        )
+        cluster_sources = qm.get_cluster_operation_timing_sources()["DECODE_FFN"]
+        assert cluster_sources["moe_gating_linear"] == "estimated_sol_serial"
+        assert cluster_sources["moe_grouped_gemm"] == "estimated_sol_serial"
+    finally:
+        QuantizationManager.reset()
+
+    # 3. Shared-manager _train_attn_models_for_cluster uses sol_timing_bound for MTP & predictor_attention_extra_ops.
+    attn_lin_csv = tmp_path / "attn_serial_only.csv"
+    attn_ops = ("input_layernorm", "attn_pre_proj", "attn_post_proj", "attn_rope", "mtp_fusion_proj", "lm_head_linear", "attn_inter_norm")
+    attn_df = pd.DataFrame({
+        "num_tokens": [8, 16],
+        "num_tensor_parallel_workers": [1, 1],
+        **{f"roofline.{op}.rank_fp16_serial_ms": [0.01, 0.02] for op in attn_ops},
+    })
+    attn_df.to_csv(attn_lin_csv, index=False)
+
+    recorded_attn_targets: dict[str, str] = {}
+
+    class _AttnTrainerStub(PredictionFamilyTrainers):
+        _active_measurement_type = MeasurementType.KERNEL_ONLY
+
+        @staticmethod
+        def _measurement_family_name(_mt):
+            return "kernel_only"
+
+        def _get_linear_op_tp_key(self, *_a, **_k):
+            return 1
+
+        def _load_linear_op_df(self, path, _tp, **_k):
+            return pd.read_csv(path)
+
+        def _train_single_model(self, model_name, df, feature_cols, target_col, **_k):
+            recorded_attn_targets[model_name] = target_col
+            return SimpleNamespace()
+
+    monkeypatch.setattr(pft_mod, "is_target_embedded_mtp_enabled", lambda _cfg: True)
+    monkeypatch.setattr(
+        pft_mod,
+        "_resolve_model_architecture_profile",
+        lambda _mc: SimpleNamespace(profile_id="test_profile", predictor_attention_extra_ops=("attn_inter_norm",)),
+    )
+    monkeypatch.setattr(pft_mod, "_resolve_model_architecture_profile_id", lambda _mc: "test_profile")
+    trainer = _AttnTrainerStub()
+    rep_cfg = SimpleNamespace(
+        device="hpp2", model_name="Qwen3-4B", attn_tensor_parallel_size=1,
+        model_config=SimpleNamespace(get_model_arch=lambda: "generic", use_qk_norm=False),
+        speculative_decoding_config=SimpleNamespace(enabled=True),
+    )
+    with pytest.raises(FileNotFoundError, match="stop_before_attn.csv"):
+        trainer._train_attn_models_for_cluster(
+            ClusterType.DECODE_ATTN,
+            rep_cfg,
+            RandomForrestExecutionTimePredictorConfig(sol_timing_bound="serial"),
+            SimpleNamespace(block_size=16),
+            str(attn_lin_csv),
+            str(tmp_path / "stop_before_attn.csv"),
+            trained_model_signatures=set(),
+        )
+    for op in attn_ops:
+        assert recorded_attn_targets[op] == f"roofline.{op}.rank_fp16_serial_ms"
+
+
+def test_shared_ffn_trainer_skips_post_attention_layernorm_for_decode_ffn(tmp_path):
+    """High fix: DECODE_FFN does not load/train DECODE_ATTN-owned post_attention_layernorm."""
+    hpp2_df = pd.read_csv(HPP2_CSV)
+    ffn_only_df = hpp2_df.drop(columns=[c for c in hpp2_df.columns if "post_attention_layernorm" in c])
+    ffn_only_csv = tmp_path / "hpp2_ffn_only.csv"
+    ffn_only_df.to_csv(ffn_only_csv, index=False)
+
+    trained: list[tuple[ClusterType, str, str]] = []
+
+    class _FfnTrainerStub(PredictionFamilyTrainers):
+        _active_measurement_type = MeasurementType.KERNEL_ONLY
+
+        @staticmethod
+        def _measurement_family_name(_mt):
+            return "kernel_only"
+
+        def _get_ffn_tp_key(self, *_a, **_k):
+            return 16
+
+        def _get_linear_op_tp_key(self, *_a, **_k):
+            return 16
+
+        def _resolve_typed_layer_contract(self, *_a, **_k):
+            return None
+
+        def _get_ffn_contract_signature(self, *_a, **_k):
+            return "none"
+
+        def _load_linear_op_df(self, path, _tp, **_k):
+            return pd.read_csv(path)
+
+        def _train_single_model(self, model_name, df, feature_cols, target_col, training_context=None, **_k):
+            trained.append((training_context["cluster_type"], model_name, target_col))
+            return SimpleNamespace()
+
+    trainer = _FfnTrainerStub()
+    rep_cfg = SimpleNamespace(
+        device="hpp2", model_name="Qwen3-4B", attn_tensor_parallel_size=8, moe_tensor_parallel_size=16,
+        model_config=SimpleNamespace(
+            get_model_arch=lambda: "generic", is_moe=False, post_attn_norm=True,
+            use_qk_norm=True, supports_share_expert=lambda: False,
+        ),
+    )
+    pred_cfg = RandomForrestExecutionTimePredictorConfig(sol_timing_bound="serial", kernel_gap_us=1.0)
+    sigs: set[str] = set()
+
+    ffn_models = trainer._train_ffn_models_for_cluster(
+        ClusterType.DECODE_FFN, rep_cfg, pred_cfg, str(ffn_only_csv), "",
+        is_moe_model=False, trained_model_signatures=sigs,
+    )
+    assert set(ffn_models) == {"mlp_up_proj", "mlp_down_proj", "mlp_act"}
+    assert "post_attention_layernorm" not in ffn_models
+
+    # PREFILL still trains post_attention_layernorm and uses a distinct signature from DECODE_FFN.
+    prefill_models = trainer._train_ffn_models_for_cluster(
+        ClusterType.PREFILL, rep_cfg, pred_cfg, str(HPP2_CSV), "",
+        is_moe_model=False, trained_model_signatures=sigs,
+    )
+    assert "post_attention_layernorm" in prefill_models
+    assert any(op == "post_attention_layernorm" for _c, op, _t in trained)

@@ -32,6 +32,31 @@ def extract_present_median_ops(df: pd.DataFrame) -> set[str]:
     return {c[11:-7] for c in df.columns if c.startswith("time_stats.") and c.endswith(".median")}
 
 
+def extract_present_roofline_ops(df: pd.DataFrame, sol_timing_bound: str = "default") -> set[str]:
+    bound = normalize_sol_timing_bound(sol_timing_bound)
+    if bound == "default":
+        return set()
+    suffix = ".rank_fp16_serial_ms" if bound == "serial" else ".rank_fp16_roofline_ms"
+    ops: set[str] = set()
+    for col in df.columns:
+        if not col.startswith("roofline."):
+            continue
+        if col.endswith(suffix) and not df[col].isna().all():
+            ops.add(col[len("roofline.") : -len(suffix)])
+        elif col.endswith(".rank_dm_ms") and not df[col].isna().all():
+            op = col[len("roofline.") : -len(".rank_dm_ms")]
+            if f"roofline.{op}.rank_fp16_compute_ms" not in df.columns:
+                ops.add(op)
+    return ops
+
+
+def extract_present_compute_ops(df: pd.DataFrame, sol_timing_bound: str = "default") -> set[str]:
+    bound = normalize_sol_timing_bound(sol_timing_bound)
+    if bound == "default":
+        return extract_present_median_ops(df)
+    return extract_present_median_ops(df) | extract_present_roofline_ops(df, bound)
+
+
 def filter_compute_ops_for_cluster_role(
     operation_names: Sequence[str], cluster_type: ClusterType | None, *, sys_arch: str
 ) -> list[str]:
@@ -83,10 +108,14 @@ def infer_operator_timing_source(
 ) -> str:
     """Infer the timing-source label for one operator in a profiling DataFrame."""
     bound = normalize_sol_timing_bound(sol_timing_bound)
-    declared = _single_source_value(df, f"{op_name}_median_source", file_path=file_path) or _single_source_value(df, "timing_source", file_path=file_path)
     if bound != "default":
         target = resolve_compute_target_column(df, op_name, bound, file_path=file_path)
-        return TIMING_SOURCE_ESTIMATED_SOL_SERIAL if target.endswith(".rank_fp16_serial_ms") else (declared or TIMING_SOURCE_ESTIMATED_SOL)
+        return (
+            TIMING_SOURCE_ESTIMATED_SOL_SERIAL
+            if target.endswith(".rank_fp16_serial_ms")
+            else TIMING_SOURCE_ESTIMATED_SOL
+        )
+    declared = _single_source_value(df, f"{op_name}_median_source", file_path=file_path) or _single_source_value(df, "timing_source", file_path=file_path)
     if declared is not None:
         return declared
     count_col = f"time_stats.{op_name}.count"
@@ -99,19 +128,24 @@ def infer_timing_sources_by_op(
     df: pd.DataFrame, operation_names: Sequence[str], *, sol_timing_bound: str = "default", file_path: str = ""
 ) -> dict[str, str]:
     bound = normalize_sol_timing_bound(sol_timing_bound)
-    present = extract_present_median_ops(df)
+    present = extract_present_compute_ops(df, bound)
     return {op: infer_operator_timing_source(df, op, sol_timing_bound=bound, file_path=file_path) for op in operation_names if op in present}
 
 
 def prepare_compute_metadata_registration(
     df: pd.DataFrame, file_path: str, operation_names: Sequence[str], metadata: Any,
     *, cluster_type: ClusterType | None, sys_arch: str, sol_timing_bound: str = "default",
+    filter_by_cluster_role: bool = True,
 ) -> tuple[list[str], Any]:
     """Filter compute ops by cluster role/presence and apply SOL timing-source labels."""
-    role_ops = filter_compute_ops_for_cluster_role(operation_names, cluster_type, sys_arch=sys_arch)
-    present = extract_present_median_ops(df)
-    ops = [op for op in role_ops if op in present] if present else role_ops
     bound = normalize_sol_timing_bound(sol_timing_bound)
+    role_ops = (
+        filter_compute_ops_for_cluster_role(operation_names, cluster_type, sys_arch=sys_arch)
+        if filter_by_cluster_role
+        else list(operation_names)
+    )
+    present = extract_present_compute_ops(df, bound)
+    ops = [op for op in role_ops if op in present] if present else role_ops
     if bound != "default" and is_dataclass(metadata) and ops:
         metadata = replace(metadata, timing_source_by_op=infer_timing_sources_by_op(df, ops, sol_timing_bound=bound, file_path=file_path))
     return ops, metadata

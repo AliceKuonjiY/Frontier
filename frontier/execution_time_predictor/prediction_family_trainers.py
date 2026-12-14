@@ -143,6 +143,10 @@ class PredictionFamilyTrainers(KernelCountTraining):
             replica_config,
             is_moe_model,
         )
+        train_post_attn_norm = (
+            cluster_type != ClusterType.DECODE_FFN
+            and bool(getattr(model_config, "post_attn_norm", True))
+        )
         active_measurement_type = getattr(
             self, "_active_measurement_type", MeasurementType.CUDA_EVENT
         )
@@ -153,6 +157,7 @@ class PredictionFamilyTrainers(KernelCountTraining):
             f"ffn_{replica_config.device}_{replica_config.model_name}_{tp_size}"
             f"_moe{is_moe_model}_arch_profile{architecture_profile_id}"
             f"_layer_contracts{typed_contract_hash}"
+            f"_postnorm{int(train_post_attn_norm)}"
             f"_family{self._measurement_family_name(active_measurement_type)}"
             f"{variant_suffix}"
         )
@@ -505,33 +510,42 @@ class PredictionFamilyTrainers(KernelCountTraining):
             )
 
         # Pre-FFN normalization (post_attention_layernorm) - always from linear_op.csv
-        if not os.path.exists(linear_ops_file):
-            raise FileNotFoundError(f"Linear ops input file {linear_ops_file} not found for post_attention_layernorm")
-        layernorm_tp_key = self._get_linear_op_tp_key(
-            "post_attention_layernorm",
-            cluster_type,
-            replica_config,
-            is_moe_model,
-        )
-        linear_ops_df = self._load_linear_op_df(linear_ops_file, layernorm_tp_key)
-        layernorm_context = dict(training_context)
-        layernorm_context["input_file"] = linear_ops_file
-        layernorm_context["tensor_parallel_size"] = layernorm_tp_key
-
-        layernorm_model_name = "post_attention_layernorm"
-        layernorm_signature = f"{layernorm_model_name}_{ffn_signature}"
-        if layernorm_signature not in trained_model_signatures:
-            layernorm_target_col = self._compute_target_col(linear_ops_df, layernorm_model_name, execution_time_predictor_config, linear_ops_file)
-            models[layernorm_model_name] = self._train_single_model(
-                model_name=layernorm_model_name,
-                df=linear_ops_df,
-                feature_cols=["num_tokens"],
-                target_col=layernorm_target_col,
-                execution_time_predictor_config=execution_time_predictor_config,
-                training_context=layernorm_context,
+        # In PD-AF, DECODE_ATTN owns post_attention_layernorm and DECODE_FFN skips it at runtime.
+        if train_post_attn_norm:
+            if not os.path.exists(linear_ops_file):
+                raise FileNotFoundError(
+                    f"Linear ops input file {linear_ops_file} not found for post_attention_layernorm"
+                )
+            layernorm_tp_key = self._get_linear_op_tp_key(
+                "post_attention_layernorm",
+                cluster_type,
+                replica_config,
+                is_moe_model,
             )
-            trained_model_signatures.add(layernorm_signature)
-            logger.info(f"Trained {layernorm_model_name} for {cluster_type}")
+            linear_ops_df = self._load_linear_op_df(linear_ops_file, layernorm_tp_key)
+            layernorm_context = dict(training_context)
+            layernorm_context["input_file"] = linear_ops_file
+            layernorm_context["tensor_parallel_size"] = layernorm_tp_key
+
+            layernorm_model_name = "post_attention_layernorm"
+            layernorm_signature = f"{layernorm_model_name}_{ffn_signature}"
+            if layernorm_signature not in trained_model_signatures:
+                layernorm_target_col = self._compute_target_col(
+                    linear_ops_df,
+                    layernorm_model_name,
+                    execution_time_predictor_config,
+                    linear_ops_file,
+                )
+                models[layernorm_model_name] = self._train_single_model(
+                    model_name=layernorm_model_name,
+                    df=linear_ops_df,
+                    feature_cols=["num_tokens"],
+                    target_col=layernorm_target_col,
+                    execution_time_predictor_config=execution_time_predictor_config,
+                    training_context=layernorm_context,
+                )
+                trained_model_signatures.add(layernorm_signature)
+                logger.info(f"Trained {layernorm_model_name} for {cluster_type}")
 
         # Mark this FFN configuration as trained
         trained_model_signatures.add(ffn_signature)
@@ -828,7 +842,12 @@ class PredictionFamilyTrainers(KernelCountTraining):
             replica_config,
             is_moe_model=False,
         )
-        required_columns = self._get_required_attn_linear_op_columns(model_config)
+        sol_timing_bound = self._sol_timing_bound(execution_time_predictor_config)
+        required_columns = (
+            self._get_required_attn_linear_op_columns(model_config)
+            if sol_timing_bound == "default"
+            else None
+        )
         attn_linear_ops_df = self._load_linear_op_df(
             linear_ops_file,
             attn_tp_key,
@@ -849,7 +868,11 @@ class PredictionFamilyTrainers(KernelCountTraining):
         input_layernorm_df = self._load_linear_op_df(
             linear_ops_file,
             input_layernorm_tp_key,
-            required_columns=["time_stats.input_layernorm.median"],
+            required_columns=(
+                ["time_stats.input_layernorm.median"]
+                if sol_timing_bound == "default"
+                else None
+            ),
             training_context=training_context,
         )
         input_layernorm_context = dict(training_context)
@@ -892,34 +915,41 @@ class PredictionFamilyTrainers(KernelCountTraining):
         if is_target_embedded_mtp_enabled(
             getattr(replica_config, "speculative_decoding_config", None)
         ):
-            required_mtp_columns = (
-                self._get_required_target_embedded_mtp_linear_op_columns()
-            )
-            missing_mtp_columns = [
-                col for col in required_mtp_columns if col not in attn_linear_ops_df.columns
-            ]
-            all_nan_mtp_columns = [
-                col
-                for col in required_mtp_columns
-                if col in attn_linear_ops_df.columns
-                and attn_linear_ops_df[col].isna().all()
-            ]
-            if missing_mtp_columns or all_nan_mtp_columns:
-                raise ValueError(
-                    "target-embedded MTP compute profiling columns are missing or all-NaN in "
-                    f"{linear_ops_file}. "
-                    f"Missing columns: {missing_mtp_columns}. "
-                    f"All-NaN columns: {all_nan_mtp_columns}. "
-                    "Re-run linear-op profiling with --include_target_embedded_mtp."
+            if sol_timing_bound == "default":
+                required_mtp_columns = (
+                    self._get_required_target_embedded_mtp_linear_op_columns()
                 )
+                missing_mtp_columns = [
+                    col for col in required_mtp_columns if col not in attn_linear_ops_df.columns
+                ]
+                all_nan_mtp_columns = [
+                    col
+                    for col in required_mtp_columns
+                    if col in attn_linear_ops_df.columns
+                    and attn_linear_ops_df[col].isna().all()
+                ]
+                if missing_mtp_columns or all_nan_mtp_columns:
+                    raise ValueError(
+                        "target-embedded MTP compute profiling columns are missing or all-NaN in "
+                        f"{linear_ops_file}. "
+                        f"Missing columns: {missing_mtp_columns}. "
+                        f"All-NaN columns: {all_nan_mtp_columns}. "
+                        "Re-run linear-op profiling with --include_target_embedded_mtp."
+                    )
             for model_name in ["mtp_fusion_proj", "lm_head_linear"]:
                 model_signature = f"{model_name}_{attention_signature}"
                 if model_signature not in trained_model_signatures:
+                    mtp_target_col = self._compute_target_col(
+                        attn_linear_ops_df,
+                        model_name,
+                        execution_time_predictor_config,
+                        linear_ops_file,
+                    )
                     models[model_name] = self._train_single_model(
                         model_name=model_name,
                         df=attn_linear_ops_df,
                         feature_cols=["num_tokens"],
-                        target_col=f"time_stats.{model_name}.median",
+                        target_col=mtp_target_col,
                         execution_time_predictor_config=execution_time_predictor_config,
                         training_context=attn_proj_context,
                     )
@@ -938,8 +968,9 @@ class PredictionFamilyTrainers(KernelCountTraining):
             else ()
         )
         for model_name in predictor_attention_extra_ops:
-                model_signature = f"{model_name}_{attention_signature}"
-                if model_signature not in trained_model_signatures:
+            model_signature = f"{model_name}_{attention_signature}"
+            if model_signature not in trained_model_signatures:
+                if sol_timing_bound == "default":
                     target_col = f"time_stats.{model_name}.median"
                     if target_col not in attn_linear_ops_df.columns:
                         raise ValueError(
@@ -947,16 +978,23 @@ class PredictionFamilyTrainers(KernelCountTraining):
                             f"Ensure profiling was run with the selected model architecture profile. "
                             f"Available columns: {list(attn_linear_ops_df.columns)}"
                         )
-                    models[model_name] = self._train_single_model(
-                        model_name=model_name,
-                        df=attn_linear_ops_df,
-                        feature_cols=["num_tokens"],
-                        target_col=target_col,
-                        execution_time_predictor_config=execution_time_predictor_config,
-                        training_context=attn_proj_context,
+                else:
+                    target_col = self._compute_target_col(
+                        attn_linear_ops_df,
+                        model_name,
+                        execution_time_predictor_config,
+                        linear_ops_file,
                     )
-                    trained_model_signatures.add(model_signature)
-                    logger.info("Trained architecture-profile %s for %s", model_name, cluster_type)
+                models[model_name] = self._train_single_model(
+                    model_name=model_name,
+                    df=attn_linear_ops_df,
+                    feature_cols=["num_tokens"],
+                    target_col=target_col,
+                    execution_time_predictor_config=execution_time_predictor_config,
+                    training_context=attn_proj_context,
+                )
+                trained_model_signatures.add(model_signature)
+                logger.info("Trained architecture-profile %s for %s", model_name, cluster_type)
 
         # ========== Part 2: Attention core operations from attention.csv ==========
         if not os.path.exists(attn_file):

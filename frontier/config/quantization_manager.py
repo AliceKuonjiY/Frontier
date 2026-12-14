@@ -478,8 +478,13 @@ class QuantizationManager:
         cluster_type: Optional[ClusterType] = None,
     ) -> None:
         scope = cluster_type.name if cluster_type is not None else None
-        self._timing_sources_by_scope.setdefault(scope, {})[op_name] = (
-            str(timing_source).strip().lower() or TIMING_SOURCE_MEASURED
+        normalized = str(timing_source).strip().lower() or TIMING_SOURCE_MEASURED
+        scope_ops = self._timing_sources_by_scope.setdefault(scope, {})
+        existing = scope_ops.get(op_name)
+        scope_ops[op_name] = (
+            aggregate_timing_source([existing, normalized])
+            if existing is not None
+            else normalized
         )
 
     def register_dummy_mode_timing_sources(
