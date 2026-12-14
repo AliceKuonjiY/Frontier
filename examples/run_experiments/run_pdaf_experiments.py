@@ -263,7 +263,7 @@ PARALLEL_SPECS: list[tuple[str, tuple[int, int], tuple[int, int], str]] = [
     ("p7d1_tp1", (7, 1), (1, 1), "7P:1D，全部 TP1；prefill 侧 7 个 replica"),
 ]
 
-# M2N-only sensitivity runs on the compute-only best topology p2d6_tp1.
+# M2N-only sensitivity runs on the best SOL topology p2d6_tp1.
 # Keeping the topology fixed isolates the M2N axis from the P/D split.
 M2N_BASE_PREFILL = (2, 1)
 M2N_BASE_DECODE = (6, 1)
@@ -290,8 +290,9 @@ MEMORY_SPECS: list[tuple[str, int, str]] = [
     ("mem_stream3_p4d4_tp2", 3, "多流一层，比较 FFN residence"),
 ]
 
-# SOL attainment: practical HPP2 compute time / SOL time.  The simulator
-# divides the HPP2 compute and all-reduce tables by this value.  M2N is a
+# SOL attainment: HPP2 SOL baseline time / modeled effective time.  The
+# simulator divides the HPP2 profiling time and all-reduce bandwidth by this
+# value; fixed latency and M2N parameters do not scale.  M2N is a
 # separate axis and stays fixed at DirectRDMA 144 Gbps in this stage.
 SOL_ATTAINMENT_FACTORS = (
     ("sol030", 0.30),
@@ -406,7 +407,7 @@ def build_all_configs() -> list[Experiment]:
             note=note,
         )
 
-    # 5) compute-only SOL attainment sweep: M2N fixed at DirectRDMA 144G.
+    # 5) HPP2 effective-time attainment sweep: M2N fixed at DirectRDMA 144G.
     # All weights stay resident; the weight-stream table is not exercised.
     for factor_name, attainment in SOL_ATTAINMENT_FACTORS:
         for topo_name, prefill, decode in SOL_ATTAINMENT_TOPOLOGIES:
@@ -1769,7 +1770,7 @@ def write_summary(rows: list[dict[str, Any]], path: Path, manifest: dict[str, An
 
     attainment = [r for r in rows if r.get("stage") == "sol_attainment"]
     if attainment:
-        out.append("## HPP2 compute-only SOL 达成率（DirectRDMA 固定 144G，全驻留）")
+        out.append("## HPP2 有效时间达成率（DirectRDMA 固定 144G，全驻留）")
         out.append("")
         out.append(_table(
             [
@@ -1813,7 +1814,7 @@ def write_summary(rows: list[dict[str, Any]], path: Path, manifest: dict[str, An
         ))
         out.append("")
         out.append(
-            "> 该 stage 只缩放 HPP2 compute/all-reduce；M2N 固定 DirectRDMA 144 Gbps，"
+            "> 该 stage 只缩放 HPP2 profiling 有效时间与 DECODE_FFN all-reduce 带宽项；固定延迟和 M2N 固定 DirectRDMA 144 Gbps，"
             "HPP2 权重全驻留 SRAM（stream0，170 MiB usable + 0 overhead）。"
             "ffn_hidden_ratio 为 0.01 ms micro-gap 容差的 coarse 口径；"
             "ffn_hidden_ratio_strict 保留严格交集。ffn_active_share < 5% 时 "

@@ -108,16 +108,16 @@ Frontier/outputs/runs/<YYYYmmdd_HHMMSS>_<commit>/
 
 ## 2.5 SOL 达成率与 M2N 拆分实验
 
-`--stage sol_attainment` 只测试 **HPP2 compute-only** 的“理论实践达成率”：
+`--stage sol_attainment` 测试 **HPP2 有效时间达成率**（不是纯计算达成率）：
 
 ```text
-达成率 r = SOL 时间 / 实际时间
-实际时间 = SOL 时间 / r
+达成率 r = SOL 基准时间 / 建模有效时间
+建模有效时间 = SOL 基准时间 / r
 ```
 
-- r=1.0 表示 HPP2 compute 达到 SOL，compute/all-reduce 时间表不变；
-- r=0.5 表示 compute/all-reduce 实际时间是最佳 SOL 的 2 倍；
-- **只缩放 HPP2 compute 和 all-reduce**；H200 的实测 attention/linear、
+- r=1.0 表示 HPP2 profiling 有效时间和 all-reduce 带宽项不变；
+- r=0.5 表示 HPP2 有效时间与 all-reduce 带宽项变为最佳 SOL 的 2 倍；
+- **只缩放 HPP2 profiling 时间和 DECODE_FFN all-reduce 带宽项**；固定延迟、M2N、H200 的实测 attention/linear、
   KV 传输、主机 CPU launch overhead 保持不变；
 - M2N 固定为 DirectRDMA 144 Gbps、latency 0，不再随 r 变化；
 - DirectRDMA 配置跳过 HPP2 的 HostBounce PCIe CPU overhead
@@ -414,7 +414,7 @@ _add(
 
 - 8 卡并行策略：P/D 拓扑、P/D TP、AF、TTFT/TPOT/E2E、输出 tok/s；
 - M2N DirectRDMA 带宽/延迟对比（固定 p2d6_tp1）；
-- HPP2 compute-only SOL 达成率对比（固定 DirectRDMA 144G、全驻留）；
+- HPP2 有效时间达成率对比（固定 DirectRDMA 144G、全驻留）；
 - DECODE_FFN AllReduce SuperLink 固定延迟对比；
 - HPP2 stream2/stream3 的 FFN residence 诊断对比；
 - 400 请求 × 3 种子的长跑统计；
