@@ -401,7 +401,9 @@ def test_build_command_passes_synthetic_seed() -> None:
 
 
 def test_build_command_pins_hpp2_base_cpu_table_for_non_streaming() -> None:
-    exp = dataclasses.replace(_experiment(), weight_stream_layers=0)
+    exp = dataclasses.replace(
+        _experiment(), weight_stream_layers=0, skip_cpu_overhead=False
+    )
     cmd = runner.build_command(exp)
     flag = (
         "--random_forrest_execution_time_predictor_config_"
