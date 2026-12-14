@@ -87,6 +87,11 @@ RUN_ID=sens_nvlink bash examples/architecture/pd-af-disagg/offline/qwen3_4b_pd_a
 PYTHON_BIN=.venv/bin/python NUM_REQUESTS=32 MAX_TOKENS_IN_BATCH=16384 \
 RUN_ID=burst32_16k bash examples/architecture/pd-af-disagg/offline/qwen3_4b_pd_af.sh
 
+# 权重流式聚合争用与 DMA overlap 敏感性（默认 per_rank + none；double_buffer 需 stream-3）
+PYTHON_BIN=.venv/bin/python WEIGHT_STREAM_LAYERS=3 \
+WEIGHT_STREAM_BANDWIDTH_MODE=aggregate_limited WEIGHT_STREAM_OVERLAP_MODE=double_buffer \
+RUN_ID=s3_agg_dbl bash examples/architecture/pd-af-disagg/offline/qwen3_4b_pd_af.sh
+
 # HPP2 FFN SOL 边界（default/roofline/serial）与 per-kernel gap（微秒）敏感性
 PYTHON_BIN=.venv/bin/python HPP2_SOL_TIMING_BOUND=serial HPP2_KERNEL_GAP_US=1 \
 RUN_ID=hpp2_serial_gap1 bash examples/architecture/pd-af-disagg/offline/qwen3_4b_pd_af.sh
@@ -142,6 +147,28 @@ DECODE_FFN E2E       60.45 ms / 63 个后续 decode step
 
 stream-2 比 stream-3 少流一层，FFN residence 从 60.45 ms 降到 44.11 ms，因此默认仍取 stream-2。
 FFN residence 包含权重流式 + 每层 HostBounce CPU overhead + FFN allreduce，不是纯 FFN 计算；M2N 10.32 ms 是独立的 IB 段。
+
+### 权重流式争用与 DMA Overlap 敏感性（Issue #12）
+
+8 请求 burst（512/64 tok，1P×TP8 + 1A×TP8 + 1F×TP16，默认 `aggregate_limited` 取 1024 Gbps / 16 rank = 64 Gbps = 8 GB/s，每卡 2 die 共享 144 Gbps PCIe = 72 Gbps）：
+
+| 配置 | 有效每 rank 带宽 | 暂存缓冲 | 暴露 DMA/step | FFN E2E (ms) | TPOT (ms) | 输出 tok/s | 最大激活 batch (tok) |
+|---|---|---|---|---|---|---|---|
+| `stream-2` + `per_rank` + `none`（默认） | 144 Gbps (18 GB/s) | 1 (4.45 MiB) | 0.5188 ms | 44.11 | 2.381 | 2,988.46 | 228 |
+| `stream-2` + `per_rank` + `prefetch` | 144 Gbps | 1 | 0.5106 ms (-1.6%) | 43.59 | 2.373 | 2,997.56 | 228 |
+| `stream-2` + `double_buffer` | — | 2 (8.91 MiB) | — | **fail-fast**（34+2=36 层=160.31+10 > 170 MiB） | — | — | — |
+| `stream-2` + `aggregate_limited` + `none` | 64 Gbps (8 GB/s) | 1 | 1.1674 ms | 84.97 | 3.030 | 2,413.01 | 228 |
+| `stream-2` + `aggregate_limited` + `prefetch` | 64 Gbps | 1 | 1.1591 ms (-0.7%) | 84.45 | 3.022 | 2,418.94 | 228 |
+| `stream-3` + `per_rank` + `none` | 144 Gbps | 1 | 0.7782 ms | 60.45 | 2.641 | 2,728.21 | 474 |
+| `stream-3` + `per_rank` + `prefetch` | 144 Gbps | 1 | 0.7702 ms (-1.0%) | 59.95 | 2.633 | 2,735.57 | 474 |
+| `stream-3` + `per_rank` + `double_buffer` | 144 Gbps | 2 (8.91 MiB) | 0.7612 ms (-2.2%) | 59.38 | 2.624 | 2,743.88 | 228 |
+| `stream-3` + `aggregate_limited` + `none` | 64 Gbps | 1 | 1.7510 ms | 121.74 | 3.614 | 2,056.60 | 474 |
+| `stream-3` + `aggregate_limited` + `double_buffer` | 64 Gbps | 2 | 1.7340 ms (-1.0%) | 120.67 | 3.597 | 2,065.48 | 228 |
+| `stream-3` + `superlink` AR + `none` / `prefetch` / `double_buffer` | 144 Gbps | 1 / 1 / 2 | 0.778 / 0.705 / 0.622 ms | 69.48 / 64.83 / 59.63 | 2.784 / 2.710 / 2.628 | 2,603 / 2,666 / 2,740 | 474 / 474 / 228 |
+
+2× FFN 副本对照（`aggregate_limited` 64 Gbps/rank，每 16-rank HPP2 抽屉独立主机带宽）：
+- `2P×TP4 + 2A×TP4`（16 请求，`stream-3`）：1× FFN 饱和（`FFN_active=243.48 ms`，`TPOT=3.889 ms`，`3,798.57 tok/s`），扩至 2× FFN 后 `TPOT` 降至 `3.669 ms`（`-5.7%`）、吞吐升至 `4,004.46 tok/s`（`+5.4%`）。
+- `2P×TP2 + 4A×TP1`（32 请求，`stream-2`）：1× FFN（`FFN_active=339.87 ms`，`TPOT=5.399 ms`，`5,052.93 tok/s`）扩至 2× FFN 后 `TPOT` 降至 `4.314 ms`（`-20.1%`）、吞吐升至 `6,078.43 tok/s`（`+20.3%`）。
 
 ### HPP2 FFN SOL 边界与 kernel gap 敏感性区间（Issue #9）
 
@@ -260,7 +287,12 @@ DECODE_FFN E2E    47.830 ms / 63 个后续 decode step
    - `qwen3_4b_pd_af.sh` 移除失效的顶层 `--vllm_v1_scheduler_config_*` 参数，改为显式透传 `--cluster_config_{prefill,decode_attn}_replica_scheduler_config_*`（支持 `MAX_TOKENS_IN_BATCH` / `PREFILL_MAX_TOKENS_IN_BATCH` / `DECODE_ATTN_MAX_TOKENS_IN_BATCH`、`PREFILL_ENABLE_CHUNKED_PREFILL`、`PREFILL_LONG_PREFILL_TOKEN_THRESHOLD`、`NUM_BLOCKS` 等环境变量并在启动横幅打印生效参数）。
    - 每个集群初始化 replica scheduler 时输出单行启动日志 `[EFFECTIVE_REPLICA_SCHEDULER_CONFIG]`，展示解析后的实际调度器类型与参数；`system_metrics.json` 的 `system_architecture_info.effective_replica_scheduler_configs` 同步记录运行时生效配置（含 `num_blocks=0` 时由 `MemoryPlanner` 推导出的块数）。
 
-8. **PD-AF kernel gap、HPP2 SOL 边界选择与 timing_source 溯源（Issue #9）**
+8. **物理 FFN 激活预算、权重流式争用/DMA overlap 与四口径利用率（Issue #12）**
+   - `frontier/scheduler/utils/sram_budget.py` 新增 `estimate_ffn_activation_budget()` 替换旧的 `parameter_memory_per_device // 100` 近似：按模型维度与并行度计算每 token 峰值存活激活（Qwen3-4B TP16 为 `3×2560×2 + 3×608×2 = 19,008 B/tok`，对应 `stream-2` 最多 `228` tok、`stream-3` 最多 `474` tok），并支持 `--cluster_config_decode_ffn_replica_config_ffn_activation_bytes_per_token` / `ffn_workspace_bytes`（脚本环境变量 `FFN_ACTIVATION_BYTES_PER_TOKEN` / `FFN_WORKSPACE_BYTES`）实测覆盖与 workspace OOM fail-fast。
+   - 新增 `frontier/scheduler/utils/weight_stream_model.py`：支持 `weight_stream_bandwidth_mode`（`per_rank` 默认 144 Gbps / `aggregate_limited` 按 $\min(\text{BW}_{\text{rank}}, \text{BW}_{\text{agg}}/N_{\text{active}}, \text{BW}_{\text{card}}/\min(\text{dies\_per\_card}, N_{\text{active}}))$ 限速）与 `weight_stream_overlap_mode`（`none` / `prefetch` / `double_buffer`），其中 `double_buffer` 物理预留 **2 个暂存缓冲**（TP16 下 `stream-2` 需 36 层超限 fail-fast，`stream-3` 需 35 层可行）；仅对 `prepare_inputs_e2e` 中的流式增量做缩放/重叠，不触碰 HostBounce PCIe 段。
+   - `system_metrics.json` 的 `model_weight_memory.DECODE_FFN` 同时在顶层 `utilization_percent` 与 `memory_budget.utilization_percent` 输出 `resident`、`resident+buffer`、`+10 MiB overhead` 对 `nominal 192 MiB / usable 170 MiB` 的全部口径，并附带 `activation_budget`、`weight_stream_model` 与 `staging_buffer_count`；`[ACTIVATION_MEMORY_CAPACITY]` 日志同步输出激活/工作区明细。
+
+9. **PD-AF kernel gap、HPP2 SOL 边界选择与 timing_source 溯源（Issue #9）**
    - 解除 `load_kernel_gap_ms()` 对 `pd-af-disaggregation` 的拒绝（保留 GDN / spec-decode guard），按集群角色解析 TP 与设备（`DECODE_FFN` 用 `moe_tensor_parallel_size`，其余用 `attn_tensor_parallel_size`），并在共享模型管理器中按集群隔离模型与 kernel-count 映射；`DECODE_FFN` 跳过 `post_attention_layernorm` 查询，避免与 `DECODE_ATTN` 重复计核。
    - 新增 opt-in `kernel_gap_us`（支持全局与 `decode_ffn` 等集群级覆盖）和 `sol_timing_bound`（`default` / `roofline` / `serial`，缺失列时 fail fast 且独立缓存 hash），并在 `qwen3_4b_pd_af.sh` 暴露 `HPP2_SOL_TIMING_BOUND` 与 `HPP2_KERNEL_GAP_US`（默认行为 100% 不变）。
    - `op_precision_metadata.csv` 新增 `timing_source` 与 `timing_source_by_cluster`，`system_metrics.json` 新增 `timing_source_summary` 与 `operator_timing_sources`，清晰标注 H200 `measured` 与 HPP2 `estimated_sol` / `estimated_sol_serial`（HPP2 真机实测仍待上机采集）。

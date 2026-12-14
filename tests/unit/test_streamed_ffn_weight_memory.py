@@ -237,7 +237,8 @@ def test_memory_margin_validation_and_get_num_blocks_oom_details():
     (16, 2, None, True),
     (16, 3, None, True),
     (16, 3, 0, False),
-    (16, 3, 1, True),
+    (16, 3, 19_007, False),
+    (16, 3, 19_008, True),
 ])
 def test_decode_ffn_requires_free_activation_capacity(tp, streamed_layers, activation_bytes, should_fit):
     config = ffn_replica(streamed_layers, moe_tensor_parallel_size=tp)

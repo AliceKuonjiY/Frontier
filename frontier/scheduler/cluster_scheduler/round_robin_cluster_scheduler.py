@@ -5,6 +5,9 @@ from frontier.errors import FrontierMemoryOOMError
 from frontier.scheduler.cluster_scheduler.base_cluster_scheduler import (
     BaseClusterScheduler,
 )
+from frontier.scheduler.utils.sram_budget import (
+    resolve_decode_ffn_batch_activation_bytes,
+)
 from frontier.types import ClusterType
 
 
@@ -614,6 +617,7 @@ class RoundRobinClusterScheduler(BaseClusterScheduler):
                         f"non-negative int, got {activation_memory!r}"
                     )
                 activation_delta = 0
+                resolved_batches = []
                 for batch in batches:
                     activation_bytes = getattr(batch, "activation_bytes", None)
                     if type(activation_bytes) is not int or activation_bytes < 0:
@@ -621,7 +625,13 @@ class RoundRobinClusterScheduler(BaseClusterScheduler):
                             "DECODE_FFN prepared batch activation_bytes must be "
                             f"an exact non-negative int, got {activation_bytes!r}"
                         )
-                    activation_delta += activation_bytes
+                    resolved_bytes = resolve_decode_ffn_batch_activation_bytes(
+                        replica_scheduler,
+                        batch,
+                        fallback_bytes=activation_bytes,
+                    )
+                    activation_delta += resolved_bytes
+                    resolved_batches.append((batch, activation_bytes, resolved_bytes))
                 activation_capacity = getattr(
                     replica_scheduler,
                     "_activation_memory_capacity_bytes",
@@ -631,20 +641,28 @@ class RoundRobinClusterScheduler(BaseClusterScheduler):
                     type(activation_capacity) is int
                     and activation_memory + activation_delta > activation_capacity
                 ):
+                    details = {
+                        "cluster_type": ClusterType.DECODE_FFN.name,
+                        "allocated_activation_bytes": activation_memory,
+                        "incoming_activation_bytes": activation_delta,
+                        "activation_memory_capacity_bytes": activation_capacity,
+                    }
+                    bytes_per_token = getattr(
+                        replica_scheduler,
+                        "_activation_bytes_per_token",
+                        None,
+                    )
+                    if type(bytes_per_token) is int and bytes_per_token > 0:
+                        details["activation_bytes_per_token"] = bytes_per_token
                     raise FrontierMemoryOOMError(
                         "DECODE_FFN activation bytes exceed remaining SRAM capacity "
                         f"(allocated={activation_memory} B + incoming={activation_delta} B > "
                         f"capacity={activation_capacity} B).",
                         reason="insufficient_activation_budget",
-                        details={
-                            "cluster_type": ClusterType.DECODE_FFN.name,
-                            "allocated_activation_bytes": activation_memory,
-                            "incoming_activation_bytes": activation_delta,
-                            "activation_memory_capacity_bytes": activation_capacity,
-                        },
+                        details=details,
                     )
                 prepared_commits.append(
-                    (replica_scheduler, batches, activation_delta)
+                    (replica_scheduler, resolved_batches, activation_delta)
                 )
                 continue
 
@@ -653,8 +671,13 @@ class RoundRobinClusterScheduler(BaseClusterScheduler):
                 "batch queue for atomic queue commit"
             )
 
-        for target, batches, activation_delta in prepared_commits:
-            target._m2n_immediate_batch_queue.extend(batches)
+        for target, resolved_batches, activation_delta in prepared_commits:
+            committed_batches = []
+            for batch, raw_bytes, resolved_bytes in resolved_batches:
+                if resolved_bytes != raw_bytes:
+                    batch.activation_bytes = resolved_bytes
+                committed_batches.append(batch)
+            target._m2n_immediate_batch_queue.extend(committed_batches)
             target._activation_bytes_allocated += activation_delta
 
     def _preflight_decode_ffn_ready_group(
@@ -1038,9 +1061,12 @@ class RoundRobinClusterScheduler(BaseClusterScheduler):
                         remaining_bytes -= activation_bytes
                 else:
                     activation_bytes = 0
-                ep_batch_group.activation_bytes = activation_bytes
-
                 replica_scheduler = replica_schedulers[ep_id]
+                ep_batch_group.activation_bytes = resolve_decode_ffn_batch_activation_bytes(
+                    replica_scheduler,
+                    ep_batch_group,
+                    fallback_bytes=activation_bytes,
+                )
                 queue_operations.append((replica_scheduler, ep_batch_group))
                 affected_ep_pairs.add((target_replica_id, ep_id))
 
@@ -1136,7 +1162,11 @@ class RoundRobinClusterScheduler(BaseClusterScheduler):
             dense_batch.afd_stage_metadata,
             dense_batch.afd_stage_represents_all_stages,
         ) = self._aggregate_decode_ffn_afd_metadata(raw_batches)
-        dense_batch.activation_bytes = group_activation_bytes
+        dense_batch.activation_bytes = resolve_decode_ffn_batch_activation_bytes(
+            replica_scheduler,
+            dense_batch,
+            fallback_bytes=group_activation_bytes,
+        )
 
         logger.info(
             f"[FFN-GROUP][DENSE] Prepared DenseFFNBatchGroup id={dense_batch.id} "
