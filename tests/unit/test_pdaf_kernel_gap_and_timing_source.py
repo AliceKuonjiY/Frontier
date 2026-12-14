@@ -356,7 +356,12 @@ def test_non_fused_moe_residual_add_remaps_kernel_gap_without_error(monkeypatch)
     monkeypatch.setattr(global_vars, "get_use_cuda_graph", lambda: False)
     pricing = _Pricing()
 
-    def _run_with_remap(target_ops: tuple[str, ...], *, scale: float = 1.0) -> ExecutionTime:
+    def _run_with_remap(
+        target_ops: tuple[str, ...],
+        *,
+        scale: float = 1.0,
+        cluster_type: ClusterType = ClusterType.DECODE_FFN,
+    ) -> ExecutionTime:
         def _predict(_batch, _stage, _cluster):
             pricing._kernel_count_scopes[-1].operators["moe_gating_linear"] = 2.0
             pricing._kernel_count_scopes[-1].operators["moe_grouped_gemm"] = 3.0
@@ -364,7 +369,7 @@ def test_non_fused_moe_residual_add_remaps_kernel_gap_without_error(monkeypatch)
             pricing._remap_recorded_kernel_count("add", target_ops, scale=scale)
             return _make_moe_execution_time()
 
-        return pricing._predict_layer_with_kernel_gap(_predict, None, 0, ClusterType.DECODE_FFN)
+        return pricing._predict_layer_with_kernel_gap(_predict, None, 0, cluster_type)
 
     # DECODE_FFN MoE: residual add runs once in post_combine (1 kernel).
     ffn_layer = _run_with_remap(("add_ffn_residual",))
@@ -379,11 +384,18 @@ def test_non_fused_moe_residual_add_remaps_kernel_gap_without_error(monkeypatch)
     assert coloc_layer.moe_phase_kernel_gap_time("post_combine") == pytest.approx(0.5 * 0.002)
     assert coloc_layer.kernel_gap_time == pytest.approx(8.0 * 0.002)
 
-    # Disaggregated PREFILL MoE: two residual adds (1.0 each).
-    prefill_layer = _run_with_remap(("add_attn_residual", "add_ffn_residual"), scale=1.0)
-    assert prefill_layer.moe_phase_kernel_gap_time("pre_dispatch") == pytest.approx(4.0 * 0.002)
-    assert prefill_layer.moe_phase_kernel_gap_time("post_combine") == pytest.approx(1.0 * 0.002)
-    assert prefill_layer.kernel_gap_time == pytest.approx(9.0 * 0.002)
+    # Disaggregated PREFILL / unified PDD DECODE MoE: two residual adds (1.0 each).
+    for cluster_role in (ClusterType.DECODE, ClusterType.PREFILL):
+        full_moe_layer = _run_with_remap(
+            ("add_attn_residual", "add_ffn_residual"), scale=1.0, cluster_type=cluster_role
+        )
+        assert full_moe_layer.moe_phase_kernel_gap_time("pre_dispatch") == pytest.approx(4.0 * 0.002)
+        assert full_moe_layer.moe_phase_kernel_gap_time("post_combine") == pytest.approx(1.0 * 0.002)
+        assert full_moe_layer.kernel_gap_time == pytest.approx(9.0 * 0.002)
+
+    # Guard against unmapped _get_add_layer_act_execution_time() on any MoE branch in disaggregation predictor.
+    disagg_src = (REPO_ROOT / "frontier/execution_time_predictor/sklearn_disaggregation_execution_time_predictor.py").read_text(encoding="utf-8")
+    assert disagg_src.count('_remap_recorded_kernel_count(\n                    "add", ("add_attn_residual", "add_ffn_residual")') == 2
 
 
 def test_pdaf_kernel_gap_uses_eager_rate_on_cuda_graph_capture_miss(monkeypatch):

@@ -2258,6 +2258,9 @@ class SklearnDisaggregationExecutionTimePredictor(SklearnMoEExecutionTimePredict
                 mlp_norm_time = self._get_mlp_norm_layer_act_execution_time(batch)
                 # Get residual add time (both residual connections)
                 add_time = self._get_add_layer_act_execution_time(batch)
+                self._remap_recorded_kernel_count(
+                    "add", ("add_attn_residual", "add_ffn_residual")
+                )
                 ep_operator_times = self._predict_named_ep_phase_operator_times(
                     batch=batch,
                     lane_workload=lane_workload,
