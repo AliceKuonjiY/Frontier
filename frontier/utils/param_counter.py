@@ -578,19 +578,37 @@ class ParamCounter:
         """Public accessor for the configured resident MLP weight width."""
         return self._get_mlp_parameter_bytes_per_element()
 
-    def get_ffn_streaming_buffer_bytes_per_device(self) -> int:
-        """Model one reusable layer buffer for non-overlapped dense FFN streaming."""
-        if not getattr(self._replica_config, "streamed_ffn_layers", 0):
-            return 0
+    def get_ffn_layer_weight_bytes_per_device(self) -> int:
+        """Return one dense/routed FFN layer's per-device weight footprint in bytes."""
         return int(
             self.get_num_mlp_params_per_layer() * self.get_mlp_parameter_bytes_per_element()
         )
 
+    def get_ffn_streaming_buffer_count(self) -> int:
+        """Return on-chip staging buffer count (0, 1 for none/prefetch, 2 for double_buffer)."""
+        streamed_layers = int(getattr(self._replica_config, "streamed_ffn_layers", 0) or 0)
+        if streamed_layers <= 0:
+            return 0
+        from frontier.scheduler.utils.weight_stream_model import get_staging_buffer_count
+
+        return get_staging_buffer_count(
+            streamed_layers,
+            getattr(self._replica_config, "weight_stream_overlap_mode", "none"),
+        )
+
+    def get_ffn_streaming_buffer_bytes_per_device(self) -> int:
+        """Return on-chip staging buffer bytes reserved for FFN weight streaming."""
+        buffer_count = self.get_ffn_streaming_buffer_count()
+        if buffer_count <= 0:
+            return 0
+        return self.get_ffn_layer_weight_bytes_per_device() * buffer_count
+
     def get_streamed_ffn_weight_bytes_per_device(self) -> int:
         """Return the logical weights kept off-device between decode steps."""
-        return self.get_ffn_streaming_buffer_bytes_per_device() * getattr(
-            self._replica_config, "streamed_ffn_layers", 0
-        )
+        streamed_layers = int(getattr(self._replica_config, "streamed_ffn_layers", 0) or 0)
+        if streamed_layers <= 0:
+            return 0
+        return self.get_ffn_layer_weight_bytes_per_device() * streamed_layers
 
     def get_parameter_memory_per_device_bytes(self) -> int:
         """Return resident parameter bytes under the accepted D57 policy."""

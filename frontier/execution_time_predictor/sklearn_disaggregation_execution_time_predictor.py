@@ -31,6 +31,9 @@ from frontier.execution_time_predictor.sklearn_moe_execution_time_predictor impo
 )
 from frontier.operators.families import get_comm_operator
 from frontier.operators.spec import CommPayloadContext
+from frontier.scheduler.utils.weight_stream_model import (
+    adjust_predictor_decode_ffn_prepare_inputs,
+)
 from frontier.types import ClusterType
 from frontier.execution_time_predictor.shared_prediction_model_manager import (
     ExecutionTimePredictionModelManager,
@@ -2062,7 +2065,7 @@ class SklearnDisaggregationExecutionTimePredictor(SklearnMoEExecutionTimePredict
                         cluster_type, 0.0, tp_allreduce_time
                     )
                 )
-                return ExecutionTime(
+                exec_time = ExecutionTime(
                     num_layers_per_pipeline_stage=1,
                     mlp_norm_time=self._predict_one_op_time(
                         "mlp_norm_time",
@@ -2145,6 +2148,16 @@ class SklearnDisaggregationExecutionTimePredictor(SklearnMoEExecutionTimePredict
                     **self._get_zero_attn_params(),
                     **self._get_zero_moe_params(),
                 )
+                adjusted_prepare = adjust_predictor_decode_ffn_prepare_inputs(
+                    self,
+                    cluster_replica_config=cluster_replica_config,
+                    raw_prepare_inputs_ms=overhead_time.prepare_inputs_e2e_time,
+                    layer_exec_window_ms=exec_time.model_time_ms,
+                    include_stage_owned=include_stage_owned,
+                )
+                exec_time._overhead_time.prepare_inputs_e2e_time = adjusted_prepare
+                exec_time._prepare_inputs_e2e_time = adjusted_prepare
+                return exec_time
 
         elif cluster_type == ClusterType.DECODE:
             # Unified DECODE cluster (PD-disaggregation mode)
