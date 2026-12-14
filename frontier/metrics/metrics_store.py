@@ -263,6 +263,7 @@ class MetricsStore:
         self._decode_ffn_layer_exec_count = 0
 
         self._cluster_configs = cluster_configs
+        self._effective_replica_scheduler_configs: Dict[ClusterType, Any] = {}
 
         # Initialise request metrics
         self._request_metrics_time_distributions: Dict[
@@ -2594,9 +2595,15 @@ class MetricsStore:
             }
 
         # 11. System architecture-specific configuration and model weight memory information
+        from frontier.scheduler.utils.replica_config import build_effective_replica_scheduler_configs_metrics
+
         system_architecture_info = {
             "system_architecture": self._simulation_config.sys_arch,
             "cluster_configurations": {},
+            "effective_replica_scheduler_configs": build_effective_replica_scheduler_configs_metrics(
+                self._cluster_configs,
+                resolved_configs=getattr(self, "_effective_replica_scheduler_configs", None),
+            ),
         }
         if kv_transfer_profile is not None:
             system_architecture_info["kv_cache_transfer_link"] = (
@@ -2823,7 +2830,10 @@ class MetricsStore:
                 for cluster_name, cluster_info in model_weight_memory.items()
             }
 
-        if system_architecture_info["cluster_configurations"]:
+        if (
+            system_architecture_info["cluster_configurations"]
+            or system_architecture_info["effective_replica_scheduler_configs"]
+        ):
             system_metrics["system_architecture_info"] = system_architecture_info
 
         # Write to JSON file

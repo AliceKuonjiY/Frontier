@@ -2,11 +2,17 @@
 
 from typing import Any
 
+from frontier.logger import init_logger
 from frontier.scheduler.replica_scheduler.replica_scheduler_registry import (
     ReplicaSchedulerRegistry,
 )
+from frontier.scheduler.utils.replica_config import (
+    format_effective_replica_scheduler_config_log,
+)
 from frontier.types import ClusterType, ReplicaSchedulerType
 from frontier.scheduler.utils.replica_schedulers import build_replica_scheduler_maps
+
+_startup_logger = init_logger(__name__)
 
 
 def initialize_replica_schedulers(
@@ -75,3 +81,11 @@ def initialize_replica_schedulers(
                 "require a vLLM v1 engine replica scheduler, "
                 f"got '{scheduler._replica_scheduler_type}'"
             )
+
+    scheduler._effective_replica_scheduler_config = cluster_specific_config
+    _startup_logger.info(
+        format_effective_replica_scheduler_config_log(
+            scheduler._cluster_type,
+            cluster_specific_config,
+        )
+    )

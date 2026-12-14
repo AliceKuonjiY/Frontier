@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import copy
 from dataclasses import fields, is_dataclass, replace
 from typing import Any
@@ -39,6 +40,77 @@ _OVERRIDE_FIELDS = (
     "block_size",
     "watermark_blocks_fraction",
 )
+
+
+_SUMMARY_FIELDS: tuple[tuple[str, Any], ...] = (
+    ("max_tokens_in_batch", int),
+    ("batch_size_cap", int),
+    ("enable_chunked_prefill", bool),
+    ("long_prefill_token_threshold", int),
+    ("chunk_size", int),
+    ("block_size", int),
+    ("num_blocks", int),
+    ("num_blocks_mode", str),
+    ("watermark_blocks_fraction", float),
+    ("scheduling_policy", str),
+    ("enable_preemption", bool),
+    ("enable_prefix_caching", bool),
+    ("max_model_len", int),
+    ("max_waiting_iters", int),
+)
+
+
+def summarize_effective_replica_scheduler_config(
+    scheduler_config: Any, cluster_type: ClusterType | None = None
+) -> dict[str, Any]:
+    """Return a JSON-serializable summary of a resolved replica scheduler config."""
+    summary: dict[str, Any] = {}
+    if cluster_type is not None:
+        summary["cluster_type"] = cluster_type.name
+    summary["type"] = (
+        str(scheduler_config.get_type())
+        if callable(getattr(scheduler_config, "get_type", None))
+        else type(scheduler_config).__name__
+    )
+    for name, caster in _SUMMARY_FIELDS:
+        if hasattr(scheduler_config, name):
+            val = getattr(scheduler_config, name)
+            summary[name] = None if val is None else caster(val)
+    return summary
+
+
+def format_effective_replica_scheduler_config_log(
+    cluster_type: ClusterType, scheduler_config: Any
+) -> str:
+    """Format a single-line startup log for one cluster's effective scheduler."""
+    summary = summarize_effective_replica_scheduler_config(scheduler_config, cluster_type)
+    return "[EFFECTIVE_REPLICA_SCHEDULER_CONFIG] " + ", ".join(
+        f"{k}={v}" for k, v in summary.items()
+    )
+
+
+def build_effective_replica_scheduler_configs_metrics(
+    cluster_configs: Mapping[ClusterType, Any],
+    *,
+    resolved_configs: Mapping[ClusterType, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Summarize effective replica scheduler configs for active clusters."""
+    out: dict[str, dict[str, Any]] = {}
+    for cluster_type, cluster_config in cluster_configs.items():
+        resolved = resolved_configs.get(cluster_type) if resolved_configs else None
+        if resolved is None:
+            base = getattr(cluster_config, "replica_scheduler_config", None)
+            if base is None:
+                continue
+            resolved = (
+                resolve_replica_scheduler_config(cluster_config, cluster_type)
+                if is_dataclass(base)
+                else base
+            )
+        out[cluster_type.name] = summarize_effective_replica_scheduler_config(
+            resolved, cluster_type
+        )
+    return out
 
 
 def resolve_replica_scheduler_config(config: Any, cluster_type: ClusterType) -> Any:

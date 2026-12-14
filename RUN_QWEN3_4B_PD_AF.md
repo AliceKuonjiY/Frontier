@@ -82,6 +82,11 @@ RUN_ID=g8_nvlink bash examples/architecture/pd-af-disagg/offline/qwen3_4b_pd_af.
 PYTHON_BIN=.venv/bin/python KV_PD_PLACEMENT=same_node KV_ALLOW_INFEASIBLE_PLACEMENT=1 \
 RUN_ID=sens_nvlink bash examples/architecture/pd-af-disagg/offline/qwen3_4b_pd_af.sh
 
+# 角色级 vLLM V1 调度器覆盖（默认 MAX_TOKENS_IN_BATCH=8192，同时作用于 PREFILL 与 DECODE_ATTN；
+# PREFILL 默认启用 chunked prefill 且 long_prefill_token_threshold=0 禁用单请求截断）
+PYTHON_BIN=.venv/bin/python NUM_REQUESTS=32 MAX_TOKENS_IN_BATCH=16384 \
+RUN_ID=burst32_16k bash examples/architecture/pd-af-disagg/offline/qwen3_4b_pd_af.sh
+
 # 权重流式聚合争用与 DMA overlap 敏感性（默认 per_rank + none；double_buffer 需 stream-3）
 PYTHON_BIN=.venv/bin/python WEIGHT_STREAM_LAYERS=3 \
 WEIGHT_STREAM_BANDWIDTH_MODE=aggregate_limited WEIGHT_STREAM_OVERLAP_MODE=double_buffer \
@@ -104,6 +109,8 @@ outputs/qwen3-4b-pd-af/qwen3_4b/offline_batch/<RUN_ID>/
 > **SRAM 预算口径说明（Issue #7）**：HPP2 单 Die 物理 APC DM 为 `192 MiB`（`201.33 MB`），SCALE 运行时固定保留 `22 MiB` 后可用上限为 **`170 MiB`**（`178.26 MB`），预留 **`10 MiB`**（4×80 KiB Bank0 碎片/规划余量）后有效权重+暂存+激活预算为 **`160 MiB`**（`167.77 MB`）。因此 `WEIGHT_STREAM_LAYERS=0/1` 均不可行（默认 fail fast），最小可行配置为 **`WEIGHT_STREAM_LAYERS=2`**（脚本当前默认值），`WEIGHT_STREAM_LAYERS=3` 亦可行。下方保留的 `stream-0` 数据仅为 Issue #7 修正前的历史理论对照，`stream-2` baseline 已重跑，见下；配比扫描待后续统一重跑。
 
 > **KV 传输节点放置口径说明（Issue #10）**：`qwen3_4b_pd_af.sh` 现已改为默认消费 `kv_cache_transfer_lut.csv` 并按 `KV_PD_PLACEMENT=auto`（`P_cards + D_cards <= 8` 同节点、`> 8` 跨节点）自动选择链路：单节点（≤8 张 H200）走 **`NVLink_IntraNode`**（512 tok 实测中位数 `0.213 ms/req`），跨节点（12/16 卡等）走 **`RDMA_IB_400G_Direct`**（单链路 400 Gbps SOL，512 tok `1.510 ms/req`，差约 `+1.30 ms/req`）。对跨节点拓扑请求 `same_node` 默认 fail fast，需显式开启 `KV_ALLOW_INFEASIBLE_PLACEMENT=1` 方可做 NVLink 敏感性对照。下方保留的历史数值为 Issue #7/#10 修正前的 NVLink/stream-0 对照，新版 RDMA + `stream-2` 结果见下；历史数值仅作对照。
+
+> **角色级 `max_tokens_in_batch` 口径说明（Issue #11）**：此前 `qwen3_4b_pd_af.sh` 使用顶层 `--vllm_v1_scheduler_config_*` 参数，但基础 `replica_scheduler_config_type` 默认为 `sarathi`，导致 `PREFILL` / `DECODE_ATTN` 实际以 `VllmV1SchedulerConfig` 默认值运行（`max_tokens_in_batch=16384`、`enable_chunked_prefill=False`、`long_prefill_token_threshold=0`、`num_blocks=106596`）。脚本现已全面切换为角色级参数 `--cluster_config_{prefill,decode_attn}_replica_scheduler_config_*`（默认 `max_tokens_in_batch=8192`、`block_size=16`、`num_blocks=4096`，`PREFILL` 开启 `enable_chunked_prefill=True` 且保持 `long_prefill_token_threshold=0` 避免 512-token prompt 被错误拆成 8 次 64-token 串行分块）。对于 8 请求 baseline（8×512 = 4,096 ≤ 8,192 tokens），全部请求仍单批完成 prefill，指标与下表完全一致；对于 32 请求 burst（32×512 = 16,384 tokens），`8192` 拆为两波 16 请求 prefill 并与 decode 重叠（TTFT 均值 `57.108 ms` / min `38.072 ms` / max `76.144 ms`，TPOT 均值 `5.615 ms`，E2E 均值 `410.870 ms`，输出 `3,232.10 tok/s`），而 `MAX_TOKENS_IN_BATCH=16384` 为单波 32 请求 prefill（TTFT `67.602 ms`，TPOT 均值 `5.917 ms`，E2E 均值 `440.400 ms`，输出 `3,088.18 tok/s`）。
 
 ### Phase 1 迁移后：18 GB/s + stream-2 baseline（2026-12-04）
 
@@ -254,7 +261,11 @@ DECODE_FFN E2E    47.830 ms / 63 个后续 decode step
    - 新增 `frontier/kv_cache_transfer/link_profile.py` 与 `AnalyticalKVCacheTransferConfig` 放置/LUT 字段：`auto` 按 `P + D <= num_devices_per_node` 自动在 `NVLink_IntraNode` 与 `RDMA_IB_400G_Direct` 间切换（默认 `piecewise_linear`，可选 `linear_fit` 与 `extra_latency_ms`）；跨节点请求 `same_node` 默认 fail fast，显式开启 `allow_infeasible_placement_override` 放行并输出 `WARNING`。
    - `system_metrics.json` 的 `kv_cache_transfer_statistics` 与 `system_architecture_info.kv_cache_transfer_link` 输出 `link_type`、`pd_placement`、`placement_feasible`、`effective_bandwidth_gbps` 与 `topology_placement`。
 
-7. **物理 FFN 激活预算、权重流式争用/DMA overlap 与四口径利用率（Issue #12）**
+7. **角色级 Replica Scheduler 生效配置、启动日志与指标记录（Issue #11）**
+   - `qwen3_4b_pd_af.sh` 移除失效的顶层 `--vllm_v1_scheduler_config_*` 参数，改为显式透传 `--cluster_config_{prefill,decode_attn}_replica_scheduler_config_*`（支持 `MAX_TOKENS_IN_BATCH` / `PREFILL_MAX_TOKENS_IN_BATCH` / `DECODE_ATTN_MAX_TOKENS_IN_BATCH`、`PREFILL_ENABLE_CHUNKED_PREFILL`、`PREFILL_LONG_PREFILL_TOKEN_THRESHOLD`、`NUM_BLOCKS` 等环境变量并在启动横幅打印生效参数）。
+   - 每个集群初始化 replica scheduler 时输出单行启动日志 `[EFFECTIVE_REPLICA_SCHEDULER_CONFIG]`，展示解析后的实际调度器类型与参数；`system_metrics.json` 的 `system_architecture_info.effective_replica_scheduler_configs` 同步记录运行时生效配置（含 `num_blocks=0` 时由 `MemoryPlanner` 推导出的块数）。
+
+8. **物理 FFN 激活预算、权重流式争用/DMA overlap 与四口径利用率（Issue #12）**
    - `frontier/scheduler/utils/sram_budget.py` 新增 `estimate_ffn_activation_budget()` 替换旧的 `parameter_memory_per_device // 100` 近似：按模型维度与并行度计算每 token 峰值存活激活（Qwen3-4B TP16 为 `3×2560×2 + 3×608×2 = 19,008 B/tok`，对应 `stream-2` 最多 `228` tok、`stream-3` 最多 `474` tok），并支持 `--cluster_config_decode_ffn_replica_config_ffn_activation_bytes_per_token` / `ffn_workspace_bytes`（脚本环境变量 `FFN_ACTIVATION_BYTES_PER_TOKEN` / `FFN_WORKSPACE_BYTES`）实测覆盖与 workspace OOM fail-fast。
    - 新增 `frontier/scheduler/utils/weight_stream_model.py`：支持 `weight_stream_bandwidth_mode`（`per_rank` 默认 144 Gbps / `aggregate_limited` 按 $\min(\text{BW}_{\text{rank}}, \text{BW}_{\text{agg}}/N_{\text{active}}, \text{BW}_{\text{card}}/\min(\text{dies\_per\_card}, N_{\text{active}}))$ 限速）与 `weight_stream_overlap_mode`（`none` / `prefetch` / `double_buffer`），其中 `double_buffer` 物理预留 **2 个暂存缓冲**（TP16 下 `stream-2` 需 36 层超限 fail-fast，`stream-3` 需 35 层可行）；仅对 `prepare_inputs_e2e` 中的流式增量做缩放/重叠，不触碰 HostBounce PCIe 段。
    - `system_metrics.json` 的 `model_weight_memory.DECODE_FFN` 同时在顶层 `utilization_percent` 与 `memory_budget.utilization_percent` 输出 `resident`、`resident+buffer`、`+10 MiB overhead` 对 `nominal 192 MiB / usable 170 MiB` 的全部口径，并附带 `activation_budget`、`weight_stream_model` 与 `staging_buffer_count`；`[ACTIVATION_MEMORY_CAPACITY]` 日志同步输出激活/工作区明细。

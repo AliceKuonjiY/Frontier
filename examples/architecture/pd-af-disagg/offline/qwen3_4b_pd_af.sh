@@ -22,9 +22,14 @@
 #   HPP2 ring:  die2die 266 GB/s (2128 Gbps) default; SuperLink 18 GB/s
 #                (144 Gbps) via HPP2_ALLREDUCE_LINK=superlink
 #
-# Topology overrides:
-#   PREFILL_REPLICAS / PREFILL_TP        default 1 / 8
+# Topology & scheduler overrides:
+#   PREFILL_REPLICAS / PREFILL_TP         default 1 / 8
 #   DECODE_ATTN_REPLICAS / DECODE_ATTN_TP default 1 / 8
+#   MAX_TOKENS_IN_BATCH                   default 8192 (PREFILL & DECODE_ATTN)
+#   PREFILL_MAX_TOKENS_IN_BATCH / DECODE_ATTN_MAX_TOKENS_IN_BATCH
+#   PREFILL_ENABLE_CHUNKED_PREFILL        default true
+#   PREFILL_LONG_PREFILL_TOKEN_THRESHOLD  default 0 (disabled)
+#   NUM_BLOCKS                            default 4096 (0 = MemoryPlanner auto)
 
 set -euo pipefail
 
@@ -60,6 +65,13 @@ HPP2_M2N_BANDWIDTH_GBPS="${HPP2_M2N_BANDWIDTH_GBPS:-144.0}"
 HPP2_ALLREDUCE_LINK="${HPP2_ALLREDUCE_LINK:-die2die}"
 AF_MICRO_BATCH="${AF_MICRO_BATCH:-1}"
 DECODE_ATTN_MICRO_BATCH_SIZE="${DECODE_ATTN_MICRO_BATCH_SIZE:-8}"
+MAX_TOKENS_IN_BATCH="${MAX_TOKENS_IN_BATCH:-8192}"
+PREFILL_MAX_TOKENS_IN_BATCH="${PREFILL_MAX_TOKENS_IN_BATCH:-$MAX_TOKENS_IN_BATCH}"
+DECODE_ATTN_MAX_TOKENS_IN_BATCH="${DECODE_ATTN_MAX_TOKENS_IN_BATCH:-$MAX_TOKENS_IN_BATCH}"
+# Keep threshold=0 so 512-tok prompts are not split into 64-tok chunks (< min profiled 128).
+PREFILL_ENABLE_CHUNKED_PREFILL="${PREFILL_ENABLE_CHUNKED_PREFILL:-true}"
+PREFILL_LONG_PREFILL_TOKEN_THRESHOLD="${PREFILL_LONG_PREFILL_TOKEN_THRESHOLD:-0}"
+NUM_BLOCKS="${NUM_BLOCKS:-4096}"
 KV_LUT_PATH="${KV_LUT_PATH-data/profiling/network/h200_prefill_to_decode_attn/kv_cache_transfer_lut.csv}"
 KV_PD_PLACEMENT="${KV_PD_PLACEMENT:-auto}"
 KV_LINK_TYPE="${KV_LINK_TYPE:-}"
@@ -67,21 +79,31 @@ KV_LUT_PRICING_MODE="${KV_LUT_PRICING_MODE:-piecewise_linear}"
 KV_EXTRA_LATENCY_MS="${KV_EXTRA_LATENCY_MS:-0.0}"
 KV_ALLOW_INFEASIBLE_PLACEMENT="${KV_ALLOW_INFEASIBLE_PLACEMENT:-0}"
 
-# Validate and normalize topology overrides before they reach CLI or Bash
-# arithmetic.  Leading zeros are accepted but converted to base 10.
-for topology_var in PREFILL_REPLICAS PREFILL_TP DECODE_ATTN_REPLICAS DECODE_ATTN_TP DECODE_FFN_REPLICAS; do
-  topology_value="${!topology_var}"
-  if [[ ! "$topology_value" =~ ^[0-9]+$ ]]; then
-    echo "ERROR: $topology_var must be a positive decimal integer, got '$topology_value'" >&2
+# Validate and normalize integer overrides before CLI/arithmetic (leading zeros -> base 10).
+for int_var in \
+  PREFILL_REPLICAS PREFILL_TP DECODE_ATTN_REPLICAS DECODE_ATTN_TP DECODE_FFN_REPLICAS \
+  PREFILL_MAX_TOKENS_IN_BATCH DECODE_ATTN_MAX_TOKENS_IN_BATCH \
+  PREFILL_LONG_PREFILL_TOKEN_THRESHOLD NUM_BLOCKS; do
+  int_value="${!int_var}"
+  kind="positive"
+  if [[ "$int_var" == "PREFILL_LONG_PREFILL_TOKEN_THRESHOLD" || "$int_var" == "NUM_BLOCKS" ]]; then
+    kind="non-negative"
+  fi
+  if [[ ! "$int_value" =~ ^[0-9]+$ ]] || { [ "$kind" = "positive" ] && (( 10#$int_value <= 0 )); }; then
+    echo "ERROR: $int_var must be a $kind decimal integer, got '$int_value'" >&2
     exit 2
   fi
-  topology_normalized=$((10#$topology_value))
-  if (( topology_normalized <= 0 )); then
-    echo "ERROR: $topology_var must be a positive decimal integer, got '$topology_value'" >&2
-    exit 2
-  fi
-  printf -v "$topology_var" '%d' "$topology_normalized"
+  printf -v "$int_var" '%d' "$((10#$int_value))"
 done
+
+if [ "$PREFILL_ENABLE_CHUNKED_PREFILL" != "true" ] && [ "$PREFILL_ENABLE_CHUNKED_PREFILL" != "false" ]; then
+  echo "ERROR: PREFILL_ENABLE_CHUNKED_PREFILL must be true or false, got '$PREFILL_ENABLE_CHUNKED_PREFILL'" >&2
+  exit 2
+fi
+if (( PREFILL_LONG_PREFILL_TOKEN_THRESHOLD > 0 )) && [ "$PREFILL_ENABLE_CHUNKED_PREFILL" != "true" ]; then
+  echo "ERROR: PREFILL_LONG_PREFILL_TOKEN_THRESHOLD ($PREFILL_LONG_PREFILL_TOKEN_THRESHOLD) > 0 requires PREFILL_ENABLE_CHUNKED_PREFILL=true" >&2
+  exit 2
+fi
 
 H200_PREFILL_CARDS=$(( PREFILL_REPLICAS * PREFILL_TP ))
 H200_DECODE_CARDS=$(( DECODE_ATTN_REPLICAS * DECODE_ATTN_TP ))
@@ -166,7 +188,13 @@ case "$WEIGHT_STREAM_OVERLAP_MODE" in
 esac
 
 case "$WEIGHT_STREAM_LAYERS" in
-  0) CPU_OVERHEAD_TEMPLATE="" ;;
+  0)
+    # Pass the HPP2 base table explicitly.  Omitting the flag would let the
+    # predictor auto-discover the new H200 canonical table, which would add
+    # Decode-Attention host time only in the non-streaming arm.  H200 has TP8
+    # while this table has TP16 rows, so H200 host terms stay zero.
+    CPU_OVERHEAD_TEMPLATE="$HPP2_CPU_OVERHEAD_TABLE"
+    ;;
   1|2|3)
     STREAM_CPU_OVERHEAD_FILE="data/profiling/cpu_overhead/hpp2_16rank/Qwen3-4B/cpu_overheads_kernel_only_stream${WEIGHT_STREAM_LAYERS}.csv"
     if [ ! -f "$STREAM_CPU_OVERHEAD_FILE" ]; then
@@ -311,8 +339,17 @@ CMD=(
   --cluster_config_decode_ffn_replica_config_network_device hpp2_16rank
   --cluster_config_decode_ffn_replica_config_memory_margin_fraction 0.0
 
+  # Role-scoped replica schedulers (base replica_scheduler_config_type defaults to sarathi;
+  # block_size stays fixed at 16 to match attention.csv and the shared predictor loader).
   --cluster_config_prefill_replica_scheduler_config_type vllm_v1
+  --cluster_config_prefill_replica_scheduler_config_max_tokens_in_batch "$PREFILL_MAX_TOKENS_IN_BATCH"
+  --cluster_config_prefill_replica_scheduler_config_long_prefill_token_threshold "$PREFILL_LONG_PREFILL_TOKEN_THRESHOLD"
+  --cluster_config_prefill_replica_scheduler_config_block_size 16
+  --cluster_config_prefill_replica_scheduler_config_num_blocks "$NUM_BLOCKS"
   --cluster_config_decode_attn_replica_scheduler_config_type vllm_v1
+  --cluster_config_decode_attn_replica_scheduler_config_max_tokens_in_batch "$DECODE_ATTN_MAX_TOKENS_IN_BATCH"
+  --cluster_config_decode_attn_replica_scheduler_config_block_size 16
+  --cluster_config_decode_attn_replica_scheduler_config_num_blocks "$NUM_BLOCKS"
   --cluster_config_decode_ffn_replica_scheduler_config_type orca
 
   --cc_backend_config_type analytical
@@ -345,12 +382,6 @@ CMD=(
   --replica_config_moe_routing_distribution_type balanced
   --replica_config_moe_routing_seed 42
 
-  --vllm_v1_scheduler_config_max_tokens_in_batch 8192
-  --vllm_v1_scheduler_config_long_prefill_token_threshold 64
-  --vllm_v1_scheduler_config_block_size 16
-  --vllm_v1_scheduler_config_num_blocks 4096
-  --vllm_v1_scheduler_config_enable_chunked_prefill
-
   --request_generator_config_type synthetic
   --synthetic_request_generator_config_num_requests "$NUM_REQUESTS"
   --length_generator_config_type fixed
@@ -358,10 +389,18 @@ CMD=(
   --fixed_request_length_generator_config_decode_tokens "$DECODE_TOKENS"
   "${ARRIVAL_ARGS[@]}"
 
-  # Use the filled HPP2 CPU-overhead table.  H200 clusters have no table and
-  # will log a warning and price their host terms as 0.
+  # Use the filled HPP2 CPU-overhead table. H200 roles have TP8 and this
+  # table only has TP16 rows, so they log a warning and price their host
+  # terms as 0; the stream depth comparison stays controlled.
   --no-random_forrest_execution_time_predictor_config_skip_cpu_overhead_modeling
   --random_forrest_execution_time_predictor_config_k_fold_cv_splits 3
+  # The canonical Qwen3-4B H200 kernel_gap.csv is for CO/PD. PD-AF rejects
+  # any existing gap table, so point the predictor at an empty path.
+  --random_forrest_execution_time_predictor_config_kernel_gap_input_file ""
+  # The canonical CUDA_EVENT CPU table carries forward_launch, which PD-AF
+  # rejects for two-stream eager pricing. PD-AF keeps the kernel-only HPP2
+  # table below; disable the CUDA_EVENT table.
+  --random_forrest_execution_time_predictor_config_cpu_overhead_input_file ""
 
   --metrics_config_output_dir "$OUT_DIR"
   --metrics_config_run_id "$RUN_ID"
@@ -374,6 +413,12 @@ CMD=(
   --no-metrics_config_enable_chrome_trace
   --no-metrics_config_write_json_trace
 )
+
+if [ "$PREFILL_ENABLE_CHUNKED_PREFILL" = "true" ]; then
+  CMD+=(--cluster_config_prefill_replica_scheduler_config_enable_chunked_prefill)
+else
+  CMD+=(--no-cluster_config_prefill_replica_scheduler_config_enable_chunked_prefill)
+fi
 
 if [ -n "$KV_LUT_PATH" ]; then
   if [ ! -f "$KV_LUT_PATH" ]; then
@@ -426,6 +471,7 @@ echo " model: Qwen3-4B"
 echo " PREFILL:    ${PREFILL_REPLICAS}x h200 TP${PREFILL_TP} (${H200_PREFILL_CARDS} GPU)"
 echo " DECODE_ATTN:${DECODE_ATTN_REPLICAS}x h200 TP${DECODE_ATTN_TP} (${H200_DECODE_CARDS} GPU)"
 echo " DECODE_FFN: ${DECODE_FFN_REPLICAS}x hpp2 TP16 (${HPP2_USABLE_MEMORY_MB} MiB usable, ${HPP2_PLANNING_OVERHEAD_MB} MiB overhead, 192 MiB nominal)"
+echo " schedulers: PREFILL=vllm_v1 (max_tokens=${PREFILL_MAX_TOKENS_IN_BATCH}, chunked_prefill=${PREFILL_ENABLE_CHUNKED_PREFILL}, long_prefill_threshold=${PREFILL_LONG_PREFILL_TOKEN_THRESHOLD}, num_blocks=${NUM_BLOCKS}); DECODE_ATTN=vllm_v1 (max_tokens=${DECODE_ATTN_MAX_TOKENS_IN_BATCH}, micro_batch=${DECODE_ATTN_MICRO_BATCH_SIZE}, num_blocks=${NUM_BLOCKS}); DECODE_FFN=orca"
 echo " HPP2 link:  M2N IB ${HPP2_M2N_BANDWIDTH_GBPS} Gbps + PCIe 18 GB/s; allreduce=${HPP2_ALLREDUCE_LINK} (${HPP2_INTRA_NODE_BW_GBPS} Gbps intra, ${HPP2_NETWORK_BW_GBPS} Gbps network)"
 echo " KV link:    placement=${KV_PD_PLACEMENT} (${H200_TOTAL_CARDS} H200), lut=${KV_LUT_PATH:-none}, mode=${KV_LUT_PRICING_MODE}, extra_lat=${KV_EXTRA_LATENCY_MS} ms"
 echo " requests:   $NUM_REQUESTS, prefill=$PREFILL_TOKENS, decode=$DECODE_TOKENS; $ARRIVAL_DESCRIPTION"
