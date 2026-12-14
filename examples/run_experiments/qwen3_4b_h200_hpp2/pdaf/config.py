@@ -58,7 +58,10 @@ def command_for(driver, repo, root, arm, run_id, count, trace_path, output, thre
         "--analytical_kv_cache_transfer_config_pd_placement": "same_node",
         "--analytical_kv_cache_transfer_config_lut_pricing_mode": "piecewise_linear",
         PROFILE_PREFIX + "linear_op_kernel_only_input_file": root / "profiles" / "{DEVICE}" / "{MODEL}" / "linear_op_kernel_only.csv",
-        PROFILE_PREFIX + "cpu_overhead_kernel_only_input_file": "./data/profiling/cpu_overhead/{NETWORK_DEVICE}/{MODEL}/cpu_overheads_kernel_only_stream2.csv",
+        PROFILE_PREFIX + "cpu_overhead_kernel_only_input_file": (
+            "./data/profiling/cpu_overhead/{NETWORK_DEVICE}/{MODEL}/cpu_overheads_kernel_only_stream2.csv"
+            if hpp2 else ""
+        ),
     }.items():
         set_value(command, key, value)
     for key in (
