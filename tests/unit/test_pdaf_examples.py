@@ -370,6 +370,28 @@ def test_qwen3_4b_pdaf_script_uses_network_device_template_for_weight_streaming(
     assert _option_value(argv, "--cluster_config_decode_ffn_replica_config_streamed_ffn_layers") == "3"
 
 
+def test_qwen3_4b_pdaf_stream0_pins_hpp2_cpu_table(tmp_path: Path) -> None:
+    argv = _capture_cli(
+        tmp_path,
+        "offline/qwen3_4b_pd_af.sh",
+        env_overrides={
+            "OUT_DIR": (tmp_path / "out").as_posix(),
+            "WEIGHT_STREAM_LAYERS": "0",
+            "HPP2_USABLE_MEMORY_MB": "180",
+        },
+    )
+
+    cpu_table = _option_value(
+        argv,
+        "--random_forrest_execution_time_predictor_config_cpu_overhead_kernel_only_input_file",
+    )
+    assert cpu_table == (
+        "data/profiling/cpu_overhead/hpp2_16rank/Qwen3-4B/"
+        "cpu_overheads_kernel_only.csv"
+    )
+    assert "h200_dgx" not in cpu_table
+
+
 def test_qwen3_4b_pdaf_allows_attention_replica_overrides(tmp_path: Path) -> None:
     argv = _capture_cli(
         tmp_path,
