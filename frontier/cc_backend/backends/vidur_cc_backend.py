@@ -67,6 +67,9 @@ class VidurCCBackend(BaseCCBackend):
         self._config: VidurCCBackendConfig = config
         self._models: Dict[str, BaseEstimator] = {}
         self._predictions: Dict[str, Dict[Tuple, float]] = {}
+        self._profiled_curves: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+        self._all_reduce_curves_by_workers: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
+        self._warned_extrapolation: set = set()
 
         # Thread lock for protecting in-memory cache access
         self._cache_lock = threading.RLock()
@@ -101,7 +104,8 @@ class VidurCCBackend(BaseCCBackend):
         self._initialize_models()
 
         logger.info(
-            f"VidurCCBackend initialized with {len(self._models)} models, "
+            f"VidurCCBackend initialized with {len(self._profiled_curves)} profiled curves "
+            f"and {len(self._models)} models, "
             f"all_reduce_file={self._all_reduce_input_file}, "
             f"send_recv_file={self._send_recv_input_file}, "
             f"fallback_network_bandwidth={self._network_bandwidth_gbps}Gbps, "
@@ -125,76 +129,154 @@ class VidurCCBackend(BaseCCBackend):
             NETWORK_DEVICE=self._network_device,
         )
 
+    def _build_profiled_curve(
+        self, df: pd.DataFrame, target_col: str
+    ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        """Build a sorted (size_bytes, median_ms) 1D lookup curve from profiled rows."""
+        if df.empty or "size" not in df.columns or target_col not in df.columns:
+            return None
+
+        grouped = (
+            df[["size", target_col]]
+            .dropna()
+            .groupby("size", as_index=False)[target_col]
+            .median()
+            .sort_values("size")
+        )
+        sizes = grouped["size"].to_numpy(dtype=np.float64)
+        medians = grouped[target_col].to_numpy(dtype=np.float64)
+        valid = np.isfinite(sizes) & np.isfinite(medians) & (sizes > 0) & (medians >= 0)
+        sizes = sizes[valid]
+        medians = medians[valid]
+        if len(sizes) == 0:
+            return None
+        return sizes, medians
+
+    def _predict_from_profiled_curve(
+        self,
+        op_name: str,
+        curve: Tuple[np.ndarray, np.ndarray],
+        data_size_bytes: int,
+        num_devices: Optional[int] = None,
+    ) -> float:
+        """Piecewise-linear interpolation over profiled bytes with continuous tail extrapolation."""
+        sizes, medians = curve
+        size_f = float(data_size_bytes)
+
+        if size_f <= sizes[0]:
+            return max(0.0, float(medians[0]))
+
+        if size_f <= sizes[-1]:
+            return max(0.0, float(np.interp(size_f, sizes, medians)))
+
+        warn_key = (op_name, num_devices)
+        if warn_key not in self._warned_extrapolation:
+            self._warned_extrapolation.add(warn_key)
+            logger.warning(
+                f"VidurCCBackend {op_name} query size={data_size_bytes}B exceeds profiled max "
+                f"{int(sizes[-1])}B (num_devices={num_devices}); using continuous upper-tail extrapolation."
+            )
+
+        # Extrapolate continuously from the upper profiled tail to avoid discontinuous jumps.
+        if len(sizes) >= 2 and sizes[-1] > sizes[-2] and medians[-1] > medians[-2]:
+            tail_slope_ms_per_byte = (medians[-1] - medians[-2]) / (
+                sizes[-1] - sizes[-2]
+            )
+            return max(
+                0.0,
+                float(medians[-1] + tail_slope_ms_per_byte * (size_f - sizes[-1])),
+            )
+
+        # Single-point or flat-tail fallback: add analytical bandwidth increment above sizes[-1].
+        delta_bytes = size_f - sizes[-1]
+        if op_name == "all_reduce" and num_devices is not None and num_devices > 1:
+            effective_delta = 2.0 * (num_devices - 1) / num_devices * delta_bytes
+            bw_gbps = self._get_fallback_bandwidth_gbps(num_devices)
+        else:
+            effective_delta = delta_bytes
+            bw_gbps = self._network_bandwidth_gbps
+        bw_bytes_per_ms = (bw_gbps * 1e9) / (8.0 * 1000.0)
+        return max(0.0, float(medians[-1] + effective_delta / bw_bytes_per_ms))
+
     def _initialize_models(self) -> None:
         """
-        Initialize ML models from cache or train new ones.
+        Initialize profiled collective curves (covering the full profiled byte range).
 
-        This method loads profiling data and trains/loads models for
-        all_reduce and send_recv operations.
+        This method loads profiling data for all_reduce and send_recv operations
+        and constructs exact piecewise-linear lookup curves across all profiled
+        message sizes (avoiding the legacy 100,000-element LUT truncation cliff).
 
         Thread-safe: Uses _cache_lock to protect in-memory cache updates.
         """
-        # Load all_reduce model if profiling data exists
+        # Load all_reduce profiled curves if profiling data exists
         if os.path.exists(self._all_reduce_input_file):
             try:
-                all_reduce_df = self._load_all_reduce_df(self._all_reduce_input_file)
-                if len(all_reduce_df) > 0:
-                    all_reduce_df = self._get_all_reduce_df_with_derived_features(
-                        all_reduce_df
+                raw_all_reduce_df = self._read_input_file(self._all_reduce_input_file)
+                intra_node_ar = raw_all_reduce_df[
+                    (raw_all_reduce_df["collective"] == "all_reduce")
+                    & (
+                        raw_all_reduce_df["num_workers"]
+                        == raw_all_reduce_df["devices_per_node"]
                     )
-                    model = self._train_model(
-                        model_name="all_reduce",
-                        df=all_reduce_df,
-                        feature_cols=["num_tokens"],
-                        target_col="time_stats.all_reduce.median",
+                ]
+                curves_by_workers: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
+                for nw, group_df in intra_node_ar.groupby("num_workers"):
+                    curve = self._build_profiled_curve(
+                        group_df, "time_stats.all_reduce.median"
                     )
-                    predictions = self._generate_predictions("all_reduce", model)
-                    # Thread-safe update of in-memory caches
+                    if curve is not None:
+                        curves_by_workers[int(nw)] = curve
+
+                primary_curve = curves_by_workers.get(int(self._num_devices))
+                if primary_curve is not None:
                     with self._cache_lock:
-                        self._models["all_reduce"] = model
-                        self._predictions["all_reduce"] = predictions
+                        self._all_reduce_curves_by_workers.update(curves_by_workers)
+                        self._profiled_curves["all_reduce"] = primary_curve
+                    sizes, _ = primary_curve
                     logger.info(
-                        f"Loaded all_reduce model with {len(all_reduce_df)} training samples"
+                        f"Loaded all_reduce profiled curve for num_devices={self._num_devices}: "
+                        f"{len(sizes)} sizes covering {int(sizes[0])}..{int(sizes[-1])} bytes "
+                        f"(all available worker counts: {sorted(curves_by_workers)})"
+                    )
+                elif curves_by_workers:
+                    with self._cache_lock:
+                        self._all_reduce_curves_by_workers.update(curves_by_workers)
+                    logger.warning(
+                        f"All-reduce profiling data has no rows for num_devices={self._num_devices} "
+                        f"(available: {sorted(curves_by_workers)}): {self._all_reduce_input_file}"
                     )
                 else:
                     logger.warning(
                         f"All-reduce profiling data is empty after filtering: {self._all_reduce_input_file}"
                     )
             except Exception as e:
-                logger.warning(f"Failed to load all_reduce model: {e}")
+                logger.warning(f"Failed to load all_reduce profiled curve: {e}")
         else:
             logger.warning(
                 f"All-reduce profiling data not found: {self._all_reduce_input_file}"
             )
 
-        # Load send_recv model if profiling data exists
+        # Load send_recv profiled curve if profiling data exists
         if os.path.exists(self._send_recv_input_file):
             try:
                 send_recv_df = self._load_send_recv_df(self._send_recv_input_file)
-                if len(send_recv_df) > 0:
-                    send_recv_df = self._get_send_recv_df_with_derived_features(
-                        send_recv_df
-                    )
-                    model = self._train_model(
-                        model_name="send_recv",
-                        df=send_recv_df,
-                        feature_cols=["num_tokens"],
-                        target_col="time_stats.send_recv.median",
-                    )
-                    predictions = self._generate_predictions("send_recv", model)
-                    # Thread-safe update of in-memory caches
+                curve = self._build_profiled_curve(
+                    send_recv_df, "time_stats.send_recv.median"
+                )
+                if curve is not None:
                     with self._cache_lock:
-                        self._models["send_recv"] = model
-                        self._predictions["send_recv"] = predictions
+                        self._profiled_curves["send_recv"] = curve
+                    sizes, _ = curve
                     logger.info(
-                        f"Loaded send_recv model with {len(send_recv_df)} training samples"
+                        f"Loaded send_recv profiled curve: {len(sizes)} sizes covering "
+                        f"{int(sizes[0])}..{int(sizes[-1])} bytes"
                     )
                 else:
                     logger.warning(
                         f"Send-recv profiling data is empty after filtering: {self._send_recv_input_file}"
                     )
             except Exception as e:
-                logger.warning(f"Failed to load send_recv model: {e}")
+                logger.warning(f"Failed to load send_recv profiled curve: {e}")
         else:
             logger.warning(
                 f"Send-recv profiling data not found: {self._send_recv_input_file}"
@@ -857,17 +939,30 @@ class VidurCCBackend(BaseCCBackend):
         if num_devices <= 1:
             return 0.0
 
-        # Thread-safe check if ML model is available
+        # Thread-safe lookup of profiled LUT curve (full byte-range coverage) or legacy ML cache
         with self._cache_lock:
+            curve = self._all_reduce_curves_by_workers.get(int(num_devices))
+            if curve is None and int(num_devices) == int(self._num_devices):
+                curve = self._profiled_curves.get("all_reduce")
             has_predictions = "all_reduce" in self._predictions
             predictions_cache = self._predictions.get("all_reduce", {})
+            model = self._models.get("all_reduce")
 
-        if not has_predictions:
+        if curve is not None:
+            result = self._predict_from_profiled_curve(
+                "all_reduce", curve, data_size_bytes, num_devices=num_devices
+            )
+            logger.debug(
+                f"predict_allreduce: data_size={data_size_bytes}, num_devices={num_devices}, "
+                f"result={result:.6f} ms (profiled LUT)"
+            )
+            return result
+
+        if not has_predictions and model is None:
             logger.debug("Using analytical fallback for allreduce")
             return self._analytical_fallback_allreduce(data_size_bytes, num_devices)
 
-        # Convert bytes to num_tokens for lookup
-        # Assuming FP16: 2 bytes per element
+        # Convert bytes to num_tokens (FP16 elements) for legacy ML cache/model lookup
         num_tokens = max(1, data_size_bytes // 2)
 
         # Thread-safe lookup in prediction cache
@@ -875,11 +970,24 @@ class VidurCCBackend(BaseCCBackend):
             result = predictions_cache[(num_tokens,)]
             logger.debug(
                 f"predict_allreduce: data_size={data_size_bytes}, num_tokens={num_tokens}, "
-                f"result={result:.6f} ms (ML model)"
+                f"result={result:.6f} ms (ML cache)"
             )
-            return max(0.0, result)
+            return max(0.0, float(result))
 
-        # Fallback to analytical if not in cache
+        # On-demand ML prediction (avoids falling back to 600 Gbps when > 100k elements)
+        if model is not None:
+            pred_val = float(
+                model.predict(pd.DataFrame({"num_tokens": [num_tokens]}))[0]
+            )
+            with self._cache_lock:
+                self._predictions.setdefault("all_reduce", {})[(num_tokens,)] = pred_val
+            logger.debug(
+                f"predict_allreduce: data_size={data_size_bytes}, num_tokens={num_tokens}, "
+                f"result={pred_val:.6f} ms (ML on-demand)"
+            )
+            return max(0.0, pred_val)
+
+        # Fallback to analytical if no profiled curve or model is available
         logger.debug(f"num_tokens={num_tokens} not in cache, using analytical fallback")
         return self._analytical_fallback_allreduce(data_size_bytes, num_devices)
 
@@ -908,16 +1016,28 @@ class VidurCCBackend(BaseCCBackend):
         """
         self._validate_data_size(data_size_bytes)
 
-        # Thread-safe check if ML model is available
+        # Thread-safe lookup of profiled LUT curve (full byte-range coverage) or legacy ML cache
         with self._cache_lock:
+            curve = self._profiled_curves.get("send_recv")
             has_predictions = "send_recv" in self._predictions
             predictions_cache = self._predictions.get("send_recv", {})
+            model = self._models.get("send_recv")
 
-        if not has_predictions:
+        if curve is not None:
+            result = self._predict_from_profiled_curve(
+                "send_recv", curve, data_size_bytes
+            )
+            logger.debug(
+                f"predict_send_recv: data_size={data_size_bytes}, "
+                f"result={result:.6f} ms (profiled LUT)"
+            )
+            return result
+
+        if not has_predictions and model is None:
             logger.debug("Using analytical fallback for send_recv")
             return self._analytical_fallback_send_recv(data_size_bytes)
 
-        # Convert bytes to num_tokens for lookup
+        # Convert bytes to num_tokens (FP16 elements) for legacy ML cache/model lookup
         num_tokens = max(1, data_size_bytes // 2)
 
         # Thread-safe lookup in prediction cache
@@ -925,11 +1045,23 @@ class VidurCCBackend(BaseCCBackend):
             result = predictions_cache[(num_tokens,)]
             logger.debug(
                 f"predict_send_recv: data_size={data_size_bytes}, num_tokens={num_tokens}, "
-                f"result={result:.6f} ms (ML model)"
+                f"result={result:.6f} ms (ML cache)"
             )
-            return max(0.0, result)
+            return max(0.0, float(result))
 
-        # Fallback to analytical if not in cache
+        if model is not None:
+            pred_val = float(
+                model.predict(pd.DataFrame({"num_tokens": [num_tokens]}))[0]
+            )
+            with self._cache_lock:
+                self._predictions.setdefault("send_recv", {})[(num_tokens,)] = pred_val
+            logger.debug(
+                f"predict_send_recv: data_size={data_size_bytes}, num_tokens={num_tokens}, "
+                f"result={pred_val:.6f} ms (ML on-demand)"
+            )
+            return max(0.0, pred_val)
+
+        # Fallback to analytical if no profiled curve or model is available
         logger.debug(f"num_tokens={num_tokens} not in cache, using analytical fallback")
         return self._analytical_fallback_send_recv(data_size_bytes)
 

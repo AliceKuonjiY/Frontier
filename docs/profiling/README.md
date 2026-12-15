@@ -4,6 +4,7 @@
 
 | Date       | Summary of Changes |
 | ---------- | ------------------ |
+| 2026-12-15 | Completed canonical 2026-12-10 Qwen3-4B H200 data with `attention_kernel_only.csv` and `attention.csv` (`kv_cache_size >= 256`), defaulted `attention_decode_batching_overhead_fraction` to `0.0`, and updated `VidurCCBackend` to full-range piecewise-linear LUT interpolation. |
 | 2026-12-11 | Pointed the PD experiment config at canonical 1210 data by default, added `--profile-source archive` for the 1209 baseline, clarified PD-AF's archive H200 table and H200-zero CPU behavior, and corrected Vidur/default-backend docs. |
 | 2026-12-10 | Merged the 2026-12-10 Qwen3-4B H200 re-test into the canonical data layout and documented PD-AF opt-outs. |
 | 2026-12-09 | Added the Qwen3-4B H200 kernel-gap correction and vLLM CustomAllreduce table usage for CO/PD/PD-AF runs. |
@@ -504,6 +505,8 @@ CUDA `12.8`).
 
 | Canonical file | Content | Runtime use |
 |------|---------|-------------|
+| `compute/h200/Qwen3-4B/attention.csv` | 971 × 66 (`kv_cache_size >= 256`) | Eager prefill/decode attention; adds short-KV (256/512/576) and fine prefill grids. |
+| `compute/h200/Qwen3-4B/attention_kernel_only.csv` | 436 × 70 (`kv_cache_size >= 256`) | CUDA-Graph decode & PD-AF DA attention; fixes stale `kv >= 1024` 3.5× inflation at `kv=512`. |
 | `compute/h200/Qwen3-4B/kernel_gap.csv` | 10 rows, TP1/2/4/8; TP16 empty | CO/PD auto-read; PD-AF scripts opt out. |
 | `compute/h200/Qwen3-4B/linear_op_kernel_only.csv` | 60 × 84 | CO/PD and H200 decode; adds the MLP columns. |
 | `compute/h200/Qwen3-4B/linear_op_ffn_tp16_2node_kernel_only.csv` | 15 × 84 | FFN-only TP16; attention/emb columns empty. |
@@ -569,10 +572,11 @@ selects Vidur for that cluster; it does not have a role-prefixed
 `all_reduce_input_file`. If the top-level backend is not `vidur`, that role
 falls back to a default Vidur config and ignores the top-level input-file
 override. `VidurCCBackend` filters by `num_workers`, `devices_per_node`, and
-`collective`, and ignores `config_role`; the 11 CustomAllreduce and 4
-NCCL-fallback rows per TP train one `num_tokens` regressor, so the 8 MiB
-transition may be smoothed. If exact piecewise behavior is required, split
-the table.
+`collective`, ignores `config_role`, and evaluates the full profiled message
+size range via exact piecewise-linear LUT interpolation (preserving the 8 MiB
+CustomAllreduce-to-NCCL transition without smoothing or premature analytical
+fallback; sizes above the profiled maximum extrapolate linearly from the upper
+measured slope).
 
 ### PD experiment inputs
 

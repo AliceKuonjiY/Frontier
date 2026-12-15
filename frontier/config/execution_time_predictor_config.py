@@ -139,8 +139,16 @@ class BaseExecutionTimePredictorConfig(BasePolyConfig):
         metadata={"help": "Max tokens per request for prediction."},
     )
     attention_decode_batching_overhead_fraction: float = field(
-        default=0.1,
-        metadata={"help": "Attention decode batching overhead fraction."},
+        default=0.0,
+        metadata={
+            "help": (
+                "Optional multiplicative attention decode batching overhead for "
+                "batch_size > 1. Defaults to 0.0 because modern batched attention "
+                "profiles (e.g. FlashInfer) already measure decode latency across "
+                "(batch_size, kv_cache_size) directly; pass 0.1 for legacy "
+                "single-sequence tables."
+            )
+        },
     )
     attention_prefill_batching_overhead_fraction: float = field(
         default=0.1,

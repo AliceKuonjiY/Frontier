@@ -140,11 +140,14 @@ class ExecutionTimePredictionModelManager(
         )
 
     def _should_train_communication_models(self, cluster_config: ClusterConfig) -> bool:
-        """Return whether shared-manager communication models should be trained."""
+        """Return whether shared-manager communication models should be trained.
+
+        Runtime collective predictions always delegate to ``self._cc_backend``
+        (including ``VidurCCBackend``), so shared-manager communication model
+        training is only needed when no CC backend is configured.
+        """
         cc_backend_config = getattr(cluster_config, "cc_backend_config", None)
-        if cc_backend_config is None:
-            return True
-        return cc_backend_config.get_type() == CCBackendType.VIDUR
+        return cc_backend_config is None
 
     def _analyze_cluster_requirements(self) -> Dict[str, Any]:
         """
