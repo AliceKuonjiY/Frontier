@@ -211,6 +211,8 @@ class Experiment:
     batch_size_cap: int = 0
     decode_cuda_graph_mode: str = "none"
     capacity_group: str = ""
+    hpp2_usable_memory_mb: float | None = None
+    hpp2_planning_overhead_mb: float | None = None
 
     @property
     def h200_prefill_cards(self) -> int:
@@ -300,6 +302,150 @@ ALLREDUCE_SPECS: list[tuple[str, float, str, float, float]] = [
 MEMORY_SPECS: list[tuple[str, int, str]] = [
     ("mem_stream2_p4d4_tp2", 2, "HPP2 最小可行流式层数；默认"),
     ("mem_stream3_p4d4_tp2", 3, "多流一层，比较 FFN residence"),
+]
+
+# Opt-in architectural upper-bound study (--stage direct_m2n):
+# removes weight streaming (Items 1-2) and HostBounce PCIe activation bounce (Item 3),
+# while sweeping M2N bandwidth (9/18/36 GB/s = 72/144/288 Gbps) and per-hop fixed
+# startup latency (Item 5: 0..20 us/hop). Keeps default 170 MiB / stream2 guard intact
+# by using the explicit diagnostic relaxed SRAM override (192 MiB usable, 10 MiB overhead).
+# name, protocol, bw_gbps, lat_ms, skip_cpu, comm_label, note
+DIRECT_M2N_SPECS: list[tuple[str, str, float, float, bool, str, str]] = [
+    (
+        "direct_m2n_full_sram_keep_pcie_144",
+        "host_bounce",
+        144.0,
+        0.0,
+        False,
+        "FullSRAM_PCIeAct_18GBs",
+        "消融 S2：全 SRAM 常驻（去两层权重流式），保留 PCIe 激活搬运，18 GB/s",
+    ),
+    (
+        "direct_m2n_full_sram_keep_pcie_288",
+        "host_bounce",
+        288.0,
+        0.0,
+        False,
+        "FullSRAM_PCIeAct_36GBs",
+        "消融 S2：全 SRAM 常驻（去两层权重流式），保留 PCIe 激活搬运，36 GB/s",
+    ),
+    (
+        "direct_m2n_72_lat0us",
+        "rdma",
+        72.0,
+        0.0,
+        True,
+        "DirectM2N_9GBs_0us",
+        "S3 去前三项（endpoint=0）：全 SRAM + Direct M2N，9 GB/s，0 us/hop",
+    ),
+    (
+        "direct_m2n_144_lat0us",
+        "rdma",
+        144.0,
+        0.0,
+        True,
+        "DirectM2N_18GBs_0us",
+        "S3 去前三项（endpoint=0）：全 SRAM + Direct M2N，18 GB/s，0 us/hop",
+    ),
+    (
+        "direct_m2n_144_lat2us",
+        "rdma",
+        144.0,
+        0.002,
+        True,
+        "DirectM2N_18GBs_2us",
+        "S3 去前三项 + 第 5 项延迟扫描：18 GB/s，2 us/hop（+0.144 ms/step）",
+    ),
+    (
+        "direct_m2n_144_lat5us",
+        "rdma",
+        144.0,
+        0.005,
+        True,
+        "DirectM2N_18GBs_5us",
+        "S3 去前三项 + 第 5 项延迟扫描：18 GB/s，5 us/hop（+0.360 ms/step）",
+    ),
+    (
+        "direct_m2n_144_lat10us",
+        "rdma",
+        144.0,
+        0.010,
+        True,
+        "DirectM2N_18GBs_10us",
+        "S3 去前三项 + 第 5 项延迟扫描：18 GB/s，10 us/hop（+0.720 ms/step）",
+    ),
+    (
+        "direct_m2n_144_lat15us",
+        "rdma",
+        144.0,
+        0.015,
+        True,
+        "DirectM2N_18GBs_15us",
+        "S3 去前三项 + 第 5 项延迟扫描：18 GB/s，15 us/hop（+1.080 ms/step）",
+    ),
+    (
+        "direct_m2n_144_lat20us",
+        "rdma",
+        144.0,
+        0.020,
+        True,
+        "DirectM2N_18GBs_20us",
+        "S3 去前三项 + 第 5 项延迟扫描：18 GB/s，20 us/hop（+1.440 ms/step）",
+    ),
+    (
+        "direct_m2n_288_lat0us",
+        "rdma",
+        288.0,
+        0.0,
+        True,
+        "DirectM2N_36GBs_0us",
+        "S3 去前三项（endpoint=0）：全 SRAM + Direct M2N，36 GB/s，0 us/hop",
+    ),
+    (
+        "direct_m2n_288_lat2us",
+        "rdma",
+        288.0,
+        0.002,
+        True,
+        "DirectM2N_36GBs_2us",
+        "S3 去前三项 + 第 5 项延迟扫描：36 GB/s，2 us/hop（+0.144 ms/step）",
+    ),
+    (
+        "direct_m2n_288_lat5us",
+        "rdma",
+        288.0,
+        0.005,
+        True,
+        "DirectM2N_36GBs_5us",
+        "S3 去前三项 + 第 5 项延迟扫描：36 GB/s，5 us/hop（+0.360 ms/step）",
+    ),
+    (
+        "direct_m2n_288_lat10us",
+        "rdma",
+        288.0,
+        0.010,
+        True,
+        "DirectM2N_36GBs_10us",
+        "S3 去前三项 + 第 5 项延迟扫描：36 GB/s，10 us/hop（+0.720 ms/step）",
+    ),
+    (
+        "direct_m2n_288_lat15us",
+        "rdma",
+        288.0,
+        0.015,
+        True,
+        "DirectM2N_36GBs_15us",
+        "S3 去前三项 + 第 5 项延迟扫描：36 GB/s，15 us/hop（+1.080 ms/step）",
+    ),
+    (
+        "direct_m2n_288_lat20us",
+        "rdma",
+        288.0,
+        0.020,
+        True,
+        "DirectM2N_36GBs_20us",
+        "S3 去前三项 + 第 5 项延迟扫描：36 GB/s，20 us/hop（+1.440 ms/step）",
+    ),
 ]
 
 # Eight fixed 8-card regression cases; all use the default communication
@@ -421,6 +567,26 @@ def build_all_configs(capacity_requests: int = CAPACITY_REQUESTS) -> list[Experi
             BASE_DECODE,
             weight_stream_layers=streamed,
             tier="core",
+            note=note,
+        )
+
+    # 4b) Opt-in Full-SRAM + Direct-M2N (zero weight-stream & PCIe endpoint) sensitivity.
+    for name, protocol, bandwidth, latency_ms, skip_cpu, label, note in DIRECT_M2N_SPECS:
+        _add(
+            cfgs,
+            name,
+            "direct_m2n",
+            BASE_PREFILL,
+            BASE_DECODE,
+            weight_stream_layers=0,
+            m2n_bw_gbps=bandwidth,
+            m2n_latency_ms=latency_ms,
+            m2n_protocol=protocol,
+            skip_cpu_overhead=skip_cpu,
+            comm_label=label,
+            tier="direct_m2n",
+            hpp2_usable_memory_mb=192.0,
+            hpp2_planning_overhead_mb=10.0,
             note=note,
         )
 
@@ -646,6 +812,18 @@ def build_command(
         "hpp2_16rank",
         "--cluster_config_decode_ffn_replica_config_memory_margin_fraction",
         "0.0",
+    ]
+    if exp.hpp2_usable_memory_mb is not None:
+        cmd.extend([
+            "--cluster_config_decode_ffn_replica_config_usable_memory_mb",
+            str(exp.hpp2_usable_memory_mb),
+        ])
+    if exp.hpp2_planning_overhead_mb is not None:
+        cmd.extend([
+            "--cluster_config_decode_ffn_replica_config_planning_overhead_mb",
+            str(exp.hpp2_planning_overhead_mb),
+        ])
+    cmd.extend([
         # Schedulers
         "--cluster_config_prefill_replica_scheduler_config_type",
         "vllm_v1",
@@ -749,7 +927,7 @@ def build_command(
         "--no-metrics_config_write_json_trace",
         "--log_level",
         "warning",
-    ]
+    ])
 
     return _append_arrival_and_cpu_flags(cmd, exp)
 
@@ -1874,6 +2052,29 @@ def write_summary(
                     r.get("note", ""),
                 ]
                 for r in sorted(memory, key=lambda x: x["name"])
+            ],
+        ))
+        out.append("")
+
+    direct_m2n = [r for r in rows if r.get("stage") == "direct_m2n"]
+    if direct_m2n:
+        out.append("## 全 SRAM 常驻 + Direct M2N 敏感性（显式 `--stage direct_m2n`）")
+        out.append("")
+        out.append(_table(
+            ["配置", "协议", "带宽 (Gbps)", "单跳延迟 (ms)", "TTFT", "TPOT", "E2E", "输出 tok/s", "说明"],
+            [
+                [
+                    r.get("name", "—"),
+                    r.get("m2n_protocol", "—"),
+                    _fmt(_to_float(r.get("m2n_bw_gbps")), 0),
+                    _fmt(_to_float(r.get("m2n_latency_ms")), 3),
+                    _fmt(_to_float(r.get("ttft_mean_ms"))),
+                    _fmt(_to_float(r.get("tpot_mean_ms")), 3),
+                    _fmt(_to_float(r.get("e2e_mean_ms"))),
+                    _fmt(_to_float(r.get("decode_tokens_per_second")), 0),
+                    r.get("note", ""),
+                ]
+                for r in sorted(direct_m2n, key=lambda x: x["name"])
             ],
         ))
         out.append("")
