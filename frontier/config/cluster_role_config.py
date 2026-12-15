@@ -453,8 +453,11 @@ class ClusterRoleConfigBuilder:
 
         base_config = self.cc_backend_config
 
-        # For Vidur config, we mainly use the base config values
-        # as Vidur-specific parameters are typically shared across clusters
+        get_value = self._cc_backend_value_reader(
+            cluster_prefix, base_config, VidurCCBackendConfig
+        )
+
+        # Propagate fallback bandwidth/latency overrides as well as profiling paths.
         if isinstance(base_config, VidurCCBackendConfig):
             return VidurCCBackendConfig(
                 profiling_data_dir=base_config.profiling_data_dir,
@@ -464,10 +467,17 @@ class ClusterRoleConfigBuilder:
                 send_recv_input_file=base_config.send_recv_input_file,
                 k_fold_cv_splits=base_config.k_fold_cv_splits,
                 num_training_job_threads=base_config.num_training_job_threads,
+                network_bandwidth_gbps=get_value("network_bandwidth_gbps", 100.0),
+                network_latency_us=get_value("network_latency_us", 1.0),
+                intra_node_bandwidth_gbps=get_value("intra_node_bandwidth_gbps", 600.0),
             )
         else:
-            # Create default Vidur config
-            return VidurCCBackendConfig()
+            # Create default Vidur config while still honoring cluster-specific overrides
+            return VidurCCBackendConfig(
+                network_bandwidth_gbps=get_value("network_bandwidth_gbps", 100.0),
+                network_latency_us=get_value("network_latency_us", 1.0),
+                intra_node_bandwidth_gbps=get_value("intra_node_bandwidth_gbps", 600.0),
+            )
 
     def _create_collective_sim_cc_backend_config(
         self, cluster_prefix: str
