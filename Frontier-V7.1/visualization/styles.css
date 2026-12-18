@@ -1,0 +1,120 @@
+:root{color-scheme:light;--navy:#10273e;--ink:#1b3349;--secondary:#52697e;--accent:#195cc0;--teal:#087768;--amber:#ae450c;--line:#d9e2ea;--paper:#fff;--canvas:#f3f6f9;--soft:#eff5fa;--shadow:0 2px 6px #0f2d4d07;--blue-fill:#c8e1fc;--orange-fill:#ffe1c9;--wait-fill:#fbd2dd;--red:#a02f51;--violet:#7252aa}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--canvas);color:var(--ink);font:14px/1.6 "Segoe UI","Microsoft YaHei",system-ui,sans-serif;font-variant-numeric:tabular-nums}
+.wrap{width:min(1240px,94%);margin-inline:auto}
+h1,h2,h3,p{margin:0}
+h1{font-size:30px;letter-spacing:.02em;line-height:1.25;color:var(--navy)}
+h2{font-size:18px;line-height:1.4;color:var(--navy)}
+h3{font-size:15px;color:var(--navy)}
+p{color:var(--secondary)}
+button,select{font:inherit;font-weight:500;color:var(--ink);cursor:pointer;max-width:100%;border:1px solid #cdd8e3;background:var(--paper);padding:7px 12px;line-height:1.5;border-radius:7px;min-height:36px}
+button:hover:not(:disabled),select:hover{border-color:#769ac3;background:#f1f6fb}
+button:disabled{opacity:.4;cursor:default}
+button:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid #1786cf;outline-offset:3px}
+label{display:flex;align-items:center;gap:8px;color:var(--secondary);font-size:13px;min-width:0;white-space:nowrap}
+input[type=range]{accent-color:var(--accent);cursor:pointer;min-width:0}
+.masthead{background:var(--navy);color:#fff}
+.mast,.wordmark,.hero,.actions,.controls,#workerControls,#reqControls,.arrows,.segmented,.examples,.panelTitle,#zoom,.pan,.inspect,.source,.keys,.legend,.buttonRow{display:flex;align-items:center;flex-wrap:wrap;gap:9px}
+.mast,.hero,.panelTitle,.inspect{justify-content:space-between}
+.mast{padding:13px 0}
+.wordmark{gap:12px;font-size:20px;font-weight:650;letter-spacing:.04em}
+.wordmark svg{color:#64dbc7}
+.wordmark span{color:#8de1d6;font-size:12px;letter-spacing:.05em;border-left:1px solid #537184;padding-left:12px}
+.actions button{background:transparent;border-color:#52677c;color:#f2f9ff;padding:5px 12px;min-height:33px;font-size:13px}
+.actions button:hover:not(:disabled){border-color:#b6dfec;background:#223e56}
+.hero{margin:25px 0 18px}
+.hero p{margin-top:7px;font-size:14px}
+.source{gap:7px;color:#146b5f;font-weight:500;font-size:13px}
+.dot{height:8px;width:8px;background:#13a58c;border-radius:50%}
+.controls{gap:18px;padding:13px 15px;background:var(--paper);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow)}
+.segmented{gap:3px;background:#edf2f7;padding:3px;border-radius:9px}
+.segmented button{background:transparent;border:0;min-height:32px;padding:5px 16px;color:var(--secondary);font-size:14px}
+.segmented button[aria-pressed=true]{background:var(--navy);color:white}
+#workerControls,#reqControls{gap:14px}
+.arrows{gap:4px}
+.arrows button,#zoom button{font-size:18px;line-height:1;min-width:34px;padding:5px 8px}
+#zoom #center{font-size:13px}
+.examples{gap:6px;margin-top:12px;font-size:13px;color:var(--secondary)}
+.examples button,.jump{min-height:29px;font-size:13px;background:transparent;padding:3px 9px;color:#195394;border-color:#c9d9ec}
+#error{border-left:4px solid #ba3963;color:#812346;background:#fde3ec;margin:16px 0;padding:10px}
+.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:17px 0}
+.metric{border-radius:10px;padding:12px 19px;background:var(--paper);border:1px solid var(--line)}
+.metric .label,.metric .unit{color:var(--secondary);font-size:13px}
+.metric strong{font-size:26px;font-weight:650;color:var(--navy);letter-spacing:-.015em}
+.metric .unit{margin-left:5px}
+.metric .comp{color:var(--amber);font-size:12px;line-height:1.5}
+.panel{border-radius:13px;background:var(--paper);border:1px solid var(--line);box-shadow:var(--shadow);padding:19px 24px;margin-bottom:17px;min-width:0}
+.panelTitle{gap:12px;margin-bottom:16px}
+#zoom{gap:6px;color:var(--secondary);font-size:13px}
+#rangeLabel{min-width:70px;text-align:center}
+.plot{display:grid;gap:5px;--axis:105px}
+.trackRow{display:grid;grid-template-columns:var(--axis) minmax(0,1fr);gap:8px;align-items:center}
+.axis,.track{position:relative;min-width:0;font-size:12px;user-select:none}
+.axis{height:20px;white-space:nowrap;color:var(--secondary)}
+.axis span{position:absolute}
+.track{overflow:hidden;height:34px;border-radius:3px;background:#f5f8fb;touch-action:pan-y}
+.trackRow .name{font-size:13px;font-weight:500;white-space:nowrap}
+.track:focus-within{z-index:2}
+.bar{position:absolute;top:3px;height:28px;text-align:center;font-size:12px;line-height:28px;overflow:hidden;white-space:nowrap;cursor:pointer}
+.plot.zoomed .bar:not(.isActive){box-shadow:inset -1px 0 0 #ffffffc9}
+.bar:hover,.bar.isActive{box-shadow:inset 0 0 0 2px currentColor;font-weight:650}
+.bar.focused{z-index:1}
+.bar.pref{background:#eae0fa;color:#604192}
+.bar.kv{background:#bcece1;color:#095f53}
+.bar.real{background:var(--blue-fill);color:#124e92}
+.bar.alt{background:var(--orange-fill);color:#9c3c0c}
+.bar.wait{color:#872248;background:repeating-linear-gradient(120deg,#ffdce4 0 4px,#f9c1d3 4px 8px)}
+.bar.launch{background:#f3cc7a;color:#6e4a0a}
+.guide{position:absolute;top:0;bottom:0;width:1px;background:#8398aa36;pointer-events:none}
+.edge{position:absolute;top:0;bottom:0;border-left:1px dashed #307d73;pointer-events:none;z-index:3}
+.hoverline{position:absolute;top:0;bottom:0;border-left:1px solid #0b3e67;pointer-events:none;z-index:4}
+#tooltip{position:fixed;z-index:30;max-width:min(340px,90vw);padding:9px 12px;color:white;background:#122a40f8;white-space:pre-line;border-radius:8px;font-size:13px;box-shadow:0 6px 28px #182a4120;pointer-events:none}
+.pan{font-size:12px;color:var(--secondary);margin:10px 0 14px}
+.pan input{flex:1}
+#explain,.inspect,.tip{border-radius:7px;background:var(--soft);color:#244462;padding:11px 14px;font-size:13px}
+.inspect{margin-top:8px;background:#f4f2fc;overflow-wrap:anywhere}
+.hint{font-size:12px;margin-top:13px}
+.scroll{overflow-x:auto;max-width:100%;margin-top:8px;scrollbar-width:thin}
+table{border-collapse:collapse;width:100%;font-size:13px}
+td,th{padding:8px 11px;text-align:right;white-space:nowrap;border-bottom:1px solid #e6edf3}
+th{color:var(--secondary);font-weight:500;font-size:12px}
+th:first-child,td:first-child{text-align:left;padding-left:2px}
+th:last-child,td:last-child{padding-right:2px}
+td.mode{font-weight:600}
+.blue{color:var(--accent)}
+.orange{color:var(--amber)}
+.pink{color:var(--red)}
+.keys,.legend{font-size:13px;color:var(--secondary);gap:8px 20px}
+.keys b{color:var(--navy);font-size:15px}
+.band{display:flex;height:18px;border-radius:4px;overflow:hidden;margin:13px 0}
+.legend{gap:8px 24px}
+.legend span,.reqKey{display:flex;align-items:center;gap:6px}
+.swatch{display:inline-block;width:10px;height:10px;border-radius:2px}
+.minor{margin-top:18px;border-top:1px solid var(--line);padding-top:15px;margin-bottom:12px}
+.barChart{display:grid;gap:3px;align-items:end;height:96px;margin:4px 0;border-bottom:1px solid var(--line);background:linear-gradient(transparent 49.5%,#edf2f8 50%,transparent 51%)}
+.barChart button{display:flex;flex-direction:column;justify-content:flex-end;height:100%;padding:0;border:none;background:transparent;min-width:0;border-radius:1px}
+.barChart button span{display:block;width:100%;min-height:1px;background:#8ab7e9}
+.barChart button.amber span{background:#f3b27a}
+.barChart button[aria-pressed=true] span{background:#0a54a7}
+.barChart button.amber[aria-pressed=true] span{background:#b74708}
+.barChart button span.q{background:#cf4776}
+.barChart button[aria-pressed=true] span.q{background:#9e1948}
+.barChart button:hover:not(:disabled){background:#e6eef6}
+.tickRow{display:flex;justify-content:space-between;font-size:11px;color:var(--secondary)}
+#itls .tickRow{margin-bottom:14px}
+#tokenStep{margin-top:10px}
+details{margin-top:10px}
+summary{cursor:pointer;color:var(--accent);font-size:13px}
+.reqGrid{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.reqGrid button{font-size:13px;min-height:28px;padding:3px 8px}
+.lifeRow{display:grid;grid-template-columns:85px minmax(0,1fr) 95px;align-items:center;font-size:13px;margin:8px 0}
+.lifeRow .band{margin:0;height:24px}
+.lifeRow>span:last-child{text-align:right}
+.buttonRow{gap:10px;margin-top:14px}
+footer{color:var(--secondary);font-size:12px;line-height:1.8;padding:2px 0 28px}
+dialog{border:0;border-radius:14px;box-shadow:0 16px 50px #0e25464a;color:var(--ink);background:white;padding:24px;max-width:min(620px,92vw)}
+dialog::backdrop{background:#06192880}
+dialog p{margin:5px 0 16px}
+@media(max-width:880px){.controls{gap:12px}.hero{margin:20px 0 16px}.panel{padding:15px}.metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.metric{padding:10px 12px}.metric strong{font-size:23px}.plot{--axis:88px}.trackRow .name{font-size:12px}.barChart{gap:2px}.wrap{width:95%}}
+@media(max-width:620px){h1{font-size:24px}h2{font-size:16px}.hero p{font-size:12px;line-height:1.9}.mast{padding:10px 0}.wordmark{font-size:17px;gap:7px}.wordmark svg{width:22px;height:22px}.actions{gap:5px}.actions button{font-size:12px;padding:6px 8px}.source{font-size:12px}.panel{padding:12px 10px}.controls{padding:11px;gap:10px}.controls>label,.segmented,#workerControls,#reqControls{width:100%}.controls>label select,.segmented button,#workerControls label:nth-child(2),#step,.controls #reqControls label,#rid{flex:1;min-width:0}.segmented button{padding:5px 2px}.controls label,.controls button,.controls select{font-size:12px;gap:4px}.controls select{padding:6px 5px}#workerControls,#reqControls{gap:7px}.arrows button{padding:4px 6px;font-size:16px;min-width:29px}.examples{gap:5px}.examples button{font-size:12px;padding:4px 6px}.metric .label,.metric .unit,.metric .comp{font-size:11px}.metric strong{font-size:20px}.plot{--axis:68px}.trackRow{gap:4px}.trackRow .name,.bar,.axis{font-size:11px}.track{height:32px}.bar{height:26px;line-height:26px}.pan{gap:6px}.pan label,.pan span{font-size:11px}.barChart{gap:1px;height:74px}.legend,.keys{gap:6px 12px;font-size:12px}.keys b{font-size:13px}.lifeRow{grid-template-columns:62px minmax(0,1fr) 75px;font-size:12px}.legend span{gap:4px}td,th{padding:7px;font-size:12px}.panelTitle{gap:8px}#explain,.inspect,.tip{padding:9px;font-size:12px}#zoom button{min-height:30px}.controls #reqControls label{flex-basis:100%}.source{margin-top:-5px}.hero{margin:16px 0 12px}.metrics{margin:12px 0}.barChart button{min-width:0}.scroll table{min-width:max-content}}

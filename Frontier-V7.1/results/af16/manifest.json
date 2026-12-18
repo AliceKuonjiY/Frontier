@@ -1,0 +1,294 @@
+{
+  "strict": false,
+  "bandwidth_GBps": 18.0,
+  "hop_us": 0.0,
+  "concurrency": [
+    1,
+    2,
+    4,
+    8,
+    16,
+    24,
+    32,
+    40,
+    48,
+    56,
+    64,
+    72,
+    80,
+    88,
+    96,
+    104,
+    112,
+    120,
+    128
+  ],
+  "model": "Qwen3-4B",
+  "prompt": 512,
+  "output": 64,
+  "placement": "cross",
+  "cards": 16,
+  "model_revision": "V7.1",
+  "hpp2_timing": "analytic_sol",
+  "sol": {
+    "compute_efficiency": 1.0,
+    "memory_efficiency": 1.0,
+    "overlap": 1.0
+  },
+  "peak_tflops_per_die": 380.1088,
+  "sram_TBps_per_die": 47.5136,
+  "ring_GBps": 266.0,
+  "measured_hpp2": false,
+  "base_commit": "c4336dcd5928278ba423bf45c294d8644822d9ea",
+  "framework": "HPP2sim-main 08fe5d19501d9319f2481888c54e76742117dc49",
+  "splits": {
+    "h200": [
+      [
+        2,
+        2,
+        12
+      ],
+      [
+        2,
+        4,
+        10
+      ],
+      [
+        2,
+        6,
+        8
+      ],
+      [
+        2,
+        8,
+        6
+      ],
+      [
+        2,
+        10,
+        4
+      ],
+      [
+        2,
+        12,
+        2
+      ],
+      [
+        4,
+        2,
+        10
+      ],
+      [
+        4,
+        4,
+        8
+      ],
+      [
+        4,
+        6,
+        6
+      ],
+      [
+        4,
+        8,
+        4
+      ],
+      [
+        4,
+        10,
+        2
+      ],
+      [
+        6,
+        2,
+        8
+      ],
+      [
+        6,
+        4,
+        6
+      ],
+      [
+        6,
+        6,
+        4
+      ],
+      [
+        6,
+        8,
+        2
+      ],
+      [
+        8,
+        2,
+        6
+      ],
+      [
+        8,
+        4,
+        4
+      ],
+      [
+        8,
+        6,
+        2
+      ],
+      [
+        10,
+        2,
+        4
+      ],
+      [
+        10,
+        4,
+        2
+      ],
+      [
+        12,
+        2,
+        2
+      ]
+    ],
+    "hpp2": [
+      [
+        2,
+        6,
+        8
+      ],
+      [
+        4,
+        4,
+        8
+      ],
+      [
+        6,
+        2,
+        8
+      ]
+    ]
+  },
+  "groups": [
+    "h200",
+    "hpp2"
+  ],
+  "admission": "TP2 DA, FIFO 32 per replica",
+  "f_placement": "H200 TP2 or HPP2 TP16 x 1",
+  "hpp2": "36 FP8 FFN layers resident, BF16 activations on chip, no host fallback",
+  "axes": [
+    "1000 / mean(tpot_ms)",
+    "64 * c * 1000 / duration_ms"
+  ],
+  "inputs": {
+    "data/config/models/Qwen3-4B.json": "ab4032aa640535ecd8b170e38913c037f7e029cb1f81175b6bd9506d4d239b36",
+    "data/fixtures/local8.json": "b7a78b04e1ea3bbdee19bf3b034ecdc8d3f59bed16e4cfe0ddcd65ca0e922d03",
+    "data/profiles/direct_m2n_profile.json": "52a8b66828ae7a68eaef650e926b91b0532b36fb4d497b89644c7ae61f7ca65a",
+    "data/profiles/gpu_profile.json": "b4395860d81da5163728b367e1e026bbc2ee6dcea5b2558628ae8dee1b8fbdbf",
+    "data/profiles/hpp2_sram.json": "fed87ef24084a620a87dab98320449ff789d9a0a2ddf2d015f3db674f472c6e8",
+    "data/profiles/service_profile.json": "69623f7c5dacb425aacfaa8ed8016c772618e8e77a029f1ba38131b5a6c50572",
+    "data/profiling/compute/h200/Qwen3-4B/attention_kernel_only.csv": "ea8d2961292520ae1788c6605bf57aa4024f9a74c98e3b93a439f3934769f0b6",
+    "data/profiling/compute/h200/Qwen3-4B/kernel_gap.csv": "dab1b7c62f43a34a9033621bb723d67a4cd32f940d758b203544c729c5d55885",
+    "data/profiling/compute/h200/Qwen3-4B/linear_op_kernel_only.csv": "a802c6e7569b788a17e0e35de0d165e58698aa44cf7249e5075aee6bd98680cd",
+    "data/profiling/compute/hpp2/Qwen3-4B/linear_op_kernel_only.csv": "b42f4ea6a0f0eab9d680bdc925075daa6dff84dd48cc835fa2e6af88d7a7a8c5",
+    "data/profiling/network/h200_dgx/all_reduce_vllm_custom_ar.csv": "33c399c7abcd15a18ad7490a6d73ffc90324fbfcf969d77de39b7d90c28c16c6",
+    "experiments/concurrency/__init__.py": "ae8b43a61cd86ae27079204aa1bd385f95ead2b2ae4ffee267a685cab84c827e",
+    "experiments/concurrency/sweep.py": "8b0d206e2940545a962c8ac98e1e2de7c1a7f65f91541acf551ca21297c6cb6b",
+    "experiments/heterogeneous/__init__.py": "a37a963a914ea276e358ef927222173bd4363a56c349c1b40939000e1843deaf",
+    "experiments/heterogeneous/ffn_breakdown.py": "a0b81a5a61d27192f5dd52466c83dad53b54a0446f7926fa88d29e9acaafb8e1",
+    "experiments/heterogeneous/ideal.py": "76e02d808503f6740f2ebc281538ff34519e0dd6da4e13245c2da462da9767ff",
+    "experiments/heterogeneous/model.py": "60bc2a66b819a3a6f6f2885928941ee6689854f968483822b796fefa36ab11c8",
+    "experiments/heterogeneous/study.py": "88db38d4a78cb88abe044056998fb018213f86227e21af216e6db20641b59b95",
+    "experiments/inputs.py": "3103a0fe5597660d12e5a0502e2b71408a67fba13c45856240be2333b857e7e3",
+    "experiments/pareto/__init__.py": "f5791b1bd3cadfbbdd951101373fce29e5feb9696b653188e722f4864d853ee2",
+    "experiments/pareto/chart.py": "37c224a08a8e2384f83a057538a89f61c01d4265837c3bd3d81e2d3cb9890d9a",
+    "experiments/pareto/explorer.py": "47d2ca134c6709cb93c394dba8d2e64f87df47044601d95898a62c1651977356",
+    "experiments/pareto/frontier.py": "723f1cb2509fc2bc2c45dec344b9d5cc3afdc41bce622e251a523f7252fa44f7",
+    "experiments/pareto/plot_qps.py": "fde0f2808c24b7cffe42df4551cb2d846fd272c7a1ce654f3780a5bf25d7338d",
+    "experiments/pareto/redraw.py": "14b82f4718a4d41b8dc22ced932c861573eb666e52f927fc65af41179f1c9ce9",
+    "frontier/__init__.py": "a4b4283eed251f9b2e39c94d3d483e375aff266c6cd099c5ad6af3ab40410078",
+    "frontier/engine/__init__.py": "503f0b9f472fc7a20afd64ddab3abbf305f5041ab9a8bc5b67d6cbef56d8b22f",
+    "frontier/engine/arrivals.py": "3c2ea4d439c149544b9a1a0aab7dfff829635862d92b569ee788b93c1319027c",
+    "frontier/engine/cli.py": "ee56f5b2c8c24e5891584c06a81f9ab3319c130bbca705c4d956fb8e23c4e6f1",
+    "frontier/engine/deployment.py": "5ce1caed0d7985f343ee3c2b154883d7ffaeeb057addcf42e76c777c3e6885a2",
+    "frontier/engine/engine.py": "c93a24ab773b544266e64e2e63de59e85197ed2ca0f9b76f35988c4268b4e6d6",
+    "frontier/engine/events.py": "011b1bc4fcdbfbfd45c840fd6de4a75ac60aa2f8c17bd07345ee4de00a93f43a",
+    "frontier/engine/legacy.py": "e68563509d6cf8655c802dced6c21339d89865c1c564f93df580aa4ec0223135",
+    "frontier/performance/__init__.py": "2c297d5dac91ff134bc9576c7c261db7829531877d6a9a7dd6e120e562dfa949",
+    "frontier/performance/build_direct_m2n.py": "204ce6f677bdc118023303ca947835d00bdb2f02e557a821857ecf67621a074b",
+    "frontier/performance/direct_m2n.py": "f7d9ee671f4f36f077a58713a919a29216da8a424854a284c87212953c97bdc6",
+    "frontier/performance/gpu.py": "e82e38bb4ab525203a9720cc691eef1c118c75fb2fa8196abbd61fb5689a0997",
+    "frontier/performance/hpp2_sol.py": "e9fccc313323c30f0af8d6d7329f5de78b03b03d95b8292c3e8479274cad0e4a",
+    "frontier/performance/kv_cache.py": "14fcd09abc20fc631fbe527a8ed29ac645623c6a9b54def8ab7593d066a71091",
+    "frontier/performance/performance.py": "ac5e1d8fb5879966198c0e2957720e5ee769d6ba6d08a7bb602703f6dc2ed3c0",
+    "frontier/performance/residency.py": "9441aa9750e143f8f83817e48c640ba802a5bd1b5cc68df19834ca9c2eb3ba31",
+    "frontier/performance/sol_options.py": "78d3fb252dcea6e2240287bcc4421ee27fc625774946e472ee10c44fa444c895",
+    "run.py": "c34f849e7028a5d31b2535dd3d5ab873b2de5b76af6c45b43dbfab5ade3813e5"
+  },
+  "outputs": {
+    "by_concurrency.csv": "ddf9791a3db3c83c06449b5f88d609736707408985a85bfc5d4dfc8cf1867036",
+    "explorer.html": "1840a4e881313a22704af1fbb89c1810ff69418c199194af8150aa77f03a1618",
+    "fixed_p4a4f8/by_concurrency.csv": "116617c7f84eeb60342b5b4ac4bd4ed0b1375d1e55709f03ac438270095dc7ab",
+    "fixed_p4a4f8/explorer.html": "09951e0534770d3b6b6bd5704e772fa507d18551843abdbf112f276ae890364b",
+    "fixed_p4a4f8/group_frontier.csv": "a3e51fe44b58ca321b87def70b744d7f738ab65e7d9a05baf8c0d71fc0bbf972",
+    "fixed_p4a4f8/joint_frontier.csv": "38b205dbe9388cf426d61f2f5a0b4be9c90e5148d0d2ff4fb6a9e31f674c1f5d",
+    "fixed_p4a4f8/pareto_af16.pdf": "42097216bde4fb14cd0347e36d4c36f6d266cf401279aea529a17a6a3cb4fc32",
+    "fixed_p4a4f8/pareto_af16.png": "7b4a2277f79a98920a28f550cd86d5fce2bba86ca066eaf32f5180c10543150f",
+    "fixed_p4a4f8/pareto_af16.svg": "faa65a14782e73d2b3e15caadd05deec43d8be2b2ecd6c9fa447b323d545477c",
+    "fixed_p4a4f8/pareto_af16_joint.png": "e1631800e2dd5982f4111f0cd96cc8652ceb53606015fceecf2c409d158f5ac4",
+    "fixed_p4a4f8/peaks.csv": "8864cf6ed868c33bc00bdbf62f6db911bfee2b80b7234317fda2065d2a589167",
+    "fixed_p4a4f8/points.csv": "9f8486a6891d8d70086db84205e7d6334ffde0e51374a5c803f70325a7c9d449",
+    "fixed_p4a4f8/sla.csv": "a7df9d89205e8eb8bb77f711c46b3e7e67c4f2a6668fa9f688937f9649afb341",
+    "group_frontier.csv": "e651372a2f7144825333299f2cfd2cc35c92d87f0dce906411ac09dc8f325e46",
+    "joint_frontier.csv": "3596af85e5f6b987967a91dd8941b520a03fd9bf6da6842ec76767e94dc0100e",
+    "paired_f8/by_concurrency.csv": "94ac3a1fad4d5da673e22352193b1682a3d2934c462ade3d5a91dd5e908d3e6c",
+    "paired_f8/explorer.html": "7159c56c4cc557b0f9f37e9effd4ce2c36c2886eb3c368f03ce77e3f092f0267",
+    "paired_f8/group_frontier.csv": "385bbfae4fecd760a4246ad9f80cdeccafb9bebb40aed81b2a0e436c70d2c855",
+    "paired_f8/joint_frontier.csv": "a40ff2e783832fe181bf4141bdf6b700ec2c28f973e2c16860ad7e48a2e34c95",
+    "paired_f8/pareto_af16.pdf": "cc32af76146583669081bbc1ac505b9eec5039a487a6415a619287f65f1ca0c8",
+    "paired_f8/pareto_af16.png": "fe5dc6d90d39b07def321b977c07b71c9819956694ea07ae4a6c2cb35aaa607a",
+    "paired_f8/pareto_af16.svg": "8a69591ec7be0f606967daab330753f81aecb33a296bacfc72864de65b69440b",
+    "paired_f8/pareto_af16_joint.png": "4b648e1797e8821cf294f47a163a5de5be75f6cf07453fe7c3f6bde353c8902c",
+    "paired_f8/peaks.csv": "bb1b266c4ad51aaf577c48676b7ab0c5a1e365f9f351b4da82ccd3b809d644d5",
+    "paired_f8/points.csv": "a4d52f11cb7cbf4e210b3c0f31b5c999df0fc86f5c67836dda77937623fc26b7",
+    "paired_f8/sla.csv": "329b0bbb6af187a510d3aaf18b75c502a5a5e9c1741c5e24808b6720f13232d2",
+    "pareto_af16.pdf": "03b396337dd3aed1a4da8bfc0484cc383ba3b01e3d4de8f692ca69edeab2ae61",
+    "pareto_af16.png": "153d7e4ea6cc701bd322561dd75b662a90da10b0911710918f05977e726ff71f",
+    "pareto_af16.svg": "462b6a4c8851176900d1aad41d2d5dd9f581d6756756b0bc39ece1c96a4aa99e",
+    "pareto_af16_joint.png": "50803331d185a9ac9123ce5f192827899662c683648d5931f3418a9291a5331b",
+    "peaks.csv": "bd08ee4762ca881838590b0237ffb5de60ee25b6687d7b53274bb8dbb7d95c6c",
+    "points.csv": "70271c3908520298d69d4a2cedbe8f74ecb42335478846dbb96b6d089981397b",
+    "scenario.json": "95d29066d8d1baa9aaf751bbf8b3802991c308982468e980afed13ea880281c9",
+    "sla.csv": "f9a25d67215e72c3019e46850886aba389879fd358668298d4f584a47dcf7f4a",
+    "sol_assumptions.json": "1521dde64514c7109cf4f92796aa4f9f9b49b8a802e04eb14608d63525af1040",
+    "sram.csv": "b2260227c3a11a2a9071479fb90cef2220a3e4d215c19f0214cdfbe878f3834f",
+    "v7_replay.csv": "97fe2aad0611bc4f72a18e3d51b929b0503ac19a217ca4dfdc965daa1d1638cf"
+  },
+  "scenario": "qwen3_4b_tp16_resident_fp8_bf16_direct_m2n",
+  "ideal": true,
+  "hpp2_chips": 8,
+  "dies_per_chip": 2,
+  "native_memory_guard": "diagnostic: SCALE reservation retained, extra planning overhead waived",
+  "physical_mib_per_die": 192.0,
+  "scale_reserved_mib_per_die": 22.0,
+  "usable_mib_per_die": 170.0,
+  "planning_mib_per_die": 0.0,
+  "resident_weight_bytes_per_die": 168099840,
+  "activation_bytes_per_token_per_die": 19008,
+  "activation_breakdown_bytes": {
+    "input_hidden": 5120,
+    "output_hidden": 5120,
+    "tp_allreduce_buffer": 5120,
+    "gate_up_intermediate": 2432,
+    "act_output": 1216
+  },
+  "allocation": "min(C, 32 * number of A replicas) token slots per die, reused across layers",
+  "weight_stream_layers": 0,
+  "pcie_activation": false,
+  "endpoints": false,
+  "protocol": "Direct M2N",
+  "direction_GBps_per_a_replica": 18.0,
+  "startup_us_per_hop": 0.0,
+  "layers": 36,
+  "vector_bytes": 5120,
+  "service_engine": "Frontier Trace V7.1 AF16",
+  "archive_sha256": "5fe64364e5abd798374f5705f5553992d96e7cefb784bcc340dabdf11d934c79"
+}

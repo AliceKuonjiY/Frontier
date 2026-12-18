@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; font-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Frontier V7.1 · 解码时间线</title>
+<style>__STYLES__</style>
+</head>
+<body>
+<header class="masthead"><div class="wrap mast">
+<div class="wordmark"><svg viewBox="0 0 30 30" width="30" height="30" aria-hidden="true"><path d="M2 4H25 M2 11H15 M19 11H28 M2 18H9 M13 18H22 M2 25H10" stroke="currentColor" stroke-width="4" fill="none" stroke-linecap="round"/></svg>Frontier <span>V7.1</span></div>
+<div class="actions"><button id="helpOpen">读图指南</button><button id="upload">打开数据</button><input type="file" accept=".json" id="file" hidden><button id="restore" hidden>返回内置数据</button></div>
+</div></header>
+<main class="wrap">
+<section class="hero">
+<div><h1>解码时间线</h1><p>Qwen3-4B　·　P4 / A4 / F8　·　H200 + HPP2　·　输入 512，输出 64 tokens</p></div>
+<div class="source"><span class="dot"></span><span id="source">内置仿真</span></div>
+</section>
+<div id="error" role="alert" hidden></div>
+<section class="controls" aria-label="选择轨迹">
+<label>到达轨迹<select id="trace"></select></label>
+<div class="segmented" role="group" aria-label="时间范围">
+<button id="local" aria-pressed="true">局部对照</button>
+<button id="full" aria-pressed="false">整轮</button>
+<button id="request" aria-pressed="false">单请求</button>
+</div>
+<div id="workerControls"><label>A 副本<select id="replica"><option value="0">A0</option><option value="1">A1</option></select></label>
+<label>解码步<select id="step"></select></label>
+<div class="arrows"><button id="prev" aria-label="上一步">‹</button><button id="next" aria-label="下一步">›</button></div>
+</div>
+<div id="reqControls" hidden><label>请求编号<select id="rid"></select></label><button id="waitMost">就绪后等待最长</button><button id="pauseMost">输出停顿最长</button></div>
+</section>
+<div id="examples" class="examples"></div>
+<section id="system">
+<div id="systemMetrics" class="metrics"></div>
+<article class="panel">
+<div class="panelTitle"><h2 id="timelineHeading">调度时序</h2><div id="zoom"><button id="out" aria-label="缩小时间线">−</button><span id="rangeLabel"></span><button id="in" aria-label="放大时间线">＋</button><button id="center">居中</button></div></div>
+<div id="plot" class="plot" aria-label="按仿真时刻排列的阶段"></div>
+<div class="pan"><label for="pan">平移窗口</label><input id="pan" type="range" min="0" max="10000" value="0"><span id="panText"></span></div>
+<div id="explain" aria-live="polite"></div>
+<div id="inspect" class="inspect" hidden></div>
+<div id="timing"></div>
+<p class="hint">色块按时间定位。点击解码步查看组成，点击 KV 或预填充查看请求。斜纹表示执行结束后等待 KV 解锁。所有时间都从首个请求到达起算。</p>
+</article>
+<article class="panel">
+<div class="panelTitle"><h2 id="breakTitle">解码步耗时分解</h2><label id="sideLabel">计时方案<select id="side"></select></label></div>
+<div id="stepDetails"></div>
+<div id="layerPanel">
+<div class="panelTitle minor"><h3>FFN 逐层服务</h3><label>层号<select id="layer"></select></label></div>
+<div id="layerLine"></div><div id="layerDetails"></div>
+<p class="hint">每列是该层的 FFN 等待与设备服务时长，单位为微秒。设备服务包括 FFN 算子和 TP 规约。各层的到达时刻由仿真事件记录。</p>
+</div>
+</article>
+</section>
+<section id="client" hidden>
+<div id="clientMetrics" class="metrics"></div>
+<article class="panel"><div class="panelTitle"><h2 id="requestHeading">请求生命周期</h2><button id="firstStep">定位首次入批</button></div>
+<div id="lifecycle"></div>
+</article>
+<article class="panel">
+<div class="panelTitle"><h2>相邻 token 输出间隔</h2><label>第几个 token<select id="token"></select></label></div>
+<div id="itls"></div><div id="itldetails"></div>
+<button id="tokenStep">定位原版解码步</button>
+</article>
+</section>
+<footer>
+<p id="condition"></p>
+<p>同一轨迹的请求到达时间与路由固定。H200 使用实测校准，HPP2 按理想全驻留 SOL 估算。所有运行均为 128 条有限请求，结果不代表实机持续负载。</p>
+</footer>
+</main>
+<div id="tooltip" role="tooltip" hidden></div>
+<dialog id="help"><div class="panelTitle"><h2>怎样看这张时间线</h2><button id="helpClose">关闭</button></div>
+<h3>先找一个解码步</h3>
+<p>选择到达轨迹、A 副本和步号。局部对照显示相邻事件，整轮可观察负载形成与排空。蓝色是 V7.1 的实际批宽计时，橙色是人为改变预测耗时的敏感性对照。两者都是 8 张 H200 加 8 张 HPP2 的仿真。</p>
+<h3>再看等待发生在哪儿</h3>
+<p>P 负责预填充，A 负责解码注意力，F 负责前馈网络。KV 传输时，已启动的解码步仍可执行，完成后可能等到传输结束才能提交。斜纹只标出额外等待。KV 结束后还有请求就绪延迟，同一段时间内的多条轨道不能直接相加。</p>
+<p>解码步包含 36 层计算、通信、F 排队和调度间隔。单独的 F 设备服务只含 FFN 算子和 TP 规约。A–F 采用 Direct M2N，每个 A 副本每方向 18 GB/s，固定单跳延迟为零。F 采用 8 片双 die HPP2 组成 TP16，一组服务两个 A 副本。</p>
+<h3>最后看请求体验</h3>
+<p>TTFT 从请求到达到首个 token。TPOT 是首个与最后一个 token 之间的 63 个间隔的均值。端到端时延包括请求收尾。点击某个 token 就能追到对应的原版解码步。步号、请求号和副本号从 0 开始，层号与 token 编号从 1 开始。</p>
+<h3>分享与导入</h3>
+<p>直接发送这个 HTML 即可。接收者保存后用现代浏览器打开，无需安装软件或联网。“打开数据”可读取配套构建程序导出的 JSON，也可读取仿真器的 compact.json。精简数据缺少逐层记录时，仅展示可核对的指标。数据只在当前浏览器处理。</p>
+</dialog>
+<script type="application/json" id="dataset">__DATASET__</script>
+<script>__CODE__</script>
+</body>
+</html>

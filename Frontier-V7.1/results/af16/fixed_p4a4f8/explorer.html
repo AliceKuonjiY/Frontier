@@ -1,0 +1,451 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>16 卡 AF 分离的 Decode 帕累托前沿 · Frontier V7.1</title>
+<style>
+:root{--ink:#142b3b;--soft:#526776;--rule:#dbe4ea;--orange:#bd530f;--accent:#006d71}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:#f2f5f7;color:var(--ink);font:14px/1.55 "Segoe UI","Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif;font-variant-numeric:tabular-nums}
+main{margin:clamp(0px,2vw,30px) auto;max-width:1350px;background:white;padding:clamp(16px,3vw,42px);box-shadow:0 5px 34px #1634440a}
+h1,h2,p{margin:0}
+h1{font-size:clamp(22px,2.4vw,32px);line-height:1.4}
+.head,.bar,.choices,.check,.legend,.filters,.labels,.row{display:flex;align-items:center;flex-wrap:wrap}
+.head,.bar,.legend,.row{justify-content:space-between;gap:8px 18px}
+.eyebrow{font-size:14px;font-weight:600;letter-spacing:.02em;color:var(--soft)}
+.sub{color:var(--soft);margin:10px 0 18px}
+.bar{padding:12px 0;border-block:1px solid var(--rule)}
+button,select,input{font:inherit;color:inherit;accent-color:var(--accent);cursor:pointer}
+input[type=checkbox]{width:16px;height:16px;margin:0}
+button,select{border:1px solid #bdccd4;border-radius:5px;background:white;padding:5px 11px}
+button:hover,select:hover{background:#f2f7fa}
+:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.choices,.filters{gap:12px 22px}
+.check{gap:8px;cursor:pointer;font-weight:600}
+.check:has(input:not(:checked)){color:#6a7a87}
+.check:has(input:not(:checked)) .key{opacity:.35}
+.key{display:inline-block;width:26px;height:2.5px;background:var(--c);position:relative}
+.key:before{content:"";position:absolute;left:8px;top:-4px;border:1px solid white;width:9px;height:9px;background:var(--c);border-radius:50%}
+.diamond:before{border-radius:1px;transform:rotate(45deg)}
+.joint-key{width:22px;border-top:2px dashed var(--ink)}
+#reset{color:var(--accent);font-weight:600}
+.legend{color:var(--soft);font-size:13px;margin:16px 0 4px}
+#count{color:var(--ink);font-weight:600}
+.chart{display:grid;grid-template-columns:minmax(0,1fr) minmax(248px,23%);gap:clamp(18px,2vw,38px)}
+.frame{position:relative;min-width:0}
+#plot{display:block;width:100%;height:clamp(420px,43vw,570px);overflow:visible}
+#plot text{fill:var(--soft);font-size:12px;pointer-events:none}
+#plot .axis{fill:var(--ink);font-size:14px;font-weight:650}
+#plot .point{cursor:pointer;outline:none}
+.pin-ring{stroke:none;fill:none;pointer-events:none}
+.point:is(:hover,:focus-visible,[aria-pressed=true]) .pin-ring{stroke:var(--ink);stroke-width:1.7px}
+#tip,#empty{position:absolute;pointer-events:none}
+#empty{inset:36% 10% auto;text-align:center;background:white;padding:18px}
+#tip{background:#0e2739f2;color:white;white-space:pre-line;font-size:13px;line-height:1.7;padding:10px 13px;border-radius:6px;max-width:98%;box-shadow:0 4px 18px #00141e24}
+#peaks{align-self:center;display:grid}
+.peak{text-align:left;border:0;border-top:3px solid var(--c);border-radius:0;padding:16px 0 22px;display:grid;gap:4px;line-height:1.55}
+.peak:hover{background:linear-gradient(90deg,transparent,#f6f9fb)}
+.peak-label,.value{color:var(--c);font-weight:700}
+.peak-label{font-size:15px}
+.value{font-size:clamp(24px,2.2vw,30px);letter-spacing:.01em}
+.value small{font-size:16px}
+.spec{font-weight:700;font-size:17px;margin-top:5px}
+.meta{font-size:13px;color:var(--soft)}
+#inspector{border-left:4px solid var(--c);padding:14px 18px;margin:10px 0 16px;background:#f4f7fa}
+h2{font-size:16px}
+.labels{gap:6px 23px;margin-top:8px}
+.labels b{font-weight:650}
+.labels span{color:var(--soft)}
+.labels b,.labels strong{color:var(--ink)}
+#choice select{max-width:100%;font-size:13px}
+footer{font-size:13px;color:var(--soft);border-top:1px solid var(--rule);padding-top:14px;display:grid;gap:4px}
+details{border-top:1px solid var(--rule);margin-top:15px;padding-top:12px}
+summary{cursor:pointer;font-weight:600}
+.scroll{overflow:auto;max-height:350px;margin-top:8px}
+table{width:100%;font-size:13px;text-align:right;border-collapse:collapse;white-space:nowrap}
+th,td{padding:8px 10px;border-bottom:1px solid #e5ecf0}
+th{position:sticky;top:0;background:#eef3f6}
+td:first-child,th:first-child{text-align:left}
+tbody tr:hover{background:#f7fafb}
+td button{padding:0;border:0;color:var(--c);font-weight:600}
+@media(max-width:900px){
+main{margin:0}
+.chart{grid-template-columns:1fr;gap:7px}
+#peaks{grid-template-columns:repeat(auto-fit,minmax(min(225px,100%),1fr));gap:14px}
+#plot{height:clamp(360px,58vw,480px)}
+}
+@media(max-width:500px){
+.choices,.filters{gap:10px 15px}
+#plot text{font-size:11px}
+#plot .axis{font-size:12px}
+#peaks{grid-template-columns:repeat(auto-fit,minmax(min(148px,100%),1fr))}
+.peak-label,.meta{font-size:12px}
+.peak{font-size:13px;padding:9px 0 16px}
+.value{font-size:21px}
+.value small{font-size:13px}
+.spec{font-size:14px}
+}
+@media print{
+body{background:white}
+main{padding:0;margin:0;box-shadow:none}
+#reset,details,#inspector,.pin-ring,#tip{display:none!important}
+}
+</style>
+</head>
+<body>
+<main>
+<header class="head"><h1>16 卡 AF 分离的 Decode 帕累托前沿</h1>
+<div class="eyebrow">Qwen3-4B　 /　 Frontier V7.1 扩展仿真</div></header>
+<p class="sub">P 为 Prefill，A 为 Decode Attention，F 为 Decode FFN。数字表示物理卡数，P + A + F = 16，D = A + F。</p>
+<p id="scope" style="color:var(--orange);font-weight:600;margin:-9px 0 12px"></p>
+<section class="bar" aria-label="筛选仿真点">
+<div class="choices" id="modes"></div>
+<div class="filters">
+<label id="view-label">比较范围　<select id="view" aria-label="选择配比范围">
+<option value="fixed">两组均为 P4/A4/F8</option>
+</select></label>
+<label>并发 C　<select id="concurrency" aria-label="筛选同时到达的请求数"><option value="">全部</option></select></label>
+<label class="check"><input id="joint" type="checkbox"><i class="joint-key"></i>联合前沿</label>
+<button id="reset" type="button">重置</button>
+</div>
+</section>
+<div class="legend"><span id="count" aria-live="polite"></span><span>淡色为全部仿真点，实线连接组内前沿。悬停查看，点击锁定。</span></div>
+<div class="chart">
+<div class="frame">
+<svg id="plot" aria-label="每用户解码速度与整机输出吞吐的帕累托前沿" role="group"></svg>
+<div id="tip" role="tooltip" hidden></div><div id="empty" hidden>请选择至少一个硬件组。</div>
+</div>
+<aside id="peaks" aria-label="当前筛选条件下各组吞吐峰值"></aside>
+</div>
+<section id="inspector" aria-label="已锁定的仿真配置" hidden>
+<div class="row">
+<h2 id="record"></h2><label id="choice">重合配置　<select id="detail-record"></select></label>
+<button id="close" type="button">取消锁定</button>
+</div>
+<div class="labels" id="stats"></div>
+</section>
+<footer>
+<p id="workload"></p>
+<p>两组 P、A 均用 H200，F 分别用 H200 或 HPP2。H200 采用实测校准，HPP2 采用 SOL 估算。A–F 仅计 Direct M2N 通信，无权重流式加载和 PCIe 激活搬运。片上 SRAM 可分配 170 MiB/die，额外规划预留为 0。保守峰值包含所有 A 副本的在途批次缓冲。 SOL 参数采用算力 100%，SRAM 带宽 100%，重叠率 100%。</p>
+<p>横轴为 1000 ÷ 平均 TPOT（ms），纵轴为整波输出 token 数 ÷ 整波耗时（s）。两轴越大越好，联合前沿按当前可见配置重算。连线仅作引导。</p>
+<p>两组统一使用 V7 的跨节点 KV 计时。单个 A 副本最多同时处理 32 个请求，超出的请求按先后顺序排队。各点为模型预测，未经异构实机验证。等物理卡数不代表等成本或等功耗。</p>
+</footer>
+<details>
+<summary>查看筛选后的配置明细</summary>
+<div class="scroll">
+<table><thead><tr><th>硬件组</th><th>P / A / F</th><th>C</th><th>TPS/user</th><th>整机 TPS</th><th>TTFT (ms)</th><th>TPOT (ms)</th><th>E2E (ms)</th><th>组内前沿</th><th>联合前沿</th></tr></thead><tbody id="records"></tbody></table>
+</div>
+</details>
+<noscript>请启用浏览器 JavaScript 以显示离线图表。</noscript>
+</main>
+<script type="application/json" id="dataset">{"rows":[{"group":"h200","p":4,"a":4,"f":8,"c":1,"f_tp":2,"f_replicas":4,"tps":251.75686499770032,"tps_user":297.36549096161724,"ttft_ms":42.3261499999998,"tpot_ms":3.362864994072483,"e2e_ms":254.21352462656623},{"group":"h200","p":4,"a":4,"f":8,"c":2,"f_tp":2,"f_replicas":4,"tps":503.51372999540064,"tps_user":297.36549096161724,"ttft_ms":42.3261499999998,"tpot_ms":3.362864994072483,"e2e_ms":254.21352462656623},{"group":"h200","p":4,"a":4,"f":8,"c":4,"f_tp":2,"f_replicas":4,"tps":928.6433737053505,"tps_user":295.5946648580861,"ttft_ms":52.42578148470267,"tpot_ms":3.3830109906756816,"e2e_ms":265.5823538972706},{"group":"h200","p":4,"a":4,"f":8,"c":8,"f_tp":2,"f_replicas":4,"tps":1806.7159487775646,"tps_user":289.8784671761467,"ttft_ms":60.906505340670904,"tpot_ms":3.4497215669087375,"e2e_ms":278.2658440559214},{"group":"h200","p":4,"a":4,"f":8,"c":16,"f_tp":2,"f_replicas":4,"tps":3225.23282310697,"tps_user":273.99550022407817,"ttft_ms":82.56050200861002,"tpot_ms":3.6496949737575366,"e2e_ms":312.5181653553348},{"group":"h200","p":4,"a":4,"f":8,"c":24,"f_tp":2,"f_replicas":4,"tps":4450.395700397162,"tps_user":255.89548183215794,"ttft_ms":92.80137235686205,"tpot_ms":3.907845472066212,"e2e_ms":339.0225170970334},{"group":"h200","p":4,"a":4,"f":8,"c":32,"f_tp":2,"f_replicas":4,"tps":5560.391791093942,"tps_user":247.11836338155706,"ttft_ms":102.23779753688626,"tpot_ms":4.046643828147949,"e2e_ms":357.203238710207},{"group":"h200","p":4,"a":4,"f":8,"c":40,"f_tp":2,"f_replicas":4,"tps":6297.471945812531,"tps_user":222.28917291836456,"ttft_ms":110.54815769090476,"tpot_ms":4.498644656738405,"e2e_ms":393.98965106542425},{"group":"h200","p":4,"a":4,"f":8,"c":48,"f_tp":2,"f_replicas":4,"tps":7169.45166968291,"tps_user":215.85106976813438,"ttft_ms":119.23018777738238,"tpot_ms":4.632823923801687,"e2e_ms":411.1249749768887},{"group":"h200","p":4,"a":4,"f":8,"c":56,"f_tp":2,"f_replicas":4,"tps":8044.524790624055,"tps_user":212.0216439562505,"ttft_ms":126.85901229484053,"tpot_ms":4.716499605136278,"e2e_ms":424.0253674184261},{"group":"h200","p":4,"a":4,"f":8,"c":64,"f_tp":2,"f_replicas":4,"tps":8770.855169886469,"tps_user":206.7890186054272,"ttft_ms":135.26578817857202,"tpot_ms":4.835846732790456,"e2e_ms":439.9510123443708},{"group":"h200","p":4,"a":4,"f":8,"c":72,"f_tp":2,"f_replicas":4,"tps":7065.132479455028,"tps_user":208.2006359984397,"ttft_ms":167.24238099370353,"tpot_ms":4.803059295205487,"e2e_ms":469.8619965916492},{"group":"h200","p":4,"a":4,"f":8,"c":80,"f_tp":2,"f_replicas":4,"tps":7652.757862164071,"tps_user":208.3136819189709,"ttft_ms":193.99982588336385,"tpot_ms":4.800452811299146,"e2e_ms":496.45523299521},{"group":"h200","p":4,"a":4,"f":8,"c":88,"f_tp":2,"f_replicas":4,"tps":7957.393750626923,"tps_user":206.233874230438,"ttft_ms":218.85469700990419,"tpot_ms":4.848863959577453,"e2e_ms":524.3600064632838},{"group":"h200","p":4,"a":4,"f":8,"c":96,"f_tp":2,"f_replicas":4,"tps":8550.58615805939,"tps_user":205.99308581252404,"ttft_ms":240.6111453162443,"tpot_ms":4.8545318696284205,"e2e_ms":546.4735331028348},{"group":"h200","p":4,"a":4,"f":8,"c":104,"f_tp":2,"f_replicas":4,"tps":8690.371423188248,"tps_user":200.417661988408,"ttft_ms":261.733891180573,"tpot_ms":4.989580210040765,"e2e_ms":576.1043244131412},{"group":"h200","p":4,"a":4,"f":8,"c":112,"f_tp":2,"f_replicas":4,"tps":9228.99130953574,"tps_user":199.24063196625275,"ttft_ms":280.504572237087,"tpot_ms":5.019056555539231,"e2e_ms":596.7320152360586},{"group":"h200","p":4,"a":4,"f":8,"c":120,"f_tp":2,"f_replicas":4,"tps":9545.973504303241,"tps_user":197.0755793591616,"ttft_ms":299.10595689354466,"tpot_ms":5.074195408947873,"e2e_ms":618.8071476572607},{"group":"h200","p":4,"a":4,"f":8,"c":128,"f_tp":2,"f_replicas":4,"tps":10049.301812242365,"tps_user":195.66715169913,"ttft_ms":315.6910969791468,"tpot_ms":5.110719869514237,"e2e_ms":637.6933287585437},{"group":"hpp2","p":4,"a":4,"f":8,"c":1,"f_tp":16,"f_replicas":1,"tps":358.92800337647463,"tps_user":459.3788017475085,"ttft_ms":41.140137738783054,"tpot_ms":2.1768527328556115,"e2e_ms":178.3087399086866,"sram":160.33062744140625,"free":9.66937255859375},{"group":"hpp2","p":4,"a":4,"f":8,"c":2,"f_tp":16,"f_replicas":1,"tps":717.8554643209208,"tps_user":459.37880174750836,"ttft_ms":41.14020510636351,"tpot_ms":2.176852732855612,"e2e_ms":178.30880727626703,"sram":160.3487548828125,"free":9.6512451171875},{"group":"hpp2","p":4,"a":4,"f":8,"c":4,"f_tp":16,"f_replicas":1,"tps":1282.8518181147424,"tps_user":455.97810339610635,"ttft_ms":51.56806185790994,"tpot_ms":2.193087765732698,"e2e_ms":189.7594710990699,"sram":160.385009765625,"free":9.614990234375},{"group":"hpp2","p":4,"a":4,"f":8,"c":8,"f_tp":16,"f_replicas":1,"tps":2464.5936585556215,"tps_user":444.5491656542887,"ttft_ms":60.456276320891206,"tpot_ms":2.249469973761389,"e2e_ms":202.1997646678587,"sram":160.45751953125,"free":9.54248046875},{"group":"hpp2","p":4,"a":4,"f":8,"c":16,"f_tp":16,"f_replicas":1,"tps":4245.787543420474,"tps_user":409.62060720774747,"ttft_ms":82.22470579229332,"tpot_ms":2.441283427649502,"e2e_ms":236.05244173421192,"sram":160.6025390625,"free":9.3974609375},{"group":"hpp2","p":4,"a":4,"f":8,"c":24,"f_tp":16,"f_replicas":1,"tps":5725.8727163922185,"tps_user":372.3471804170076,"ttft_ms":91.93518462974787,"tpot_ms":2.6856655631984565,"e2e_ms":261.15899511125065,"sram":160.74755859375,"free":9.25244140625},{"group":"hpp2","p":4,"a":4,"f":8,"c":32,"f_tp":16,"f_replicas":1,"tps":7021.198635598249,"tps_user":353.7046110276953,"ttft_ms":102.13332537104492,"tpot_ms":2.827217878484766,"e2e_ms":280.2749317155852,"sram":160.892578125,"free":9.107421875},{"group":"hpp2","p":4,"a":4,"f":8,"c":40,"f_tp":16,"f_replicas":1,"tps":7921.103820221187,"tps_user":310.62133887557536,"ttft_ms":109.50037742065837,"tpot_ms":3.2193538396940817,"e2e_ms":312.3465493213855,"sram":161.03759765625,"free":8.96240234375},{"group":"hpp2","p":4,"a":4,"f":8,"c":48,"f_tp":16,"f_replicas":1,"tps":8915.29171458455,"tps_user":300.6528427630196,"ttft_ms":118.39867679668151,"tpot_ms":3.3260952759000504,"e2e_ms":327.9695591783847,"sram":161.1826171875,"free":8.8173828125},{"group":"hpp2","p":4,"a":4,"f":8,"c":56,"f_tp":16,"f_replicas":1,"tps":9867.253890471004,"tps_user":287.23709106464133,"ttft_ms":126.15203682274367,"tpot_ms":3.4814445317403484,"e2e_ms":345.5099223223856,"sram":161.32763671875,"free":8.67236328125},{"group":"hpp2","p":4,"a":4,"f":8,"c":64,"f_tp":16,"f_replicas":1,"tps":10656.449625168232,"tps_user":277.3687135916389,"ttft_ms":134.0128778792381,"tpot_ms":3.6053092904784787,"e2e_ms":361.17424317938224,"sram":161.47265625,"free":8.52734375},{"group":"hpp2","p":4,"a":4,"f":8,"c":72,"f_tp":16,"f_replicas":1,"tps":9211.31316304498,"tps_user":280.85704919429406,"ttft_ms":157.38388036963516,"tpot_ms":3.560530180277619,"e2e_ms":381.7241617271252,"sram":161.47265625,"free":8.52734375},{"group":"hpp2","p":4,"a":4,"f":8,"c":80,"f_tp":16,"f_replicas":1,"tps":9910.985598828513,"tps_user":280.1065955093291,"ttft_ms":177.1048195458398,"tpot_ms":3.5700694522442773,"e2e_ms":402.0460750372293,"sram":161.47265625,"free":8.52734375},{"group":"hpp2","p":4,"a":4,"f":8,"c":88,"f_tp":16,"f_replicas":1,"tps":10225.908786968346,"tps_user":278.2673524144538,"ttft_ms":195.8215559097275,"tpot_ms":3.5936662756994626,"e2e_ms":422.2494112787937,"sram":161.47265625,"free":8.52734375},{"group":"hpp2","p":4,"a":4,"f":8,"c":96,"f_tp":16,"f_replicas":1,"tps":10921.795795828031,"tps_user":277.12063282281105,"ttft_ms":212.9481981101219,"tpot_ms":3.6085367942970628,"e2e_ms":440.3128961508369,"sram":161.47265625,"free":8.52734375},{"group":"hpp2","p":4,"a":4,"f":8,"c":104,"f_tp":16,"f_replicas":1,"tps":11142.14539864648,"tps_user":270.47324572893075,"ttft_ms":228.88171952525002,"tpot_ms":3.697223351259679,"e2e_ms":461.83367065460976,"sram":161.47265625,"free":8.52734375},{"group":"hpp2","p":4,"a":4,"f":8,"c":112,"f_tp":16,"f_replicas":1,"tps":11771.126353855547,"tps_user":267.82380800407003,"ttft_ms":243.85567026953447,"tpot_ms":3.7337980049361534,"e2e_ms":479.1118245805121,"sram":161.47265625,"free":8.52734375},{"group":"hpp2","p":4,"a":4,"f":8,"c":120,"f_tp":16,"f_replicas":1,"tps":12099.464668345472,"tps_user":265.0774245694862,"ttft_ms":258.1353071899485,"tpot_ms":3.772482706228589,"e2e_ms":495.82859768234965,"sram":161.47265625,"free":8.52734375},{"group":"hpp2","p":4,"a":4,"f":8,"c":128,"f_tp":16,"f_replicas":1,"tps":12672.867459310952,"tps_user":262.1679774249548,"ttft_ms":271.9476146799124,"tpot_ms":3.8143483800810434,"e2e_ms":512.2784426250181,"sram":161.47265625,"free":8.52734375}],"bandwidth_GBps":18.0,"hop_us":0.0,"strict":false,"capacity":false,"ideal":true,"fixed":true,"defaultView":"fixed","limit":170,"notes":{"fixed":"两组均固定 P4/A4/F8，仅改变并发 C。"}}</script>
+<script>
+"use strict";
+// SVG interaction and frontier scan adapted from HPP2sim 08fe5d1, scripts/report/build_pareto.py.
+const data = JSON.parse(document.getElementById("dataset").textContent);
+const modes = [
+  {id:"h200",label:"全 H200",color:"#2157a6"},
+  {id:"hpp2",label:"H200 + HPP2",color:"#bd530f"}
+];
+const $ = id => document.getElementById(id);
+const formats = [0,1,2,3,4].map(digits => new Intl.NumberFormat("zh-CN", {
+  minimumFractionDigits:digits, maximumFractionDigits:digits
+}));
+const number = (value, digits=0) => formats[digits].format(value);
+function element(tag, text, cls) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (cls) node.className = cls;
+  return node;
+}
+function svgElement(parent, tag, attrs, text) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+  if (text !== undefined) node.textContent = text;
+  parent.append(node);
+  return node;
+}
+
+// Coalesce exact coordinates, never rounded display values. Sorting both
+// objectives descending makes equal-x and equal-y dominated points drop out.
+const keyOf = r => r.tps_user + "/" + r.tps;
+function groupedPoints(rows) {
+  const byCoordinate = new Map();
+  for (const r of rows) {
+    const key = keyOf(r);
+    if (!byCoordinate.has(key)) byCoordinate.set(key, {key,x:r.tps_user,y:r.tps,rows:[]});
+    byCoordinate.get(key).rows.push(r);
+  }
+  return [...byCoordinate.values()].sort((a,b) => b.x-a.x || b.y-a.y);
+}
+function frontier(points) {
+  const result = [];
+  let highest = -Infinity;
+  for (const p of points) {
+    if (p.y <= highest) continue;
+    result.push(p);
+    highest = p.y;
+  }
+  return result;
+}
+function visibleSeries(pool) {
+  const series = [], c = $("concurrency").value;
+  for (const m of modes) {
+    if (!m.input.checked) continue;
+    const rows = pool.filter(r => r.group === m.id && (!c || r.c === Number(c)));
+    if (!rows.length) continue;
+    const points = groupedPoints(rows);
+    series.push({...m, rows, points, front:frontier(points)});
+  }
+  return series;
+}
+
+const mode = row => modes.find(m => m.id === row.group);
+const config = r => "P" + r.p + "/A" + r.a + "/F" + r.f;
+const label = r => mode(r).label + " · " + config(r) + " · C=" + r.c;
+function sramText(r) {
+  if (data.ideal) return "SRAM 保守峰值 "+number(r.sram,2)+" MiB/die"+
+    (r.free == null ? "" : "，余量 "+number(r.free,2)+" MiB/die");
+  return "SRAM 需求 "+number(r.sram,1)+" MiB/die（"+(r.sram > data.limit ? "超出 " : "≤ ")+data.limit+"）";
+}
+function pointText(row, copies) {
+  return label(row) + "\n" + number(row.tps_user,2) + " TPS/user　" + number(row.tps,1) + " TPS\n" +
+    "TTFT " + number(row.ttft_ms,2) + " ms　TPOT " + number(row.tpot_ms,3) + " ms\n" +
+    "E2E " + number(row.e2e_ms,2) + " ms" +
+    (row.f_tp ? "\nF 采用 TP"+row.f_tp+" × "+row.f_replicas+" 副本" : "") +
+    (row.sram ? "\n"+sramText(row) : "") +
+    (copies > 1 ? "\n此坐标含 " + copies + " 条配置，点击切换" : "");
+}
+function showTip(text, marker) {
+  const tip = $("tip"), frame = tip.parentElement.getBoundingClientRect();
+  const b = marker.getBoundingClientRect();
+  tip.textContent = text;
+  tip.hidden = false;
+  const rightLimit = frame.width-tip.offsetWidth-4;
+  tip.style.left = Math.max(3,Math.min(rightLimit,b.right-frame.left+6)) + "px";
+  const y = b.top-frame.top;
+  tip.style.top = (y > tip.offsetHeight+8 ? y-tip.offsetHeight-4 : y+b.height+5) + "px";
+}
+
+let selected = null;
+let allPoints = new Map();
+function pinPoint(row) {
+  selected = row;
+  $("tip").hidden = true;
+  $("inspector").hidden = !row;
+  for (const g of $("plot").querySelectorAll(".point")) {
+    g.setAttribute("aria-pressed", !!row && g.dataset.key === row.group + "/" + keyOf(row));
+  }
+  if (!row) return;
+  $("inspector").style.setProperty("--c",mode(row).color);
+  $("record").textContent = label(row);
+  const same = allPoints.get(keyOf(row)).rows;
+  $("choice").hidden = same.length === 1;
+  const select = $("detail-record");
+  select.replaceChildren(...same.map((r,i) => new Option(label(r),i)));
+  select.value = same.indexOf(row);
+  select.onchange = () => pinPoint(same[select.value]);
+  $("stats").replaceChildren();
+  for (const [name,value] of [
+    ["TPS/user",number(row.tps_user,3)], ["整机 TPS",number(row.tps,2)],
+    ["TTFT",number(row.ttft_ms,3)+" ms"], ["TPOT",number(row.tpot_ms,4)+" ms"],
+    ["E2E",number(row.e2e_ms,3)+" ms"], ["P∶D",row.p+"∶"+(row.a+row.f)],
+    ["A∶F",row.a+"∶"+row.f]
+  ]) {
+    const span = element("span",name+" ");
+    span.append(element("b",value));
+    $("stats").append(span);
+  }
+  if (row.f_tp) $("stats").append(element("span","F 采用 TP"+row.f_tp+" × "+row.f_replicas+" 副本"));
+  if (row.sram) $("stats").append(element("strong",sramText(row)));
+}
+function showStats(series, joint) {
+  $("peaks").replaceChildren();
+  $("records").replaceChildren();
+  const jointKeys = new Set(joint.map(p => p.key));
+  for (const s of series) {
+    const tied = s.front[s.front.length-1].rows;
+    const best = [...tied].sort((a,b)=>a.c-b.c || a.p-b.p || a.a-b.a)[0];
+    const peak = element("button",undefined,"peak");
+    peak.style.setProperty("--c",s.color);
+    peak.title = "点击查看峰值配置及延迟";
+    const value = element("span",number(best.tps),"value");
+    value.append(element("small"," TPS"));
+    peak.append(element("span",s.label+"　·　吞吐峰值","peak-label"),value,
+      element("span",number(best.tps_user,1)+" TPS/user　 ·　 C="+best.c),
+      element("span",config(best),"spec"),
+      element("span","P∶D = "+best.p+"∶"+(best.a+best.f)+"　 A∶F = "+best.a+"∶"+best.f,"meta"),
+      element("span","TTFT "+number(best.ttft_ms,1)+" ms　TPOT "+number(best.tpot_ms,2)+" ms","meta"),
+      element("span","E2E "+number(best.e2e_ms,1)+" ms　·　"+s.front.length+" 个前沿点","meta"));
+    if (best.sram) peak.append(element("span",sramText(best),"meta"));
+    peak.onclick = () => pinPoint(best);
+    $("peaks").append(peak);
+    const ownKeys = new Set(s.front.map(p => p.key));
+    for (const r of s.rows) {
+      const tr = element("tr"), first = element("td"), button = element("button",s.label);
+      button.style.setProperty("--c",s.color);
+      button.onclick = () => {
+        pinPoint(r);
+        $("inspector").scrollIntoView({block:"nearest"});
+      };
+      first.append(button);
+      tr.append(first);
+      for (const cell of [config(r),r.c,number(r.tps_user,3),number(r.tps,2),number(r.ttft_ms,3),
+        number(r.tpot_ms,4),number(r.e2e_ms,3),ownKeys.has(keyOf(r))?"是":"—",jointKeys.has(keyOf(r))?"是":"—"]) {
+        tr.append(element("td",cell));
+      }
+      $("records").append(tr);
+    }
+  }
+}
+
+// Keep both scales anchored at zero and fixed for comparable filtered views.
+function axis(values, tickCount) {
+  const max = Math.max(...values)*1.025;
+  const rough = max/tickCount;
+  const power = Math.pow(10,Math.floor(Math.log10(rough)));
+  const unit = [1,2,2.5,5,10].find(x => x >= rough/power) || 10;
+  const step = unit * power;
+  const ticks = [];
+  for (let i=0; i<=Math.floor(max/step); i++) ticks.push(i*step);
+  return {upper:max,ticks};
+}
+function plotSeries(series, joint) {
+  const plot = $("plot"), tip = $("tip");
+  const focusedKey = plot.contains(document.activeElement) ? document.activeElement.dataset.key : null;
+  plot.replaceChildren();
+  tip.hidden = true;
+  const frame = plot.getBoundingClientRect(), w = frame.width, h = frame.height;
+  if (!w || !h) return;
+  plot.setAttribute("viewBox","0 0 "+w+" "+h);
+  const left = w<430 ? 62 : 76, top = 18, right = w-20, bottom = h-53;
+  const ax = axis(data.rows.map(r=>r.tps_user), Math.max(3,Math.floor((right-left)/66)));
+  const ay = axis(data.rows.map(r=>r.tps), Math.max(4,Math.floor((bottom-top)/55)));
+  const px = x => left+x/ax.upper*(right-left);
+  const py = y => bottom-y/ay.upper*(bottom-top);
+  const tick = v => number(v,Number.isInteger(v)?0:1);
+  for (const x of ax.ticks) {
+    svgElement(plot,"line",{x1:px(x),x2:px(x),y1:top,y2:bottom,stroke:x?"#e4eaef":"#9caeba"});
+    svgElement(plot,"text",{x:px(x),y:bottom+19,"text-anchor":"middle"},tick(x));
+  }
+  for (const y of ay.ticks) {
+    svgElement(plot,"line",{x1:left,x2:right,y1:py(y),y2:py(y),stroke:y?"#e4eaef":"#9caeba"});
+    svgElement(plot,"text",{x:left-9,y:py(y)+4,"text-anchor":"end"},tick(y));
+  }
+  svgElement(plot,"text",{x:(left+right)/2,y:h-7,"text-anchor":"middle",class:"axis"},"TPS/user");
+  svgElement(plot,"text",{transform:"translate(12 "+(top+bottom)/2+") rotate(-90)",
+    "text-anchor":"middle",class:"axis"},"TPS");
+  $("empty").hidden = !!series.length;
+  $("empty").textContent = modes.some(m=>m.input.checked) ? "暂无匹配配置" : "请选择至少一个硬件组。";
+
+  function line(points,color,dash="none") {
+    const coords = points.map(p=>px(p.x)+","+py(p.y)).join(" ");
+    svgElement(plot,"polyline",{points:coords,fill:"none",stroke:color,"stroke-width":dash==="none"?2.5:1.8,
+      "stroke-linejoin":"round","stroke-dasharray":dash,"pointer-events":"none"});
+  }
+  for (const s of series) line(s.front,s.color);
+  if ($("joint").checked && joint.length) {
+    line(joint,"#142b3b","6 5");
+    for (const p of joint) svgElement(plot,"circle",{cx:px(p.x),cy:py(p.y),
+      r:7.3,fill:"none",stroke:"#142b3b","stroke-width":1.2,"pointer-events":"none"});
+  }
+  function marker(s,p,isFront) {
+    const row = p.rows[0], key = s.id+"/"+p.key;
+    const text = pointText(row,allPoints.get(p.key).rows.length);
+    const attrs = {transform:"translate("+px(p.x)+" "+py(p.y)+")",class:"point",role:"button",tabindex:"0",
+      "data-key":key,"aria-controls":"inspector","aria-pressed":p.rows.includes(selected),"aria-label":text};
+    const group = svgElement(plot,"g",attrs);
+    svgElement(group,"circle",{r:isFront?7:4,fill:"transparent"});
+    const radius = isFront ? 4.3 : 2.5;
+    const diamond = s.id === "hpp2";
+    const shape = diamond ? {x:-radius,y:-radius,width:2*radius,height:2*radius,transform:"rotate(45)"} : {r:radius};
+    svgElement(group,diamond?"rect":"circle",{...shape,fill:s.color,"fill-opacity":isFront?1:0.19,
+      stroke:isFront?"white":"none","stroke-width":1.15});
+    svgElement(group,"circle",{r:isFront?9:6,class:"pin-ring"});
+    const show = () => showTip(text,group);
+    group.addEventListener("pointerenter",show);
+    group.addEventListener("pointerleave",()=>{tip.hidden=true});
+    group.addEventListener("focus",show);
+    group.addEventListener("blur",()=>{tip.hidden=true});
+    group.addEventListener("click",()=>pinPoint(row));
+    group.addEventListener("keydown",e=>{
+      if (e.key!=="Enter" && e.key!==" ") return;
+      e.preventDefault();
+      pinPoint(row);
+    });
+    if (key === focusedKey) group.focus({preventScroll:true});
+  }
+  for (const s of series) {
+    const front = new Set(s.front);
+    for (const p of s.points) if (!front.has(p)) marker(s,p,false);
+  }
+  for (const s of series) for (const p of s.front) marker(s,p,true);
+}
+
+let shown = [], jointFront = [];
+function refresh() {
+  const view = $("view").value;
+  const pool = data.rows.filter(r => {
+    if (view === "fixed") return r.p === 4 && r.a === 4 && r.f === 8;
+    if (view === "paired") return r.f === 8;
+    if (view === "capacity") return r.group === "h200" || r.sram <= data.limit;
+    return !data.ideal || r.group === "h200" || r.f === 8;
+  });
+  $("scope").textContent = data.notes[view] + (data.ideal ?
+    "混合组用 8 片 HPP2（TP16），36 层 FP8 FFN 权重常驻，BF16 激活保留在片上。" : "");
+  const ratios = modes.map(m => m.label+" "+new Set(pool.filter(r=>r.group===m.id).map(config)).size+" 种配比");
+  const levels = data.ideal ? "，共 "+new Set(pool.map(r=>r.c)).size+" 档并发" : "";
+  $("workload").textContent = ratios.join("，")+levels+"。C 为同时到达的请求数。输入 512、输出 64 token。每个 A 副本使用独立 A–F 链路，每方向 "+
+    data.bandwidth_GBps+" GB/s，单跳 "+data.hop_us+" μs，未计 F 侧共享带宽争用。";
+  shown = visibleSeries(pool);
+  const rows = shown.flatMap(s=>s.rows);
+  const points = groupedPoints(rows);
+  allPoints = new Map(points.map(p=>[p.key,p]));
+  jointFront = frontier(points);
+  $("count").textContent = rows.length+" 条配置　·　"+points.length+" 个坐标"+
+    ($("joint").checked ? "　·　联合前沿 "+jointFront.length+" 点" : "");
+  pinPoint(rows.includes(selected) ? selected : null);
+  showStats(shown,jointFront);
+  plotSeries(shown,jointFront);
+}
+
+for (const m of modes) {
+  const check = element("label",undefined,"check");
+  check.style.setProperty("--c",m.color);
+  m.input = element("input");
+  m.input.type = "checkbox";
+  m.input.checked = true;
+  m.input.onchange = refresh;
+  check.append(m.input,element("i",undefined,m.id==="hpp2"?"key diamond":"key"),m.label);
+  $("modes").append(check);
+}
+for (const c of [...new Set(data.rows.map(r=>r.c))].sort((a,b)=>a-b)) {
+  $("concurrency").append(new Option(c,c));
+}
+if (data.ideal) document.title += " · 8 片 HPP2 TP16 全驻留";
+if (data.fixed) document.title += "（P4/A4/F8）";
+else if (data.strict) document.title += "（F=8）";
+if (data.capacity) document.title += "（"+data.limit+" MiB）";
+const defaultView = data.defaultView;
+$("view-label").hidden = defaultView !== "all";
+$("view").value = defaultView;
+$("view").onchange = refresh;
+$("concurrency").onchange = $("joint").onchange = refresh;
+$("close").onclick = () => pinPoint(null);
+$("reset").onclick = () => {
+  for (const m of modes) m.input.checked = true;
+  $("view").value = defaultView;
+  $("concurrency").value = "";
+  $("joint").checked = false;
+  selected = null;
+  refresh();
+};
+document.addEventListener("keydown", e => { if (e.key==="Escape") pinPoint(null); });
+refresh();
+new ResizeObserver(()=>plotSeries(shown,jointFront)).observe($("plot"));
+</script>
+</body>
+</html>

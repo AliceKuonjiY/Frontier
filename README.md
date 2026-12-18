@@ -13,6 +13,12 @@
 
 <div align="left">
 
+## Frontier V7.1 · Qwen3-4B
+
+[Simulation guide and results](Frontier-V7.1/README.md) · [帕累托前沿作图规范](Frontier-V7.1/experiments/pareto/README.md) · [Offline timelines](Frontier-V7.1/visualization/README.md)
+
+Run the H200 and HPP2 experiments from `Frontier-V7.1/`. Use `python run.py verify` to check the 71 reference tables and `python run.py poisson` for the fixed-window Pareto sweep.
+
 ## Latest News 🎯
 📍[2026/10] We released calibration skills for agents ([PR#48](https://github.com/NetX-lab/Frontier/pull/48)), an H200 profiling dataset ([PR#46](https://github.com/NetX-lab/Frontier/pull/46)), and end-to-end accuracy tests against vLLM ([PR#44](https://github.com/NetX-lab/Frontier/pull/44)). We also fixed simulation bugs in request preemption ([PR#38](https://github.com/NetX-lab/Frontier/pull/38)), the DP dummy run under PP+DP ([PR#44](https://github.com/NetX-lab/Frontier/pull/44)), and vLLM's DP load balancing ([PR#35](https://github.com/NetX-lab/Frontier/pull/35)).<br />
 📍[2026/09] We've added basic support for AMD accelerators, GDN, and SGLang, see [PR#33](https://github.com/NetX-lab/Frontier/pull/33) and [PR#31](https://github.com/NetX-lab/Frontier/pull/31). Frontier now does a better job expressing complex model structures.<br />

@@ -1,0 +1,19 @@
+{
+  "model_revision": "V7.1",
+  "hpp2_timing": "analytic_sol",
+  "sol": {
+    "compute_efficiency": 1.0,
+    "memory_efficiency": 1.0,
+    "overlap": 1.0
+  },
+  "peak_tflops_per_die": 380.1088,
+  "sram_TBps_per_die": 47.5136,
+  "ring_GBps": 266.0,
+  "measured_hpp2": false,
+  "reference_audit": {
+    "max_relative_error": 3.8377e-10,
+    "max_serial_relative_error": 3.9396e-10,
+    "operators": 180,
+    "rows": 60
+  }
+}

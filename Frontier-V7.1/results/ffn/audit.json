@@ -1,0 +1,29 @@
+{
+  "revision": "V7.1",
+  "model": "Qwen3-4B",
+  "script_sha256": "a0b81a5a61d27192f5dd52466c83dad53b54a0446f7926fa88d29e9acaafb8e1",
+  "points_sha256": "70271c3908520298d69d4a2cedbe8f74ecb42335478846dbb96b6d089981397b",
+  "profile_inputs": {
+    "data/profiles/gpu_profile.json": "b4395860d81da5163728b367e1e026bbc2ee6dcea5b2558628ae8dee1b8fbdbf",
+    "data/profiling/compute/h200/Qwen3-4B/linear_op_kernel_only.csv": "a802c6e7569b788a17e0e35de0d165e58698aa44cf7249e5075aee6bd98680cd",
+    "data/profiling/compute/h200/Qwen3-4B/attention_kernel_only.csv": "ea8d2961292520ae1788c6605bf57aa4024f9a74c98e3b93a439f3934769f0b6",
+    "data/profiling/compute/h200/Qwen3-4B/kernel_gap.csv": "dab1b7c62f43a34a9033621bb723d67a4cd32f940d758b203544c729c5d55885",
+    "data/profiling/network/h200_dgx/all_reduce_vllm_custom_ar.csv": "33c399c7abcd15a18ad7490a6d73ffc90324fbfcf969d77de39b7d90c28c16c6",
+    "data/profiling/compute/hpp2/Qwen3-4B/linear_op_kernel_only.csv": "b42f4ea6a0f0eab9d680bdc925075daa6dff84dd48cc835fa2e6af88d7a7a8c5"
+  },
+  "checks": [
+    "FFN stages sum to FFN service at every active width",
+    "36 FFN services for each executed step",
+    "Each observed inter-token interval reproduced",
+    "All component sums reproduce TPOT",
+    "Every case matches stored AF16 TPS, TPS/user, TTFT, TPOT, E2E, elapsed time and work totals"
+  ],
+  "step_count": 1098,
+  "intertoken_count": 24192,
+  "raw_csv_sha256": {
+    "ffn_stages.csv": "d8c32233862d331886b67ace54411b3850a502fd81e18453de651bf9a44a8241",
+    "steps.csv": "afea6805d52ac027340ad15a02e4f3b70c2016bf61473c9df10461cac3c64971",
+    "summary.csv": "be537bc9ae5ef6911d685ebb5a95fbbafe75050cacd8e7df67cda59c7070dd62",
+    "tpot_breakdown.csv": "461db1558ff902c669c566939d0400cf96a3afa17299198c61f4638282fe42f7"
+  }
+}

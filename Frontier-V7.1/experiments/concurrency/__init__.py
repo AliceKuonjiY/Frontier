@@ -1,0 +1,1 @@
+"""Fixed-card simultaneous arrivals."""

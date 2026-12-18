@@ -1,0 +1,169 @@
+{
+  "scenario": "qwen3_4b_tp16_resident_fp8_bf16_direct_m2n",
+  "ideal": true,
+  "hpp2_chips": 8,
+  "dies_per_chip": 2,
+  "splits": {
+    "h200": [
+      [
+        2,
+        2,
+        12
+      ],
+      [
+        2,
+        4,
+        10
+      ],
+      [
+        2,
+        6,
+        8
+      ],
+      [
+        2,
+        8,
+        6
+      ],
+      [
+        2,
+        10,
+        4
+      ],
+      [
+        2,
+        12,
+        2
+      ],
+      [
+        4,
+        2,
+        10
+      ],
+      [
+        4,
+        4,
+        8
+      ],
+      [
+        4,
+        6,
+        6
+      ],
+      [
+        4,
+        8,
+        4
+      ],
+      [
+        4,
+        10,
+        2
+      ],
+      [
+        6,
+        2,
+        8
+      ],
+      [
+        6,
+        4,
+        6
+      ],
+      [
+        6,
+        6,
+        4
+      ],
+      [
+        6,
+        8,
+        2
+      ],
+      [
+        8,
+        2,
+        6
+      ],
+      [
+        8,
+        4,
+        4
+      ],
+      [
+        8,
+        6,
+        2
+      ],
+      [
+        10,
+        2,
+        4
+      ],
+      [
+        10,
+        4,
+        2
+      ],
+      [
+        12,
+        2,
+        2
+      ]
+    ],
+    "hpp2": [
+      [
+        2,
+        6,
+        8
+      ],
+      [
+        4,
+        4,
+        8
+      ],
+      [
+        6,
+        2,
+        8
+      ]
+    ]
+  },
+  "f_placement": "H200 TP2 or HPP2 TP16 x 1",
+  "hpp2": "36 FP8 FFN layers resident, BF16 activations on chip, no host fallback",
+  "native_memory_guard": "diagnostic: SCALE reservation retained, extra planning overhead waived",
+  "physical_mib_per_die": 192.0,
+  "scale_reserved_mib_per_die": 22.0,
+  "usable_mib_per_die": 170.0,
+  "planning_mib_per_die": 0.0,
+  "resident_weight_bytes_per_die": 168099840,
+  "activation_bytes_per_token_per_die": 19008,
+  "activation_breakdown_bytes": {
+    "input_hidden": 5120,
+    "output_hidden": 5120,
+    "tp_allreduce_buffer": 5120,
+    "gate_up_intermediate": 2432,
+    "act_output": 1216
+  },
+  "allocation": "min(C, 32 * number of A replicas) token slots per die, reused across layers",
+  "weight_stream_layers": 0,
+  "pcie_activation": false,
+  "endpoints": false,
+  "protocol": "Direct M2N",
+  "direction_GBps_per_a_replica": 18.0,
+  "startup_us_per_hop": 0.0,
+  "layers": 36,
+  "vector_bytes": 5120,
+  "service_engine": "Frontier Trace V7.1 AF16",
+  "model_revision": "V7.1",
+  "hpp2_timing": "analytic_sol",
+  "sol": {
+    "compute_efficiency": 1.0,
+    "memory_efficiency": 1.0,
+    "overlap": 1.0
+  },
+  "peak_tflops_per_die": 380.1088,
+  "sram_TBps_per_die": 47.5136,
+  "ring_GBps": 266.0,
+  "measured_hpp2": false
+}

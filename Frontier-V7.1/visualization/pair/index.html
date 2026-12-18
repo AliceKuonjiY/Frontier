@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Frontier · 25 QPS 双配置时间线</title>
+<style>@@CSS@@</style>
+</head>
+<body>
+<header><div class="wrap line"><div class="brand"><svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true"><path d="M2 4H23M2 10H12M16 10H24M2 16H20M2 22H9" stroke="currentColor" stroke-width="3.6" stroke-linecap="round"/></svg>Frontier <small>V7.1</small></div><div class="line"><span class="eyebrow">Qwen3-4B　/　H200 + HPP2</span><button id="help">读图说明</button></div></div></header>
+<main class="wrap">
+<div class="line headline"><div><h1>25 QPS 双配置时间线</h1><p>泊松到达　·　16 张卡　·　输入 512、输出 64 token　·　两组共用到达轨迹</p></div>
+<label>随机种子 <select id="seed" aria-label="随机种子"></select></label></div>
+<div id="status" role="status">正在解压本地仿真轨迹…</div>
+<noscript>请将文件保存到本地，使用支持 JavaScript 的浏览器打开。</noscript>
+<div id="app" hidden>
+<section class="paper metrics">
+<div class="line"><h2>前沿点对照</h2><div class="switch"><button id="round" aria-pressed="true">当前轮次</button><button id="median" aria-pressed="false">五轮中位数</button></div></div>
+<div id="summary"></div><p id="note" class="fine"></p>
+</section>
+<section class="paper focus">
+<div class="line tabs"><nav aria-label="选择视图"><button id="schedule" aria-pressed="true">调度时间线</button><button id="request" aria-pressed="false">单请求</button><button id="overview" aria-pressed="false">全程并发</button></nav>
+<div class="line inputs" id="inputs">
+<label>请求 <input type="number" min="0" id="rid" aria-label="请求编号"></label><label>Token <input type="number" min="1" max="64" id="tok" aria-label="Token 编号"></label>
+<button id="go" class="primary">定位</button></div></div>
+<div id="shortcuts" class="row">
+<span id="reqinfo"></span><button data-quick="sample">示例请求</button><button data-quick="gap">TTFT 差距最大</button><button data-quick="itl">最长输出间隔</button><button data-edge="5000">5 秒边界</button><button data-edge="35000">35 秒边界</button></div>
+<div id="system">
+<div class="line tool"><div id="legend" class="row"></div>
+<div class="row"><button id="minus" aria-label="缩小">−</button><span id="scale"></span><button id="plus" aria-label="放大">+</button><button id="center">回到所选</button></div></div>
+<canvas id="tracks" role="img" aria-label="两种配比的预填充、KV、解码与 FFN 事件，共用同一时间轴"></canvas>
+<div class="row pan"><button id="prevTime" aria-label="向前平移">‹</button><input id="pan" type="range" min="0" max="100000" value="0" aria-label="平移时间线"><button id="nextTime" aria-label="向后平移">›</button><span id="range"></span></div>
+<p id="inspect"></p>
+<div class="line tool"><h2>解码步明细</h2><div class="row">
+<select id="side" aria-label="配比"><option value="0">左点 · P4/A4/F8</option><option value="1">右点 · P2/A6/F8</option></select>
+<select id="rep" aria-label="A 副本"></select>
+<button id="prev" aria-label="上一步">‹</button><label>步 <input id="step" type="number" min="0" aria-label="解码步编号"></label><button id="next" aria-label="下一步">›</button>
+</div></div>
+<div id="details"></div>
+<div class="line sub"><h3>FFN 逐层服务</h3><div class="row"><label>层号 <select id="layer"></select></label><button id="layerFocus">放大该层</button></div></div>
+<div id="layers"></div><div id="layerStats"></div>
+</div>
+<div id="single" hidden>
+<div class="line tool"><h2 id="lifeTitle">请求生命周期</h2><button data-open="schedule">定位解码步</button></div>
+<div id="life"></div><div id="reqStats"></div>
+<div class="line sub"><h3>相邻 token 的输出间隔</h3><span class="fine">单位 ms　·　点击柱子选择 token</span></div>
+<canvas id="intervals" role="img" aria-label="第 2 到第 64 个 token 的输出间隔"></canvas>
+<div id="tokenStats"></div>
+</div>
+<div id="whole" hidden>
+<div class="line tool"><h2>每个时刻的在途请求数</h2><span class="fine">点击任意时刻查看当时的请求</span></div>
+<div class="row" id="legend2"></div>
+<canvas id="wip" role="img" aria-label="全程瞬时并发数，按每次到达和完成事件更新"></canvas>
+<div class="row pan"><input id="cursor" type="range" min="0" step=".01" aria-label="查看时刻"><span id="instant"></span></div>
+<div id="active"></div><div id="counts"></div>
+</div>
+</section>
+<footer>仿真时钟从 0 开始，5–35 秒为统计窗口。P、A 使用实测校准的 H200，F 使用 8 张双 die HPP2 组成 TP16。FFN 权重与激活全驻留，A–F 仅计 Direct M2N。HPP2 时延为 SOL 估算。</footer>
+</div>
+</main>
+<div id="tip" hidden></div>
+<dialog id="guide"><div class="line"><h2>如何对照两个点</h2><button id="close">关闭</button></div>
+<h3>标签与轮次</h3><p>25 / 4.4 和 25 / 4.5 是原图的目标 QPS 与平均并发数 C。每轮 C 为所有请求在统计窗口内的在途时长之和除以 30 秒，包含排队。前沿图对各指标分别取 5 个种子的中位数。默认种子 46 的 C 和整机吞吐均命中两个点的中位数。切换统计口径只改变顶部表格，时间线始终来自当前种子的真实仿真事件。</p>
+<h3>调度时间线</h3><p>左点有 2 个 P 和 2 个 A 副本，右点有 1 个 P 和 3 个 A 副本。两组都按请求编号轮询分配，F 各有 1 个共享副本。P 是预填充，KV 是缓存传输，A 是解码步，F 是该步中逐层执行的 FFN 服务。A 与 F 时间有重叠，不能直接相加。</p>
+<p>选择请求和 token 后，两组会同时定位到该 token。黑框标出对应的解码步。点选 P 或 KV 事件可查看相关请求，点选解码步或 F 服务可检查耗时。拖动时间线平移，在图上按 Ctrl 并滚动可缩放。步号按每个 A 副本独立编号。FFN 服务短于一个像素时，紫色短刻度标出服务起点，密集的刻度不代表设备持续满载。点击“放大该层”查看实际服务时间。</p>
+<h3>单请求与全程并发</h3><p>两组相同编号对应相同的请求到达时刻。TTFT 从到达到首个 token，TPOT 为后续 63 个间隔的平均值，端到端时延包含最后的收尾。全程并发显示每个时刻已到达且未完成的请求数。前 5 秒用于预热，35 秒后继续到达 2 秒，随后排空。</p>
+<p>整机 TPS 是统计窗口内的输出 token 数除以 30 秒。时延按窗口内到达的请求统计到完成。请求、副本和解码步从 0 编号，token 与 FFN 层从 1 编号。快捷定位在窗口内到达的请求中查找。</p></dialog>
+@@DATA@@
+<script id="meta" type="application/json">@@SUMMARY@@</script>
+<script>@@JS@@</script>
+</body></html>
