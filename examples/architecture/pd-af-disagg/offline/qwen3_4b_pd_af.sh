@@ -143,6 +143,9 @@ if [ "$HPP2_SKIP_ENDPOINT_OVERHEAD" = "1" ]; then
     echo "ERROR: HPP2_SKIP_ENDPOINT_OVERHEAD=1 (zero PCIe/weight-stream endpoint model) requires WEIGHT_STREAM_LAYERS=0 and HPP2_M2N_PROTOCOL=rdma (got WEIGHT_STREAM_LAYERS=$WEIGHT_STREAM_LAYERS, HPP2_M2N_PROTOCOL=$HPP2_M2N_PROTOCOL)." >&2
     exit 2
   fi
+elif [ "$HPP2_M2N_PROTOCOL" = "rdma" ]; then
+  echo "ERROR: HPP2_M2N_PROTOCOL=rdma requires HPP2_SKIP_ENDPOINT_OVERHEAD=1 and WEIGHT_STREAM_LAYERS=0 (otherwise the HPP2 HostBounce PCIe CPU-overhead table is still billed under an rdma label)." >&2
+  exit 2
 fi
 
 case "$HPP2_ALLREDUCE_LINK" in
