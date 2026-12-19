@@ -62,6 +62,9 @@ FFN_WORKSPACE_BYTES="${FFN_WORKSPACE_BYTES:-}"
 HPP2_USABLE_MEMORY_MB="${HPP2_USABLE_MEMORY_MB:-170}"
 HPP2_PLANNING_OVERHEAD_MB="${HPP2_PLANNING_OVERHEAD_MB:-10}"
 HPP2_M2N_BANDWIDTH_GBPS="${HPP2_M2N_BANDWIDTH_GBPS:-144.0}"
+HPP2_M2N_PROTOCOL="${HPP2_M2N_PROTOCOL:-host_bounce}"
+HPP2_M2N_LATENCY_MS="${HPP2_M2N_LATENCY_MS:-0.0}"
+HPP2_SKIP_ENDPOINT_OVERHEAD="${HPP2_SKIP_ENDPOINT_OVERHEAD:-0}"
 HPP2_ALLREDUCE_LINK="${HPP2_ALLREDUCE_LINK:-die2die}"
 HPP2_SOL_TIMING_BOUND="${HPP2_SOL_TIMING_BOUND:-default}"
 HPP2_KERNEL_GAP_US="${HPP2_KERNEL_GAP_US:-}"
@@ -114,6 +117,34 @@ H200_TOTAL_CARDS=$(( H200_PREFILL_CARDS + H200_DECODE_CARDS ))
 if [[ ! "$HPP2_M2N_BANDWIDTH_GBPS" =~ ^[0-9]+([.][0-9]+)?$ ]] || \
   ! awk -v v="$HPP2_M2N_BANDWIDTH_GBPS" 'BEGIN { exit !(v > 0) }'; then
   echo "ERROR: HPP2_M2N_BANDWIDTH_GBPS must be a positive number, got '$HPP2_M2N_BANDWIDTH_GBPS'" >&2
+  exit 2
+fi
+
+case "$HPP2_M2N_PROTOCOL" in
+  host_bounce|rdma) ;;
+  *)
+    echo "ERROR: HPP2_M2N_PROTOCOL must be host_bounce or rdma, got '$HPP2_M2N_PROTOCOL'" >&2
+    exit 2
+    ;;
+esac
+
+if [[ ! "$HPP2_M2N_LATENCY_MS" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+  echo "ERROR: HPP2_M2N_LATENCY_MS must be a non-negative number in milliseconds, got '$HPP2_M2N_LATENCY_MS'" >&2
+  exit 2
+fi
+
+if [ "$HPP2_SKIP_ENDPOINT_OVERHEAD" != "0" ] && [ "$HPP2_SKIP_ENDPOINT_OVERHEAD" != "1" ]; then
+  echo "ERROR: HPP2_SKIP_ENDPOINT_OVERHEAD must be 0 or 1, got '$HPP2_SKIP_ENDPOINT_OVERHEAD'" >&2
+  exit 2
+fi
+
+if [ "$HPP2_SKIP_ENDPOINT_OVERHEAD" = "1" ]; then
+  if [ "$WEIGHT_STREAM_LAYERS" != "0" ] || [ "$HPP2_M2N_PROTOCOL" != "rdma" ]; then
+    echo "ERROR: HPP2_SKIP_ENDPOINT_OVERHEAD=1 (zero PCIe/weight-stream endpoint model) requires WEIGHT_STREAM_LAYERS=0 and HPP2_M2N_PROTOCOL=rdma (got WEIGHT_STREAM_LAYERS=$WEIGHT_STREAM_LAYERS, HPP2_M2N_PROTOCOL=$HPP2_M2N_PROTOCOL)." >&2
+    exit 2
+  fi
+elif [ "$HPP2_M2N_PROTOCOL" = "rdma" ]; then
+  echo "ERROR: HPP2_M2N_PROTOCOL=rdma requires HPP2_SKIP_ENDPOINT_OVERHEAD=1 and WEIGHT_STREAM_LAYERS=0 (otherwise the HPP2 HostBounce PCIe CPU-overhead table is still billed under an rdma label)." >&2
   exit 2
 fi
 
@@ -204,11 +235,18 @@ esac
 
 case "$WEIGHT_STREAM_LAYERS" in
   0)
-    # Pass the HPP2 base table explicitly.  Omitting the flag would let the
-    # predictor auto-discover the new H200 canonical table, which would add
-    # Decode-Attention host time only in the non-streaming arm.  H200 has TP8
-    # while this table has TP16 rows, so H200 host terms stay zero.
-    CPU_OVERHEAD_TEMPLATE="$HPP2_CPU_OVERHEAD_TABLE"
+    if [ "$HPP2_SKIP_ENDPOINT_OVERHEAD" = "1" ]; then
+      # Direct-M2N / full-SRAM architectural ceiling mode: omit the HostBounce
+      # PCIe endpoint table completely (weight streaming + PCIe activation = 0).
+      CPU_OVERHEAD_TEMPLATE=""
+      echo "WARNING: [DIRECT_M2N_ARCHITECTURAL_CEILING] HPP2_SKIP_ENDPOINT_OVERHEAD=1 disables HPP2 HostBounce PCIe endpoint modeling (WEIGHT_STREAM_LAYERS=0, HPP2_M2N_PROTOCOL=$HPP2_M2N_PROTOCOL, HPP2_M2N_LATENCY_MS=$HPP2_M2N_LATENCY_MS)." >&2
+    else
+      # Pass the HPP2 base table explicitly.  Omitting the flag would let the
+      # predictor auto-discover the new H200 canonical table, which would add
+      # Decode-Attention host time only in the non-streaming arm.  H200 has TP8
+      # while this table has TP16 rows, so H200 host terms stay zero.
+      CPU_OVERHEAD_TEMPLATE="$HPP2_CPU_OVERHEAD_TABLE"
+    fi
     ;;
   1|2|3)
     STREAM_CPU_OVERHEAD_FILE="data/profiling/cpu_overhead/hpp2_16rank/Qwen3-4B/cpu_overheads_kernel_only_stream${WEIGHT_STREAM_LAYERS}.csv"
@@ -376,9 +414,9 @@ CMD=(
   # -> NVLink_IntraNode, >8 H200 -> RDMA_IB_400G_Direct).
   # M2N HostBounce is segmented: 144 Gbps is the IB segment; the per-layer
   # PCIe segment is carried by the HPP2 CPU-overhead table (18 GB/s).
-  --analytical_m2_n_transfer_config_p2p_protocol host_bounce
+  --analytical_m2_n_transfer_config_p2p_protocol "$HPP2_M2N_PROTOCOL"
   --analytical_m2_n_transfer_config_memory_bandwidth_gbps "$HPP2_M2N_BANDWIDTH_GBPS"
-  --analytical_m2_n_transfer_config_network_latency_ms 0.0
+  --analytical_m2_n_transfer_config_network_latency_ms "$HPP2_M2N_LATENCY_MS"
   --no-analytical_m2_n_transfer_config_enable_p2p_optimization
   --analytical_kv_cache_transfer_config_pd_placement "$KV_PD_PLACEMENT"
   --analytical_kv_cache_transfer_config_lut_pricing_mode "$KV_LUT_PRICING_MODE"
@@ -404,10 +442,8 @@ CMD=(
   --fixed_request_length_generator_config_decode_tokens "$DECODE_TOKENS"
   "${ARRIVAL_ARGS[@]}"
 
-  # Use the filled HPP2 CPU-overhead table. H200 roles have TP8 and this
-  # table only has TP16 rows, so they log a warning and price their host
-  # terms as 0; the stream depth comparison stays controlled.
-  --no-random_forrest_execution_time_predictor_config_skip_cpu_overhead_modeling
+  # Use the filled HPP2 CPU-overhead table unless HPP2_SKIP_ENDPOINT_OVERHEAD=1
+  # explicitly selects the Direct-M2N architectural ceiling mode.
   --random_forrest_execution_time_predictor_config_k_fold_cv_splits 3
   # The canonical Qwen3-4B H200 kernel_gap.csv is for CO/PD. PD-AF rejects
   # any existing gap table, so point the predictor at an empty path.
@@ -469,6 +505,12 @@ for pair in \
   fi
 done
 
+if [ "$HPP2_SKIP_ENDPOINT_OVERHEAD" = "1" ]; then
+  CMD+=(--random_forrest_execution_time_predictor_config_skip_cpu_overhead_modeling)
+else
+  CMD+=(--no-random_forrest_execution_time_predictor_config_skip_cpu_overhead_modeling)
+fi
+
 if [ -n "$CPU_OVERHEAD_TEMPLATE" ]; then
   CMD+=(
     --random_forrest_execution_time_predictor_config_cpu_overhead_kernel_only_input_file
@@ -501,7 +543,7 @@ echo " PREFILL:    ${PREFILL_REPLICAS}x h200 TP${PREFILL_TP} (${H200_PREFILL_CAR
 echo " DECODE_ATTN:${DECODE_ATTN_REPLICAS}x h200 TP${DECODE_ATTN_TP} (${H200_DECODE_CARDS} GPU)"
 echo " DECODE_FFN: ${DECODE_FFN_REPLICAS}x hpp2 TP16 (${HPP2_USABLE_MEMORY_MB} MiB usable, ${HPP2_PLANNING_OVERHEAD_MB} MiB overhead, 192 MiB nominal)"
 echo " schedulers: PREFILL=vllm_v1 (max_tokens=${PREFILL_MAX_TOKENS_IN_BATCH}, chunked_prefill=${PREFILL_ENABLE_CHUNKED_PREFILL}, long_prefill_threshold=${PREFILL_LONG_PREFILL_TOKEN_THRESHOLD}, num_blocks=${NUM_BLOCKS}); DECODE_ATTN=vllm_v1 (max_tokens=${DECODE_ATTN_MAX_TOKENS_IN_BATCH}, micro_batch=${DECODE_ATTN_MICRO_BATCH_SIZE}, num_blocks=${NUM_BLOCKS}); DECODE_FFN=orca"
-echo " HPP2 link:  M2N IB ${HPP2_M2N_BANDWIDTH_GBPS} Gbps + PCIe 18 GB/s; allreduce=${HPP2_ALLREDUCE_LINK} (${HPP2_INTRA_NODE_BW_GBPS} Gbps intra, ${HPP2_NETWORK_BW_GBPS} Gbps network)"
+echo " HPP2 link:  M2N ${HPP2_M2N_PROTOCOL} ${HPP2_M2N_BANDWIDTH_GBPS} Gbps (lat=${HPP2_M2N_LATENCY_MS} ms, skip_endpoint=${HPP2_SKIP_ENDPOINT_OVERHEAD}); allreduce=${HPP2_ALLREDUCE_LINK} (${HPP2_INTRA_NODE_BW_GBPS} Gbps intra, ${HPP2_NETWORK_BW_GBPS} Gbps network)"
 echo " HPP2 FFN:   sol_bound=${HPP2_SOL_TIMING_BOUND}, kernel_gap_us=${HPP2_KERNEL_GAP_US:-disabled}"
 echo " KV link:    placement=${KV_PD_PLACEMENT} (${H200_TOTAL_CARDS} H200), lut=${KV_LUT_PATH:-none}, mode=${KV_LUT_PRICING_MODE}, extra_lat=${KV_EXTRA_LATENCY_MS} ms"
 echo " requests:   $NUM_REQUESTS, prefill=$PREFILL_TOKENS, decode=$DECODE_TOKENS; $ARRIVAL_DESCRIPTION"

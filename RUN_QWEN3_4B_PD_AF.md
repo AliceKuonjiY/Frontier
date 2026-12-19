@@ -95,6 +95,17 @@ RUN_ID=s3_agg_dbl bash examples/architecture/pd-af-disagg/offline/qwen3_4b_pd_af
 # HPP2 FFN SOL 边界（default/roofline/serial）与 per-kernel gap（微秒）敏感性
 PYTHON_BIN=.venv/bin/python HPP2_SOL_TIMING_BOUND=serial HPP2_KERNEL_GAP_US=1 \
 RUN_ID=hpp2_serial_gap1 bash examples/architecture/pd-af-disagg/offline/qwen3_4b_pd_af.sh
+
+# 架构上界敏感性（可选）：去掉两层权重流式与 HostBounce PCIe 激活搬运，仅保留 Direct M2N 带宽与单跳固定延迟
+# （默认 170 MiB SRAM / stream-2 / host_bounce 物理护栏保持不变；需显式放宽 SRAM 预算并开启 rdma + skip endpoint）
+PYTHON_BIN=.venv/bin/python WEIGHT_STREAM_LAYERS=0 \
+HPP2_USABLE_MEMORY_MB=192 HPP2_PLANNING_OVERHEAD_MB=10 \
+HPP2_M2N_PROTOCOL=rdma HPP2_SKIP_ENDPOINT_OVERHEAD=1 \
+HPP2_M2N_BANDWIDTH_GBPS=288.0 HPP2_M2N_LATENCY_MS=0.005 \
+RUN_ID=direct_m2n_36g_5us bash examples/architecture/pd-af-disagg/offline/qwen3_4b_pd_af.sh
+
+# 批量扫描 Direct M2N（9/18/36 GB/s × 0–20 us/hop 固定启动延迟 + S2 全 SRAM 保留 PCIe 消融）
+python examples/run_experiments/run_pdaf_experiments.py --stage direct_m2n --list
 ```
 
 Metrics 输出到：
