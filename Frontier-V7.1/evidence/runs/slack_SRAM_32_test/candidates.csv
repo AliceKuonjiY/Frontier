@@ -1,0 +1,6 @@
+﻿total,device,qps,p,d,profile,replicas,cap,lanes,least
+32,SRAM,640,4,28,slack_D28_PP7_B36_3501be9414,1,36,1,0
+32,SRAM,512,4,28,slack_D28_PP7_B36_3501be9414,1,36,1,0
+32,SRAM,320,8,24,slack_D24_PP6_B26_c30ff6ae39,1,26,1,0
+32,SRAM,320,4,28,slack_D28_PP4_B17_2703506edc,1,17,1,0
+32,SRAM,128,8,24,slack_D24_PP3_B9_f83534374b,1,9,1,0

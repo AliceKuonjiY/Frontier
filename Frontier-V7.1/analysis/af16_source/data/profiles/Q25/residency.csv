@@ -1,0 +1,4 @@
+﻿p,a,f,hpp2_activation_slots,hpp2_fp8_weights_mib_per_die,hpp2_bf16_buffers_mib_per_die,hpp2_sram_mib_per_die,hpp2_usable_mib_per_die,hpp2_free_mib_per_die,hpp2_planning_mib_per_die,hpp2_resident_layers,streamed_ffn_layers,fits_170
+2,6,8,96,145.125,1.5029296875,146.6279296875,170.0,23.3720703125,0,36,0,True
+4,4,8,64,145.125,1.001953125,146.126953125,170.0,23.873046875,0,36,0,True
+6,2,8,32,145.125,0.5009765625,145.6259765625,170.0,24.3740234375,0,36,0,True

@@ -1,0 +1,77 @@
+{
+  "clock": [
+    20,
+    360,
+    10,
+    [
+      6101,
+      6131,
+      6197,
+      6211,
+      6257,
+      6271,
+      6299,
+      6311,
+      6361,
+      6397
+    ]
+  ],
+  "keys": [
+    "GPU"
+  ],
+  "seed_hashes": [
+    [
+      6101,
+      "c38e2c462b8dfb6ff05adcd1b9cfca8f59b7526acfd52d553c0d5225dad978c5",
+      16777628
+    ],
+    [
+      6131,
+      "7260078f9c43ad93ed2d5b7eada808acabdacf948903f5edef1cf4931c1a6ccc",
+      16772886
+    ],
+    [
+      6197,
+      "f15f867f2394fd1898d464a4744fe79fef8a04ace8fa2501a35dd5648d5415bd",
+      16780183
+    ],
+    [
+      6211,
+      "49860f825ee7c0d11942cbc76b34342a81ee46f43839d4bee867f03c1b5ed373",
+      16782394
+    ],
+    [
+      6257,
+      "7789c36b59058e1ed3c35f3533d6411ecb45d9f6c55e624f84c36e289ae955f6",
+      16777203
+    ],
+    [
+      6271,
+      "d78797dca921919b0ba9923e4610172728cf558a565a3c0da9dbe84b99e2932c",
+      16777068
+    ],
+    [
+      6299,
+      "76a953c9fb3ccfbb0b080d31622aada3cf7ad5f79f24bff4546775fc2ef7ce7e",
+      16774741
+    ],
+    [
+      6311,
+      "8558f11f20a6f400bf125ab0383685aa7d2fad928a61a4e6245dafdf8e6af156",
+      16774191
+    ],
+    [
+      6361,
+      "a1093357ede2c15328ed366bb5eca60ae5c16ace7cf3e7b7b97dff33f215fcdb",
+      16782879
+    ],
+    [
+      6397,
+      "44d860391834c5a12b5cbd3aaeb7ca4001c0aaae9d4c82da94ed22818264b11a",
+      16772830
+    ]
+  ],
+  "source": "434199ba03dae02e0e7ba7edbdb3903bbc5181c2386fca9da2a6636349d2bbdf",
+  "plan": "e991ffe6aede5a27122bea3b80d1e2039cc27cbb82206dc9141652209c26d77f",
+  "sig": "611acfe582c9b0ef9f6bbfc7d6fcf5db17c33906fe663dbebc545bfb5f67b3df"
+}

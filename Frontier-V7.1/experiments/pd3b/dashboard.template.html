@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Frontier · 16 卡配比与性能</title>
+<style>
+:root{color-scheme:light dark;--foreground:light-dark(#102e47,#ecf4fe);--secondary:light-dark(#48627a,#b0c4d3);--background:light-dark(#fff,#101922);--line:light-dark(#d8e2eb,#344353);--viz-series-1:light-dark(#205888,#89bcfc);--viz-series-2:light-dark(#ae4c12,#ffb28a);--viz-series-3:light-dark(#007664,#4be0bb);--accent:light-dark(#f1f6fa,#1d2b39);--loss:light-dark(#a92e31,#ff9498);--good:var(--viz-series-3)}
+*{box-sizing:border-box}body{margin:0;background:var(--background);color:var(--foreground);font:15px/1.55 "Microsoft YaHei","PingFang SC",sans-serif;font-variant-numeric:tabular-nums}
+main{width:min(1180px,94%);margin:30px auto 48px}h1{font-size:clamp(22px,3.3vw,34px);line-height:1.28;letter-spacing:-.45px;margin:0}h2{font-size:18px;margin:0}p{margin:8px 0;color:var(--secondary)}.controls,.head,.legend{display:flex;align-items:center;flex-wrap:wrap;gap:12px 24px}.controls{background:var(--accent);padding:14px 18px;border-radius:9px;margin:22px 0}.control{display:flex;gap:10px;align-items:center}.stretch{flex:auto}.stretch input{width:100%;min-width:95px;accent-color:var(--viz-series-3)}select{font:inherit;border:1px solid var(--line);border-radius:6px;background:var(--background);color:inherit;padding:6px 10px}.head{justify-content:space-between}.legend{font-size:14px}.dGPU{color:var(--viz-series-1)}.dDDR{color:var(--viz-series-2)}.dHBM{color:var(--viz-series-3)}
+svg{width:100%;display:block;overflow:visible;margin:3px 0 20px;touch-action:pan-y}svg text{font-family:inherit;fill:var(--secondary);font-size:13px}
+.tablewrap{overflow:auto}table{width:100%;border-spacing:0;white-space:nowrap}td,th{padding:11px 12px;border-bottom:1px solid var(--line);text-align:right}th{font-weight:600;font-size:14px}td:first-child,th:first-child{text-align:left;padding-left:0}td:last-child,th:last-child{padding-right:0}td small{display:block;color:var(--secondary);font-size:12px}td.good{color:var(--good)}td.loss{color:var(--loss)}.note{font-size:13px;line-height:1.8;margin:14px 0}summary{font-size:17px;font-weight:600;cursor:default}details{margin:18px 0 24px}#matrix td{text-align:left;vertical-align:top}#matrix th{text-align:left}#matrix tr td:first-child{width:14%}#matrix b{color:var(--good)}.axis{font-size:13px}
+@media(max-width:650px){main{margin-top:18px}.controls{padding:12px;gap:10px}.stretch{flex-basis:100%;order:4}.legend{gap:10px;font-size:13px}select{font-size:16px;min-height:44px}td,th{padding:9px 10px}.control{gap:6px}.controls label{font-size:14px}svg text{font-size:11px}.head{gap:8px}}
+</style>
+</head>
+<body>
+<main id="frontier-qwen-pd16">
+<h1>Qwen2.5-3B 的 16 卡配比与性能</h1>
+<p>H200 预填充，H200 或 HPP2 完整解码。每档负载搜索七种预填充和解码卡数配比。</p>
+<div class="controls">
+<label class="control">选配目标<select id="goal"><option value="0">生成速度最快</option><option value="1">端到端耗时最短</option></select></label>
+<label class="control">总 QPS<select id="rate" aria-label="总 QPS"></select></label>
+<label class="control stretch"><input type="range" min="0" id="load" aria-label="选择已仿真的 QPS"></label>
+</div>
+<div class="head"><h2>单用户生成速度（token/s）</h2><div id="key" class="legend"><span class="dGPU">● 全 H200</span><span class="dDDR">■ HPP2 DDR</span><span class="dHBM">▲ HPP2 HBM</span></div></div>
+<svg id="chart" role="img" aria-label="三组仿真的帕累托前沿和当前选配点"></svg>
+<section aria-live="polite"><h2 id="shown"></h2>
+<div class="tablewrap"><table><thead><tr><th>解码设备</th><th>预填充 + 解码</th><th>每副本卡数 × 副本数</th><th>批上限</th><th>整机 token/s</th><th>单用户 token/s</th><th>提速</th><th>端到端 ms</th><th>耗时节省</th><th>合格轮数</th></tr></thead><tbody id="selection"></tbody></table></div>
+</section>
+<p class="note">实线连接同一方案的非支配点，大号标记对应所选负载的合格结果。两边都通过十轮验证且每轮整机输出差不超过 1%，才显示相对全 H200 的提速和耗时节省。负值表示表现变差。</p>
+<details id="explain"><summary>查看七种配比的筛选结果</summary>
+<p class="note">下表按单用户速度优先展示。每格同时列出该配比实际初筛的配置数。即使理论上已经超载，也会选择该配比下容量最高的候选之一检查。</p>
+<div class="tablewrap"><table id="matrix"><thead><tr><th>预填充 + 解码</th><th>全 H200</th><th>HPP2 DDR</th><th>HPP2 HBM</th></tr></thead><tbody id="why"></tbody></table></div></details>
+<p class="note">每个请求输入 512 个 token，输出 64 个。使用相同的泊松请求序列，每轮统计 120 秒，首字时间 P95 不超过 200 ms。H200 按 AI Lab 的 TP2 数据校准。HPP2 算子与跨机交接用模型估算。本图只含 16 卡实验。</p>
+</main>
+<script id="source" type="application/json">@@FRONTIER_DATA@@</script>
+<script>
+(()=>{
+const root=document.getElementById('frontier-qwen-pd16'),el=id=>root.querySelector('#'+id),
+db=JSON.parse(document.getElementById('source').textContent),rate=el('rate'),control=el('load'),goal=el('goal'),svg=el('chart');
+const ids=['GPU','DDR','HBM'],names=['全 H200','HPP2 DDR','HPP2 HBM'],markers=['●','■','▲'];
+const num=(v,n=1)=>Number(v).toLocaleString('zh-CN',{maximumFractionDigits:n,minimumFractionDigits:n});
+const pct=n=>n===null?'—':(n>0?'+':'')+num(n,2)+'%';
+const sign=n=>n===null?'':n>0?'good':n<0?'loss':'';
+for(const q of db.loads)rate.add(new Option(num(q,0),String(q)));
+control.max=String(db.loads.length-1);rate.value='300';
+let projection;
+function draw(table,q){
+ const w=Math.floor(svg.getBoundingClientRect().width),h=w<550?250:320;
+ const l=w<550?40:55,t=17,b=h-52,r=w-22,x=a=>l+(r-l)*a/120000,y=a=>b-(b-t)*a/1600;
+ svg.setAttribute('height',h);svg.setAttribute('viewBox','0 0 '+w+' '+h);
+ const marks=[],label=(x,y,str,anchor='middle')=>'<text x="'+x+'" y="'+y+'" text-anchor="'+anchor+'">'+str+'</text>';
+ const line=(x,y,a,b,extra='')=>'<line x1="'+x+'" x2="'+a+'" y1="'+y+'" y2="'+b+'" stroke="var(--line)" '+extra+'/>';
+ for(let i=0;i<=1600;i+=w<550?400:200)marks.push(line(l,y(i),r,y(i)),label(l-8,y(i)+4,num(i,0),'end'));
+ for(let i=0;i<=120;i+=w<550?30:10)marks.push(label(x(1000*i),b+20,i));
+ marks.push(label((r+l)/2,h-4,'整机输出（千 token/s）'));
+ const current=table[q]||{};
+ const ref=Object.values(current).find(a=>a.ok===10);
+ if(ref)marks.push(line(x(ref.out),t,x(ref.out),b,'stroke-dasharray="3 3" style="stroke:var(--secondary)"'));
+ const points=[];
+ for(let i=0;i<3;i++){
+    const id=ids[i],color='var(--viz-series-'+(i+1)+')';
+    const vals=Object.entries(table).filter(([k,z])=>z[id]?.pareto).map(([k,z])=>[z[id].out,z[id].speed,k]).sort((a,b)=>a[0]-b[0]);
+    const coords=vals.map(v=>x(v[0])+','+y(v[1])).join(' ');
+    marks.push('<polyline points="'+coords+'" fill="none" stroke="'+color+'" stroke-width="2.3" stroke-linejoin="round"/>');
+    function marker(cx,cy,a){
+       const item=i===0?'<circle cx="0" cy="0" r="'+a+'"/>':i===1?'<rect x="-'+a+'" y="-'+a+'" width="'+a*2+'" height="'+a*2+'"/>':'<polygon points="0,-'+a+' -'+a+','+a+' '+a+','+a+'"/>';
+       return '<g transform="translate('+cx+' '+cy+')" fill="'+color+'">'+item+'</g>';
+    }
+    for(const [o,v,k]of vals){
+      points.push([x(o),y(v),k]);marks.push(marker(x(o),y(v),1.7));
+    }
+    const row=current[id];
+    if(row?.ok===10){
+       const a=x(row.out),c=y(row.speed);
+       marks.push('<circle cx="'+a+'" cy="'+c+'" r="8" fill="var(--background)" />',marker(a,c,5.6));
+    }
+ }
+ projection=points;
+ svg.innerHTML=marks.join('');
+}
+function update(){
+ const q=rate.value,tbl=db.data[goal.value],v=tbl[q]||{};
+ control.value=String(db.loads.indexOf(Number(q)));
+ control.setAttribute('aria-valuetext',q+' QPS');
+ el('shown').textContent=num(q,0)+' QPS 下的选配与验证';
+ el('selection').innerHTML=ids.map((d,i)=>{
+  const a=v[d],start='<tr><td class="d'+d+'">'+markers[i]+' '+names[i]+'</td>';
+  if(!a)return start+'<td colspan="9">没有候选进入最终验证</td></tr>';
+  const txt=start+'<td>'+a.p+' + '+a.d+'</td><td>'+(a.d/a.rep)+' 卡 × '+a.rep+'</td><td>'+a.b+'</td>';
+  if(a.ok<10)return txt+'<td colspan="5">未通过全部验证</td><td>'+a.ok+' / 10</td></tr>';
+  return txt+'<td>'+num(a.out,0)+'</td><td>'+num(a.speed,2)+'</td><td class="'+sign(a.dv)+'">'+(i?pct(a.dv):'基准')+'</td><td>'+num(a.time,2)+'</td><td class="'+sign(a.dt)+'">'+(i?pct(a.dt):'基准')+'</td><td>10 / 10</td></tr>';
+ }).join('');
+ el('why').innerHTML=[2,4,6,8,10,12,14].map(p=>'<tr><td>'+p+' + '+(16-p)+'</td>'+ids.map(d=>{
+  const [reason,count]=db.checks[q][d][p];
+  return '<td>'+(reason==='选中并通过'?'<b>'+reason+'</b>':reason)+'<small>初筛 '+count+' 组</small></td>';
+ }).join('')+'</tr>').join('');
+ el('explain').hidden=goal.value!=='0';draw(tbl,q);
+}
+goal.addEventListener('change',update);rate.addEventListener('change',update);
+control.addEventListener('input',()=>{rate.value=String(db.loads[control.value]);update()});
+svg.addEventListener('click',event=>{
+ const box=svg.getBoundingClientRect(),dx=event.clientX-box.left,dy=event.clientY-box.top;
+ const distance=([x,y])=>(x-dx)**2+(y-dy)**2;
+ const pt=projection.reduce((a,b)=>distance(a)<distance(b)?a:b);
+ if(distance(pt)<2500){rate.value=pt[2];update();}
+});
+new ResizeObserver(()=>draw(db.data[goal.value],rate.value)).observe(root);
+update();
+})();
+</script>
+</body></html>

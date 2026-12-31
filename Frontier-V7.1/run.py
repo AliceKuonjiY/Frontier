@@ -146,6 +146,9 @@ def parse(argv):
         "ffn": "重放峰值配置并分解 FFN 耗时",
         "timeline": "采集配对时间线，生成离线页面",
         "case": "运行单个场景，参数见 python run.py case --help",
+        "model-check": "比较 Qwen3-4B 和 Qwen2.5-3B 的全驻留容量与通信数据量",
+        "kv-validate": "用独立留出轮次核对新旧 KV 服务参数的预测误差",
+        "pd16": "16 卡纯 PD 对照，先运行 Qwen3-4B，再运行 Qwen2.5-3B",
         "verify": "验证默认实验的 71 份 CSV",
     }
     for key, label in names.items():
@@ -153,7 +156,7 @@ def parse(argv):
         if key == "verify":
             p.add_argument("--results", type=Path, default=RESULTS)
             continue
-        if key in ("case", "poisson"):
+        if key in ("case", "poisson", "model-check", "kv-validate", "pd16"):
             continue
         p.add_argument("--output", type=Path, help="新输出目录，默认自动生成")
         if key not in ("ffn", "pareto", "concurrency"):
@@ -180,6 +183,15 @@ def parse(argv):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "pd16":
+        from experiments.pd16.__main__ import main as pd16
+        return pd16(argv[1:])
+    if argv and argv[0] == "model-check":
+        from experiments.heterogeneous.model_check import main as check
+        return check(argv[1:])
+    if argv and argv[0] == "kv-validate":
+        from experiments.accuracy.kv_validate import main as validate
+        return validate(argv[1:])
     if argv and argv[0] == "case":
         from frontier.engine.cli import main as single
         return single(argv[1:])

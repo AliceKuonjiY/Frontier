@@ -1,0 +1,10 @@
+{
+  "wb": 1,
+  "ws": 208,
+  "bw": 0.7,
+  "sl": 32.0,
+  "extra": 0.0,
+  "dispatch": "once",
+  "proxy": "median",
+  "weight_route": 0.0
+}

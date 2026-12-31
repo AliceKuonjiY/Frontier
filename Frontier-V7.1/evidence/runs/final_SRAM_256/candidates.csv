@@ -1,0 +1,2 @@
+﻿total,device,qps,p,d,profile,replicas,cap,lanes,least
+256,SRAM,5312,36,220,primary_D22_PP6_B31_ed2bfdeba0,10,31,1,1

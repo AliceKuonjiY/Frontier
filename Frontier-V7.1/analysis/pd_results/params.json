@@ -1,0 +1,53 @@
+{
+  "experiment": "Fixed 36P + 10x22 HPP2. Only the named timing component changes.",
+  "rates": [
+    1024,
+    2560,
+    4096,
+    5120,
+    5312,
+    5344,
+    5440,
+    5600,
+    6000
+  ],
+  "clock": [
+    10,
+    120,
+    5,
+    [
+      601,
+      701,
+      809,
+      907,
+      1009,
+      4001,
+      4021,
+      4051,
+      4091,
+      4127
+    ]
+  ],
+  "scenarios": [
+    "base",
+    "half_prefill",
+    "wire_floor",
+    "half_dispatch",
+    "half_device_path"
+  ],
+  "baseline_profile": "primary_D22_PP6_B31_ed2bfdeba0",
+  "baseline_verified": true,
+  "num_replays": 450,
+  "dispatch_ms": 0.524,
+  "receive_full_ms": 1.4505230181609194,
+  "receive_wire_only_ms": 0.502019133545535,
+  "stage_card_counts": [
+    2,
+    4,
+    4,
+    4,
+    4,
+    4
+  ],
+  "base_send_ms": 0.4379686153846154
+}

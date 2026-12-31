@@ -6,6 +6,7 @@ from pathlib import Path
 from .deployment import MAX_ACTIVE
 from .engine import Engine, Layout, read_af
 from frontier.performance.sol_options import add_sol_options, parse_sol
+from frontier.performance.kv_policy import add_kv_options, parse_kv
 
 
 def main(argv=None):
@@ -41,7 +42,9 @@ def main(argv=None):
     )
     parser.add_argument("--output", type=Path, help="Write metrics, requests and steps to a new JSON file")
     add_sol_options(parser)
+    add_kv_options(parser)
     args = parser.parse_args(argv)
+    kv = parse_kv(parser, args)
     sol = parse_sol(parser, args)
     if args.details and not args.output:
         parser.error("--details requires --output")
@@ -51,7 +54,7 @@ def main(argv=None):
         parser.error("--requests and --seed require --qps")
     if args.af16:
         if not args.ffn_device or args.placement or args.af_table or args.direct_m2n:
-            parser.error("--af16 requires --ffn-device and already fixes cross KV and Direct M2N")
+            parser.error("--af16 requires --ffn-device and uses Direct M2N. Set the P/A link with --kv-link")
     elif args.ffn_device or args.max_active is not None:
         parser.error("--ffn-device and --max-active require --af16")
     if args.bandwidth is not None and not (args.af_table or args.direct_m2n or args.af16):
@@ -78,8 +81,9 @@ def main(argv=None):
         table = read_af(args.af_table) if args.af_table else None
         rate = args.bandwidth if args.bandwidth is not None else 18.0
         engine = Engine(layout, args.version, table, rate, bool(args.output), keep_details=args.details,
-                        direct_m2n=args.direct_m2n, hop_us=args.hop_us or 0.0, sol=sol)
+                        direct_m2n=args.direct_m2n, hop_us=args.hop_us or 0.0, sol=sol, kv=kv)
         result = engine.run(inputs)
+        result["kv_timing"] = engine.performance.kv_report()
         if args.af16:
             result.update(residency=engine.residency, max_active=layout.pool.max_active)
         if table:

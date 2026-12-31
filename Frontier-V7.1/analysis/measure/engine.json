@@ -1,0 +1,15 @@
+{
+  "sha256_original": "434199ba03dae02e0e7ba7edbdb3903bbc5181c2386fca9da2a6636349d2bbdf",
+  "sha256_counting": "e9f0c7ff11986e87372ba0b56bf509a7e8e1ab02c0a0ba2caf99000370297ab6",
+  "flags": [
+    "-std=c++17",
+    "-O3",
+    "-Wall",
+    "-Wextra",
+    "-pthread",
+    "-fno-fast-math",
+    "-ffp-contract=off",
+    "-static"
+  ],
+  "version": "g++.EXE (x86_64-posix-seh-rev0, Built by MinGW-W64 project) 8.1.0"
+}

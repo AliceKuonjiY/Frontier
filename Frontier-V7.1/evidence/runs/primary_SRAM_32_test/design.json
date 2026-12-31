@@ -1,0 +1,88 @@
+{
+  "clock": [
+    10,
+    120,
+    5,
+    [
+      601,
+      701,
+      809,
+      907,
+      1009,
+      4001,
+      4021,
+      4051,
+      4091,
+      4127
+    ]
+  ],
+  "keys": [
+    "primary_D20_PP4_B17_3401c5e192",
+    "primary_D20_PP5_B20_360e90b639",
+    "primary_D22_PP5_B25_7440a9f360",
+    "primary_D22_PP6_B31_ed2bfdeba0",
+    "primary_D24_PP3_B10_9cbda3d616",
+    "primary_D24_PP3_B14_3f6a8f30fb",
+    "primary_D24_PP6_B34_81260f63c9",
+    "primary_D26_PP7_B46_ad8f4d8427",
+    "primary_D28_PP4_B19_7d802d9d24",
+    "primary_D28_PP4_B23_e6bbab8d23",
+    "primary_D28_PP5_B33_0d1f0b36ee",
+    "primary_D28_PP7_B46_0859cf2353"
+  ],
+  "seed_hashes": [
+    [
+      601,
+      "0e356a684c3e6660a7473e1f61120a3dd6cf11c5708d80c2f6f69239ac9bf95d",
+      130875
+    ],
+    [
+      701,
+      "70d19684ec276f93e056668a919c8e9e1def538d1eafa6e2af588a5d31f3301a",
+      130964
+    ],
+    [
+      809,
+      "de617fef65f623b6b471ae51680f2a92bdf4a5329b0c5502d94ec04cfea1e775",
+      130901
+    ],
+    [
+      907,
+      "6383d9f6e418c2cd3a9a233e9b6d2a3452bf67752de82990512ddb683a366899",
+      131536
+    ],
+    [
+      1009,
+      "56269f26aed1c1cb72250fb1bdc40dfca3a040341efbc1d39567b0c98bb0135c",
+      131291
+    ],
+    [
+      4001,
+      "575810c339f6cfc85e1b432e3e3e45f5998e380564b633a16e5a204fd25bf598",
+      131325
+    ],
+    [
+      4021,
+      "9bd768c4abb165aa0937fbf7a0690f076ede2608aea8a88f30df5f3b20b8424f",
+      130947
+    ],
+    [
+      4051,
+      "b4f58f74137e9c2d45210051e842bfd38f19d5bb4c4a3c3dd4f0c749664cc069",
+      130767
+    ],
+    [
+      4091,
+      "09f1c963418e558c0744ee2c8534542682a910e1a2d1f7c9d73aeff80b70d85e",
+      131042
+    ],
+    [
+      4127,
+      "33df372249a8e0e4f4c74c8619cdcd26e7d8ad92b687680071343bc65dab5574",
+      131188
+    ]
+  ],
+  "source": "434199ba03dae02e0e7ba7edbdb3903bbc5181c2386fca9da2a6636349d2bbdf",
+  "plan": "d16289a26788de59dc0b89de669a581d1f712161ee28beeddfc0017a66ef0f23",
+  "sig": "15ac4272041de11d2f84429d7e09b5449344409f922a8b6dcf2d58a230db4b4f"
+}

@@ -1,0 +1,56 @@
+{
+  "clock": [
+    4,
+    18,
+    2,
+    [
+      401,
+      509,
+      547
+    ]
+  ],
+  "keys": [
+    "primary_D18_PP4_B12_d24c5fdd7c",
+    "primary_D18_PP5_B17_f78bba5309",
+    "primary_D20_PP3_B10_4ae46575fb",
+    "primary_D20_PP3_B5_64e1f8ad70",
+    "primary_D20_PP5_B20_360e90b639",
+    "primary_D22_PP4_B15_40c6fc926a",
+    "primary_D22_PP5_B25_7440a9f360",
+    "primary_D22_PP6_B31_ed2bfdeba0",
+    "primary_D24_PP3_B10_9cbda3d616",
+    "primary_D24_PP3_B14_3f6a8f30fb",
+    "primary_D24_PP4_B19_0ec81ea8b4",
+    "primary_D24_PP5_B25_3dfc1102e5",
+    "primary_D24_PP6_B34_81260f63c9",
+    "primary_D26_PP4_B19_206a3bc5d3",
+    "primary_D26_PP5_B28_f8fea40453",
+    "primary_D26_PP7_B46_ad8f4d8427",
+    "primary_D28_PP4_B19_7d802d9d24",
+    "primary_D28_PP4_B23_e6bbab8d23",
+    "primary_D28_PP5_B33_0d1f0b36ee",
+    "primary_D28_PP7_B46_0859cf2353",
+    "primary_D32_PP4_B17_2a3c079a2f",
+    "primary_D40_PP5_B38_ea42a67a69"
+  ],
+  "seed_hashes": [
+    [
+      401,
+      "87c8badfe7a0481872f69fb62696184d3a7d02490f0d6824523cb05fc14a4b5e",
+      65438
+    ],
+    [
+      509,
+      "99b0803c1e01c17caceb9c6cf1b54d7e78644f67ab982d071ee86c2cb5bebce3",
+      65350
+    ],
+    [
+      547,
+      "787f6d80951200ee362e1009f4e1f301ccf1867dc20349d0c98a6d17fcbb9f9b",
+      65267
+    ]
+  ],
+  "source": "434199ba03dae02e0e7ba7edbdb3903bbc5181c2386fca9da2a6636349d2bbdf",
+  "plan": "d4a06c2f9c2bba60c9a440b8ccfdb23aa2d192ab361589509e87e3733d069ec9",
+  "sig": "16ad5d547bfce1ba448998190816711664c929cea2365ef252914e13b6ea5d34"
+}

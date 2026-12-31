@@ -1,0 +1,37 @@
+{
+  "clock": [
+    4,
+    14,
+    2,
+    [
+      401,
+      509,
+      547
+    ]
+  ],
+  "keys": [
+    "primary_D22_PP6_B31_ed2bfdeba0",
+    "primary_D26_PP7_B46_ad8f4d8427",
+    "primary_D28_PP7_B46_0859cf2353"
+  ],
+  "seed_hashes": [
+    [
+      401,
+      "87c8badfe7a0481872f69fb62696184d3a7d02490f0d6824523cb05fc14a4b5e",
+      65438
+    ],
+    [
+      509,
+      "99b0803c1e01c17caceb9c6cf1b54d7e78644f67ab982d071ee86c2cb5bebce3",
+      65350
+    ],
+    [
+      547,
+      "787f6d80951200ee362e1009f4e1f301ccf1867dc20349d0c98a6d17fcbb9f9b",
+      65267
+    ]
+  ],
+  "source": "434199ba03dae02e0e7ba7edbdb3903bbc5181c2386fca9da2a6636349d2bbdf",
+  "plan": "ef84687ee74a3ae843608c9b49824626b81571442f2f57177161e2a494db0947",
+  "sig": "a23c155d32e010521a1a47da72529e8547837deb12997a43cbb9fbaa5bd4cc67"
+}

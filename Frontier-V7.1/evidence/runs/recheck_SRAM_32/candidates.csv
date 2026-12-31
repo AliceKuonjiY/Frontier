@@ -1,0 +1,4 @@
+﻿total,device,qps,p,d,profile,replicas,cap,lanes,least
+32,SRAM,648,4,28,primary_D28_PP7_B46_0859cf2353,1,46,1,0
+32,SRAM,644,4,28,primary_D28_PP7_B46_0859cf2353,1,46,1,0
+32,SRAM,640,4,28,primary_D28_PP7_B46_0859cf2353,1,46,1,0

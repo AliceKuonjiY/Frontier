@@ -1,0 +1,126 @@
+{
+  "case": {
+    "name": "Q25",
+    "model": {
+      "model": "Qwen2.5-3B",
+      "hidden": 2048,
+      "intermediate": 11008,
+      "q_heads": 16,
+      "kv_heads": 2,
+      "head_dim": 128,
+      "layers": 36
+    },
+    "kv": "floor",
+    "attn_probe": "q",
+    "p_scale": 1.0,
+    "a_scale": 1.0,
+    "f_scale": 1.0,
+    "sol_scale": 1.0,
+    "bandwidth": 18.0,
+    "launch": 1.0
+  },
+  "gpu": {
+    "model": "Qwen2.5-3B",
+    "graph_sizes": [
+      1,
+      2,
+      4,
+      8,
+      16,
+      32
+    ],
+    "eager_sizes": [
+      512,
+      1024,
+      2048,
+      3584,
+      4096
+    ],
+    "by_tp": {
+      "2": {
+        "graph_ms": [
+          2.664871073389966,
+          2.6806598455569195,
+          2.7038036449084695,
+          2.706302488044251,
+          2.8909546169943345,
+          3.1733276664462013
+        ],
+        "eager_ms": [
+          7.9810551376220715,
+          9.632531800779965,
+          14.454330174464177,
+          21.801803474464176,
+          24.13806026910529
+        ],
+        "decode_attention_ms": [
+          0.330624,
+          0.324828,
+          0.358236,
+          0.37206,
+          0.473472,
+          0.608256
+        ]
+      }
+    }
+  },
+  "ffn": {
+    "1": {
+      "mlp_projection_ms": 0.807522626528177,
+      "mlp_activation_ms": 0.08277726315789474,
+      "mlp_reduce_ms": 0.15791354224977858,
+      "mlp_gap_ms": 0.09822902400000001
+    },
+    "2": {
+      "mlp_projection_ms": 0.8236527150415944,
+      "mlp_activation_ms": 0.0825498947368421,
+      "mlp_reduce_ms": 0.15753170331266608,
+      "mlp_gap_ms": 0.09822902400000001
+    },
+    "4": {
+      "mlp_projection_ms": 0.82280869002727,
+      "mlp_activation_ms": 0.08285778947368422,
+      "mlp_reduce_ms": 0.15750277612046057,
+      "mlp_gap_ms": 0.09822902400000001
+    },
+    "8": {
+      "mlp_projection_ms": 0.8360076550966514,
+      "mlp_activation_ms": 0.08496000000000001,
+      "mlp_reduce_ms": 0.15904170274579274,
+      "mlp_gap_ms": 0.09822902400000001
+    },
+    "16": {
+      "mlp_projection_ms": 0.8445088918823211,
+      "mlp_activation_ms": 0.08914357894736842,
+      "mlp_reduce_ms": 0.16196334915854738,
+      "mlp_gap_ms": 0.09822902400000001
+    },
+    "32": {
+      "mlp_projection_ms": 0.9084557707181107,
+      "mlp_activation_ms": 0.0932058947368421,
+      "mlp_reduce_ms": 0.16622721728963685,
+      "mlp_gap_ms": 0.09822902400000001
+    }
+  },
+  "kv_service_ms": 1.607689,
+  "kv_wire_ms": 0.32715665198237887,
+  "kv_payload_rank_B": 9437184,
+  "vector_B": 4096,
+  "profiles": {
+    "direct_m2n_profile.json": "52a8b66828ae7a68eaef650e926b91b0532b36fb4d497b89644c7ae61f7ca65a",
+    "gpu_profile.json": "b4395860d81da5163728b367e1e026bbc2ee6dcea5b2558628ae8dee1b8fbdbf",
+    "hpp2_sram.json": "fed87ef24084a620a87dab98320449ff789d9a0a2ddf2d015f3db674f472c6e8",
+    "service_profile.json": "69623f7c5dacb425aacfaa8ed8016c772618e8e77a029f1ba38131b5a6c50572"
+  },
+  "model_revision": "V7.1",
+  "sol": {
+    "compute_efficiency": 1.0,
+    "memory_efficiency": 1.0,
+    "overlap": 1.0
+  },
+  "peak_tflops_per_die": 380.1088,
+  "sram_TBps_per_die": 47.5136,
+  "ring_GBps": 266.0,
+  "h200_source": "Q25 shape projection from Q3, not measured",
+  "hpp2_source": "V7.1 ideal SOL, not measured"
+}

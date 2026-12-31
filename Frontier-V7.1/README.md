@@ -11,6 +11,12 @@
 
 详见[作图规范与复现命令](experiments/pareto/README.md)。使用 `python run.py poisson` 生成这套图。历史单波并发扫描和固定请求数的 QPS 实验保留各自的统计口径。
 
+## KV 校准与换模预检
+
+`case` 和 `poisson` 支持把 KV 接收服务、发送端占用和 Decode 阻塞分开做敏感性实验。默认保留历史校准。回填后可用 `kv-validate` 比较独立验证集上的 TPS、TTFT 和 TPOT。用 `python run.py model-check --split 4 4 8` 查看两个模型的容量和通信数据量。Qwen2.5-3B 还没有独立的 H200 性能校准。
+
+详见 [KV 计时模式、回填验收和 Qwen2.5-3B 对照](experiments/accuracy/KV_AND_MODEL.md)。
+
 ## 先看已有结果
 
 | 要看的内容 | 文件 |

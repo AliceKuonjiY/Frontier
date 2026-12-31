@@ -1,0 +1,67 @@
+{
+  "clock": [
+    2,
+    6,
+    1,
+    [
+      101,
+      211
+    ]
+  ],
+  "keys": [
+    "stagehost_D18_PP3_B5_5a18f5cd77",
+    "stagehost_D18_PP4_B12_d24c5fdd7c",
+    "stagehost_D18_PP5_B17_f78bba5309",
+    "stagehost_D20_PP3_B10_4ae46575fb",
+    "stagehost_D20_PP3_B5_64e1f8ad70",
+    "stagehost_D22_PP4_B15_40c6fc926a",
+    "stagehost_D22_PP5_B25_7440a9f360",
+    "stagehost_D22_PP6_B31_ed2bfdeba0",
+    "stagehost_D24_PP3_B10_9cbda3d616",
+    "stagehost_D24_PP3_B14_3f6a8f30fb",
+    "stagehost_D24_PP6_B34_81260f63c9",
+    "stagehost_D26_PP4_B19_206a3bc5d3",
+    "stagehost_D26_PP7_B46_ad8f4d8427",
+    "stagehost_D28_PP4_B19_7d802d9d24",
+    "stagehost_D28_PP4_B23_e6bbab8d23",
+    "stagehost_D28_PP5_B33_0d1f0b36ee",
+    "stagehost_D30_PP5_B28_cf74dd15f4",
+    "stagehost_D30_PP5_B31_39f62dd331",
+    "stagehost_D30_PP8_B56_95a8d5c627",
+    "stagehost_D32_PP4_B23_fd4ff8524e",
+    "stagehost_D32_PP4_B28_97f5345761",
+    "stagehost_D32_PP8_B62_976dc9e8f8",
+    "stagehost_D34_PP5_B33_f43ea443bf",
+    "stagehost_D34_PP8_B62_39823a20c1",
+    "stagehost_D36_PP8_B62_fb4ca28afe",
+    "stagehost_D38_PP10_B87_04363a7119",
+    "stagehost_D38_PP6_B40_5c32b0544b",
+    "stagehost_D38_PP6_B46_bd6eb62450",
+    "stagehost_D40_PP7_B61_aba275378b",
+    "stagehost_D42_PP10_B87_98c69996cd",
+    "stagehost_D42_PP6_B40_0eae82e31e",
+    "stagehost_D42_PP6_B49_34fab4dcc7",
+    "stagehost_D46_PP7_B61_66f177297a",
+    "stagehost_D50_PP13_B127_6152924a8b",
+    "stagehost_D50_PP7_B61_b807113460",
+    "stagehost_D58_PP8_B68_22cc006997",
+    "stagehost_D58_PP8_B78_3e2c4a0d4f",
+    "stagehost_D62_PP13_B127_4d743c9b14",
+    "stagehost_D62_PP9_B78_1a61198278"
+  ],
+  "seed_hashes": [
+    [
+      101,
+      "7018c60281d9f511f4f7bf53bd78098e2cb2593d11e9c4f57bd183d26a5e794b",
+      4144
+    ],
+    [
+      211,
+      "e63142e984968dd09599806ebd67571bae19a30c418d398eb9e13f6d07e0d583",
+      4101
+    ]
+  ],
+  "source": "434199ba03dae02e0e7ba7edbdb3903bbc5181c2386fca9da2a6636349d2bbdf",
+  "plan": "7e6756ac2a5392653d1393c9faa6b16c676f1f9a2730a3e2eba1222699856fed",
+  "sig": "3b1ddfb159c5849edd2018216fe9417b4054e52a0e1b0fe63d33f923fa59c120"
+}

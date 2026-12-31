@@ -1,0 +1,11 @@
+﻿total,device,qps,p,d,profile,replicas,cap,lanes,least
+64,SRAM,128,10,54,proxymean_D18_PP3_B5_5a18f5cd77,3,5,1,0
+64,SRAM,128,10,54,proxymean_D18_PP3_B5_5a18f5cd77,3,5,1,1
+64,SRAM,128,10,54,proxymean_D18_PP5_B17_f78bba5309,3,17,1,0
+64,SRAM,128,4,60,proxymean_D20_PP3_B5_64e1f8ad70,3,5,1,0
+64,SRAM,128,4,60,proxymean_D20_PP3_B5_64e1f8ad70,3,5,1,1
+64,SRAM,64,8,56,proxymean_D14_PP4_B2_404c3bebf4,4,2,1,0
+64,SRAM,64,10,54,proxymean_D18_PP3_B5_5a18f5cd77,3,5,1,0
+64,SRAM,64,10,54,proxymean_D18_PP3_B5_5a18f5cd77,3,5,1,1
+64,SRAM,64,4,60,proxymean_D20_PP3_B5_64e1f8ad70,3,5,1,0
+64,SRAM,64,4,60,proxymean_D20_PP3_B5_64e1f8ad70,3,5,1,1

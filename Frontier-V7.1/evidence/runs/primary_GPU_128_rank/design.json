@@ -1,0 +1,47 @@
+{
+  "clock": [
+    6,
+    34,
+    3,
+    [
+      1601,
+      1637,
+      1663,
+      1693,
+      1723
+    ]
+  ],
+  "keys": [
+    "GPU"
+  ],
+  "seed_hashes": [
+    [
+      1601,
+      "a5bc3ffd419168a19742c986bbf8676fd167cb696e7d0aae0c709fd1e0c99c2d",
+      1047641
+    ],
+    [
+      1637,
+      "33421c50396f3e2b6eb1d15b923ceaf15acaa6abaaae3e991b22a5c2b4c82606",
+      1048746
+    ],
+    [
+      1663,
+      "845638c1dde4b8972f18da8ce9c60f6198fc20fdc449aff93537cdd200d706a2",
+      1049001
+    ],
+    [
+      1693,
+      "e7e53f0984759d9f70d4e569bf9ad1f69c6f4d477d1a4233a9e37a188d7d2cc5",
+      1048818
+    ],
+    [
+      1723,
+      "f38a221d252dab5dc7fdd40b0392a3ab49493199b326a6a0b7920fe0b3ab7a99",
+      1048202
+    ]
+  ],
+  "source": "434199ba03dae02e0e7ba7edbdb3903bbc5181c2386fca9da2a6636349d2bbdf",
+  "plan": "7d20f44ee0e391b0155897e28afc46f7d6c2454276d55ff1302eb9eb6102cdbb",
+  "sig": "07985b917bdec6916f99653691eb1d203cf2df8014f44caa3cf0e8129cb83fda"
+}

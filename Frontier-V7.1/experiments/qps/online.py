@@ -20,6 +20,7 @@ from experiments.heterogeneous.model import ROOT, GROUPS, SPLITS, BANDWIDTH, HOP
 from frontier.engine.engine import Engine, OUTPUT, PROMPT, BUDGET
 from frontier.performance.hpp2_sol import DEFAULT_SOL
 from frontier.performance.sol_options import sol_metadata
+from frontier.performance.kv_policy import DEFAULT_KV, add_kv_options, parse_kv
 
 RATES = (25, 50, 75, 100, 125, 150, *range(160, 271, 10), 275, 280, 290, 300,
          325, 350, 375, 400, 410, 420, 430)
@@ -103,12 +104,12 @@ def window_metrics(requests, start, end):
     return metrics
 
 
-def simulate(key):
+def simulate(key, kv=DEFAULT_KV):
     g, p, a, f, rate, seed = key
     start = WARMUP*1000
     end = start + WINDOW*1000
     times = poisson_times(rate, seed, end+GUARD*1000)
-    engine = Engine.for_af16(g, p, a, f, bandwidth=BANDWIDTH, hop_us=HOP_US)
+    engine = Engine.for_af16(g, p, a, f, bandwidth=BANDWIDTH, hop_us=HOP_US, kv=kv)
     inputs = [(t, i % engine.layout.p, i % engine.layout.d) for i, t in enumerate(times)]
     result = engine.run_arrival_trace(inputs)
     if result["batch"] != len(times) or result["totals"]["decode_tokens"] != len(times)*OUTPUT:
@@ -117,12 +118,17 @@ def simulate(key):
     return dict(zip(KEY, key), trace_sha256=digest(times), trace_size=len(times), **m)
 
 
-def parameters(rates, seeds):
+def parameters(rates, seeds, kv=DEFAULT_KV):
     profiles = sorted((ROOT / "data/profiles").glob("*.json"))
-    return dict(qps=list(rates), seeds=list(seeds), warmup_s=WARMUP, window_s=WINDOW,
+    settings = dict(qps=list(rates), seeds=list(seeds), warmup_s=WARMUP, window_s=WINDOW,
                 guard_s=GUARD, prompt=PROMPT, output=OUTPUT, layouts=list(map(list, LAYOUTS)),
                 profiles={p.name: sha256(p.read_bytes()).hexdigest() for p in profiles},
                 bandwidth_GBps=BANDWIDTH, hop_us=HOP_US, **sol_metadata(DEFAULT_SOL))
+    if kv != DEFAULT_KV:
+        # All AF16 layouts have the same P and A TP. Resolve before starting workers.
+        settings["kv_policy"] = kv.metadata()
+        settings["kv_timing"] = Engine.for_af16("h200", 4, 4, 8, kv=kv).performance.kv_report()
+    return settings
 
 
 def read_cache(path):
@@ -139,10 +145,10 @@ def read_cache(path):
     return rows
 
 
-def run_trials(dest, rates, seeds, workers, resume=False):
+def run_trials(dest, rates, seeds, workers, resume=False, *, kv=DEFAULT_KV):
     """Keep a line per finished trial so an interrupted long sweep can resume."""
     path = dest / "runs.jsonl"
-    settings = parameters(rates, seeds)
+    settings = parameters(rates, seeds, kv)
     config = dest / "parameters.json"
     rows = {}
     if resume:
@@ -160,7 +166,7 @@ def run_trials(dest, rates, seeds, workers, resume=False):
     t0 = perf_counter()
     print(dest, len(keys), "trials,", workers, "workers", flush=True)
     with path.open("a" if resume else "x", encoding="utf-8") as out, ProcessPoolExecutor(workers) as pool:
-        tasks = {pool.submit(simulate, key): key for key in keys if key not in rows}
+        tasks = {pool.submit(simulate, key, kv): key for key in keys if key not in rows}
         for future in as_completed(tasks):
             row = future.result()
             rows[tasks[future]] = row
@@ -301,7 +307,16 @@ def main(argv=None):
     parser.add_argument("--no-plots", action="store_true")
     parser.add_argument("--resume", action="store_true", help="按原参数续算已有目录")
     parser.add_argument("--redraw", type=Path, help="从既有 parameters.json 和 runs.jsonl 重新汇总出图")
+    add_kv_options(parser)
     a = parser.parse_args(argv)
+    kv = parse_kv(parser, a)
+    if kv.link == "local":
+        print("KV 机内路径仅作敏感性分析。P+A 超过 8 卡的配比未核验物理放置，请优先比较 paired_f8 和 fixed_p4a4f8。")
+    if kv.mode == "profile":
+        try:
+            parameters(a.qps, a.seeds, kv)
+        except ValueError as exc:
+            parser.error(str(exc))
     if (not 1 <= a.workers <= 61 or min(a.qps) <= 0 or min(a.seeds) < 0
             or len(set(a.qps)) != len(a.qps) or len(set(a.seeds)) != len(a.seeds)):
         parser.error("QPS 为正整数，种子为非负整数，均不得重复。进程数应在 1 到 61 之间。")
@@ -313,8 +328,8 @@ def main(argv=None):
         parser.error(f"请指定新输出目录，已有 {dest}")
     if a.redraw:
         meta = json.loads((a.redraw / "parameters.json").read_bytes())
-        if meta != parameters(meta["qps"], meta["seeds"]):
-            parser.error("原实验参数或校准文件与当前版本不一致")
+        if meta != parameters(meta["qps"], meta["seeds"], kv):
+            parser.error("原实验参数或校准文件不一致。重绘时请提供原实验的 KV 选项和回填表。")
         cached = read_cache(a.redraw / "runs.jsonl")
         rows = [cached[(*layout, rate, seed)] for rate in meta["qps"] for seed in meta["seeds"]
                 for layout in LAYOUTS if (*layout, rate, seed) in cached]
@@ -326,7 +341,7 @@ def main(argv=None):
             (dest / filename).write_bytes((a.redraw / filename).read_bytes())
         study.write_csv(dest / "runs.csv", rows)
     else:
-        rows = run_trials(dest, a.qps, a.seeds, a.workers, a.resume)
+        rows = run_trials(dest, a.qps, a.seeds, a.workers, a.resume, kv=kv)
         meta = json.loads((dest / "parameters.json").read_bytes())
     export(dest, rows, meta, not a.no_plots)
     print("完成", dest)

@@ -3,6 +3,8 @@ import json
 import math
 from pathlib import Path
 
+from frontier.performance.kv_policy import scenario_label
+
 
 def write(path, views, meta):
     """Keep the simulation's frontier flags. Selecting a load never rescales a run."""
@@ -25,6 +27,9 @@ def write(path, views, meta):
         raise ValueError("Expected nonempty Poisson views with screened frontiers")
     data["meta"] = {k: meta[k] for k in ("seeds", "warmup_s", "window_s", "guard_s",
                                           "prompt", "output", "bandwidth_GBps", "hop_us")}
+    label = scenario_label(meta)
+    if label:
+        data["meta"]["kv_scenario"] = label
     payload = json.dumps(data, separators=(",", ":"), allow_nan=False)
     Path(path).write_text(HTML.replace("__DATA__", payload.replace("<", "\\u003c")), encoding="utf-8")
 
@@ -269,6 +274,7 @@ function render(){
  el("extraNote").hidden=!extra.checked;
  const sizes=groups.map(g=>new Set(data[view].filter(r=>r.group===g).map(split)).size);
  el("intro").textContent="全 H200 "+sizes[0]+" 种配比，混合组 "+sizes[1]+" 种配比，共 "+rates.length+" 档目标到达率（请求/秒）。两轴均为越大越好。";
+ if(meta.kv_scenario)el("intro").textContent+=" 情景假设 · "+meta.kv_scenario+"。";
  const target=Number(rate.value), units=hasC?"目标 QPS / 平均在途请求数 C（含排队）":"目标 QPS";
  el("annotation").textContent=(target?"所选档的每个可见点均标注":"每个前沿点均标注")+units+"。实线连接组内前沿。";
  svg.setAttribute("aria-label","横轴为每用户解码速度，纵轴为整机输出吞吐。"+el("annotation").textContent);
@@ -305,8 +311,13 @@ function show(e,r){
    ["在途增量 / 输出需求比",r.growth+" / "+fmt(100*r.output_ratio,2)+"%"],
    [state(r),"通过 "+r.passed_seeds+" / "+meta.seeds.length+" 轮"]];
  if(hasC)lines.splice(1,0,["平均在途请求数 C",r.c_mean.toFixed(1)]);
- tip.innerHTML='<b class="'+r.group+'">'+names[r.group]+'　'+split(r)+'</b>'+
-   lines.map(([a,b])=>"<div><span>"+a+"</span>"+b+"</div>").join("");
+ const title=document.createElement("b");
+ title.className=r.group;title.textContent=names[r.group]+"　"+split(r);
+ tip.replaceChildren(title);
+ for(const [name,value] of lines){
+  const row=document.createElement("div"),key=document.createElement("span");
+  key.textContent=name;row.append(key,value);tip.append(row);
+ }
  tip.style.display="block";
  tip.style.left=Math.max(5,e.clientX+tip.offsetWidth+24>innerWidth?e.clientX-tip.offsetWidth-12:e.clientX+12)+"px";
  tip.style.top=Math.max(5,Math.min(innerHeight-tip.offsetHeight-8,e.clientY+14))+"px";

@@ -1,0 +1,46 @@
+{
+  "clock": [
+    4,
+    18,
+    2,
+    [
+      401,
+      509,
+      547
+    ]
+  ],
+  "keys": [
+    "slack_D20_PP3_B5_0471b760d4",
+    "slack_D20_PP4_B11_f64e06f0e1",
+    "slack_D22_PP6_B20_d741e711b6",
+    "slack_D24_PP6_B26_c30ff6ae39",
+    "slack_D26_PP4_B14_3c12462b72",
+    "slack_D26_PP5_B20_bd3ba5d9f1",
+    "slack_D26_PP6_B26_1fa750abe9",
+    "slack_D26_PP7_B36_5c38f29726",
+    "slack_D28_PP4_B17_2703506edc",
+    "slack_D28_PP7_B36_3501be9414",
+    "slack_D40_PP5_B29_c339da5e9e",
+    "slack_D48_PP6_B41_27f78b56fb"
+  ],
+  "seed_hashes": [
+    [
+      401,
+      "11299395b3dfe54215d679a0256494fe78770a4247e2e8f0073897010c5a72ea",
+      32892
+    ],
+    [
+      509,
+      "8af0b72d77b815460102e780538630a11fab35cb674d9a1da658cbc2de806bb2",
+      32781
+    ],
+    [
+      547,
+      "c86e05e2d5556d53e6d20c8f68985d747c70ff7f97b827ad04acc9afebfc5b8c",
+      32704
+    ]
+  ],
+  "source": "434199ba03dae02e0e7ba7edbdb3903bbc5181c2386fca9da2a6636349d2bbdf",
+  "plan": "98f7157d05277dc873281616899f067f8095d6d5854a3d40c5680612d6257010",
+  "sig": "09b0bca7f5d6c6e34a62be54f56eb822330a03ce14a269795783cc81cfdcf590"
+}

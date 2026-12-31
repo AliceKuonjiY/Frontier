@@ -1,0 +1,9 @@
+﻿total,device,qps,p,d,profile,replicas,cap,lanes,least
+32,SRAM,192,2,30,stagehost_D30_PP8_B56_95a8d5c627,1,28,2,0
+32,SRAM,192,2,30,stagehost_D30_PP8_B56_95a8d5c627,1,56,1,0
+32,SRAM,128,6,26,stagehost_D26_PP7_B46_ad8f4d8427,1,23,2,0
+32,SRAM,128,4,28,stagehost_D28_PP4_B23_e6bbab8d23,1,12,2,0
+32,SRAM,128,4,28,stagehost_D28_PP4_B23_e6bbab8d23,1,23,1,0
+32,SRAM,64,8,24,stagehost_D24_PP3_B10_9cbda3d616,1,5,2,0
+32,SRAM,64,8,24,stagehost_D24_PP3_B14_3f6a8f30fb,1,7,2,0
+32,SRAM,64,8,24,stagehost_D24_PP3_B14_3f6a8f30fb,1,14,1,0

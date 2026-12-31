@@ -1,0 +1,2 @@
+﻿total,device,qps,p,d,profile,replicas,cap,lanes,least
+32,SRAM,120,18,14,primary_D14_PP4_B2_404c3bebf4,1,2,1,0

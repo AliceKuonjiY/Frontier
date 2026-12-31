@@ -19,6 +19,7 @@ from frontier.performance.direct_m2n import DEVICE_TERMS, LAYERS, VECTOR_BYTES, 
 from frontier.performance.hpp2_sol import DEFAULT_SOL
 from .legacy import read_af, table_layer
 from frontier.performance.performance import PerformanceModel
+from frontier.performance.kv_policy import DEFAULT_KV
 from frontier.performance.residency import capacity
 from frontier.performance.sol_options import sol_metadata
 
@@ -60,14 +61,17 @@ class Engine:
     @classmethod
     def for_af16(cls, group, p, a, f, *, replay_local=False, max_active=MAX_ACTIVE,
                  f_tp=None, bandwidth=18.0, hop_us=0.0, sol=DEFAULT_SOL, diagnostic=False,
-                 keep_steps=False, keep_details=False):
+                 keep_steps=False, keep_details=False, kv=DEFAULT_KV):
+        if replay_local and kv.link == "cross":
+            raise ValueError("A local replay cannot override KV to cross")
         layout = Layout.af16(group, p, a, f, replay_local=replay_local,
                              max_active=max_active, f_tp=f_tp, diagnostic=diagnostic)
         return cls(layout, bandwidth=bandwidth, hop_us=hop_us, sol=sol,
-                   keep_steps=keep_steps, keep_details=keep_details)
+                   keep_steps=keep_steps, keep_details=keep_details, kv=kv)
 
     def __init__(self, layout, version=None, af=None, bandwidth=18.0, keep_steps=False,
-                 *, direct_m2n=False, hop_us=0.0, sol=DEFAULT_SOL, keep_details=False):
+                 *, direct_m2n=False, hop_us=0.0, sol=DEFAULT_SOL, keep_details=False, kv=DEFAULT_KV,
+                 pd_steps=None):
         if version is None:
             if af is not None:
                 warnings.warn("Legacy AF table selects V6. Use direct_m2n=True for V7.",
@@ -90,9 +94,12 @@ class Engine:
             raise ValueError("HPP2 SOL parameters require an HPP2 FFN pool")
         if not math.isfinite(bandwidth) or bandwidth <= 0:
             raise ValueError("Expected positive one-way GB/s")
-        self.layout, self.version, self.af = layout, version, af
+        if pd_steps is not None and (self.pool or direct_m2n or af is not None):
+            raise ValueError("Whole PD steps cannot use an FFN pool")
+        self.pd_steps = pd_steps
+        self.performance = PerformanceModel(layout, version, kv=kv, pd_steps=pd_steps)
+        self.layout, self.version, self.af = self.performance.layout, version, af
         self.rate, self.hop_us, self.sol = bandwidth, hop_us, sol
-        self.performance = PerformanceModel(layout, version)
         self.gpu, self.profile = self.performance.gpu, self.performance.profile
         self.m, self.link, self.wire = self.performance.m, self.performance.link, self.performance.wire
         self.width_counts = Counter()
@@ -117,6 +124,7 @@ class Engine:
         self.d = [Worker("d", i, layout.dtp) for i in range(layout.d)]
         self.sender = [0.0] * layout.p
         self.receiver = [0.0] * layout.d
+        self._kv_waiting = []
         self.totals = defaultdict(float)
         if self.pool:
             self.cards_af = (layout.p * layout.ptp, layout.d * layout.dtp, self.pool.cards)
@@ -153,7 +161,7 @@ class Engine:
             )
 
     def submit(self, worker, jobs):
-        if worker.role == "d" and not self.layout.pool:
+        if worker.role == "d" and not self.layout.pool and self.pd_steps is None:
             worker.active.extend(jobs)
         else:
             worker.waiting.extend(jobs)
@@ -213,6 +221,9 @@ class Engine:
         """Prefill and unsplit GPU forwards, including colocated mixed batches."""
         # vLLM burst: first dispatch is eager. CO can issue one pipelined
         # decode before the pending prompts become eligible for the mixed step.
+        if self.pd_steps is not None and w.role == "d":
+            while w.waiting and len(w.active) < self.pd_steps.cap:
+                w.active.append(w.waiting.popleft())
         dec = w.active.copy()
         new, completed = [], []
         room = BUDGET - len(dec)
@@ -221,7 +232,7 @@ class Engine:
         if self.version >= 4 and w.role == "co" and w.steps == 1 and dec:
             room = 0
         prefill = 0
-        while room and w.waiting:
+        while room and w.waiting and w.role != "d":
             q = w.waiting[0]
             size = min(room, q.remaining)
             new.append(q)
@@ -233,8 +244,12 @@ class Engine:
         w.steps += 1
         n = len(dec)
         batch = (w, dec, completed)
-        device = self.performance.forward(w.role, w.tp, prefill, n)
-        dt = self.cycle(str(w.tp), n + len(new), device)
+        if self.pd_steps is None:
+            device = self.performance.forward(w.role, w.tp, prefill, n)
+            dt = self.cycle(str(w.tp), n + len(new), device)
+        else:
+            # Whole-graph table includes the scheduling gap. Never charge it a second time.
+            dt = self.pd_steps.step(w.role, len(completed), dec)
         self.record(
             w,
             "mixed" if prefill and dec else "prefill" if prefill else "decode",
@@ -332,17 +347,45 @@ class Engine:
         self.event(self.now, Kind.REPLICA_SCHEDULE, self.schedule, w)
 
     def reserve(self, p, d, jobs):
+        if self.performance.kv.dispatch == "ready":
+            # Service tables report per-request costs.  A congested destination
+            # must never book an idle source for a time in the future.
+            self._kv_waiting.extend((p, d, job) for job in jobs)
+            self._issue_ready()
+            return
         start, cost = self.now, self.performance.kv_cost(len(jobs))
         if self.version >= 5:
             start = max(start, self.sender[p], self.receiver[d])
-            self.sender[p] = self.receiver[d] = start + cost
+            self.sender[p] = start + self.performance.kv_sender_cost(len(jobs))
+            self.receiver[d] = start + cost
         self.event(start, Kind.KV_CACHE_TRANSFER_START, self.pull, d, jobs, cost)
+
+    def _issue_ready(self):
+        """Oldest eligible match. No access to future requests or ready times."""
+        pending = []
+        for p, d, job in self._kv_waiting:
+            if self.now < self.sender[p] or self.now < self.receiver[d]:
+                pending.append((p, d, job))
+                continue
+            cost = self.performance.kv_cost(1)
+            send = self.performance.kv_sender_cost(1)
+            if not 0 < send <= cost:
+                raise ValueError("Invalid sender occupation or receive service")
+            self.sender[p] = self.now + send
+            self.receiver[d] = self.now + cost
+            self.event(self.now, Kind.KV_CACHE_TRANSFER_START, self.pull, d, [job], cost)
+            self.event(self.sender[p], Kind.KV_CACHE_TRANSFER_END, self._issue_ready)
+            if send < cost:
+                self.event(self.receiver[d], Kind.KV_CACHE_TRANSFER_END, self._issue_ready)
+        self._kv_waiting = pending
 
     def pull(self, d, jobs, cost):
         w = self.d[d]
         end = self.now + cost
         if self.version >= 6:
-            w.blocked_until = end
+            # Only the initial worker exclusion interval is variable. Incoming
+            # requests still need full KV service and the ready delay below.
+            w.blocked_until = self.now + cost * self.performance.kv.blocking
         for q in jobs:
             q.pull_start, q.kv_end = self.now, end
         self.totals["kv_busy_replica_ms"] += cost
@@ -354,12 +397,12 @@ class Engine:
         return self._run(inputs, arrival_trace=False)
 
     def run_arrival_trace(self, inputs):
-        """Replay a nonempty AF16 trace through drain, recording all token times.
+        """Replay an AF16 or calibrated PD trace through drain, recording all token times.
 
         Inputs retain the run() tuple format. Requests include tokens_ms in
         absolute milliseconds. Aggregate metrics still span the full replay.
         """
-        if not self.layout.pool:
+        if not self.layout.pool and self.pd_steps is None:
             raise ValueError("Long arrival traces require an AF16 layout")
         return self._run(inputs, arrival_trace=True)
 
@@ -404,6 +447,8 @@ class Engine:
             else:
                 self.now, _, _, event = heapq.heappop(self.queue)
                 event.handle_event(self)
+        if self._kv_waiting:
+            raise RuntimeError("KV dispatcher did not drain")
         return self._results(jobs)
 
     def _results(self, jobs):
@@ -446,6 +491,12 @@ class Engine:
             hpp2_projection=self.heterogeneous, metrics=agg, totals=dict(self.totals),
             requests=requests, steps=self.trace,
         )
+        if self.pd_steps is not None:
+            hpp = self.pd_steps.device != "GPU"
+            cards = self.layout.d * self.layout.dtp // 2 if hpp else 0
+            result.update(hpp2_projection=hpp, hpp2_count=cards, pd_only=True,
+                          decode_device=self.pd_steps.device, max_active=self.pd_steps.cap)
+            agg["tps_per_h200"] = agg["tps"] / (self.layout.cards - cards)
         if self.pool:
             result.update(direct_m2n=True, bandwidth_GBps=self.rate, hop_us=self.hop_us,
                           hpp2_count=self.pool.cards if self.heterogeneous else 0,

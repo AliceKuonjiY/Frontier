@@ -1,0 +1,42 @@
+{
+  "clock": [
+    4,
+    12,
+    2,
+    [
+      401,
+      509,
+      547
+    ]
+  ],
+  "keys": [
+    "stagehost_D22_PP6_B31_ed2bfdeba0",
+    "stagehost_D24_PP3_B10_9cbda3d616",
+    "stagehost_D24_PP3_B14_3f6a8f30fb",
+    "stagehost_D24_PP6_B34_81260f63c9",
+    "stagehost_D26_PP7_B46_ad8f4d8427",
+    "stagehost_D28_PP5_B33_0d1f0b36ee",
+    "stagehost_D32_PP4_B23_fd4ff8524e",
+    "stagehost_D32_PP4_B28_97f5345761"
+  ],
+  "seed_hashes": [
+    [
+      401,
+      "11299395b3dfe54215d679a0256494fe78770a4247e2e8f0073897010c5a72ea",
+      32892
+    ],
+    [
+      509,
+      "8af0b72d77b815460102e780538630a11fab35cb674d9a1da658cbc2de806bb2",
+      32781
+    ],
+    [
+      547,
+      "c86e05e2d5556d53e6d20c8f68985d747c70ff7f97b827ad04acc9afebfc5b8c",
+      32704
+    ]
+  ],
+  "source": "434199ba03dae02e0e7ba7edbdb3903bbc5181c2386fca9da2a6636349d2bbdf",
+  "plan": "5b4d61dd3cbebb0a5b6d870e9683967e91b5ab407041ad944d9559c4635b76c8",
+  "sig": "36e3b888d61181d7e84767dd5e209128672e97f3128d42d77df7f048d38bdfdf"
+}

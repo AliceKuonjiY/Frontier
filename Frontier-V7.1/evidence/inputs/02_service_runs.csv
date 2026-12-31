@@ -1,0 +1,48 @@
+﻿priority,split,case_id,run_id,env_id,link,p_tp,d_tp,p_replicas,d_replicas,batch,input_set_id,trace_level,prompt_tokens,output_tokens,warmup_waves,success,failed,duration_ms,tps,ttft_ms,tpot_ms,status,notes
+P0,calibration,K01,K01-R01-baseline,L22,local,2,2,2,2,1,CAL-B1-R01,baseline,512,64,2,1,0,245.921,260.246,41.451,3.245,ok,warmup_waves=2; tracing off (baseline)
+P0,calibration,K01,K01-R01-light,L22,local,2,2,2,2,1,CAL-B1-R01,light,512,64,2,1,0,248.446,257.601,41.437,3.2853,ok,warmup_waves=2; tracekit light; kv_handoff_derived=1/1
+P0,calibration,K01,K01-R02-light,L22,local,2,2,2,2,1,CAL-B1-R02,light,512,64,2,1,0,253.942,252.026,47.103,3.2826,ok,warmup_waves=2; tracekit light; kv_handoff_derived=1/1
+P0,calibration,K01,K01-R03-light,L22,local,2,2,2,2,1,CAL-B1-R03,light,512,64,2,1,0,254.399,251.574,44.894,3.3249,ok,warmup_waves=2; tracekit light; kv_handoff_derived=1/1
+P0,calibration,K02,K02-R01-baseline,X22,cross,2,2,2,2,1,CAL-B1-R01,baseline,512,64,2,1,0,233.937,273.578,36.389,3.1351,ok,warmup_waves=2; tracing off (baseline)
+P0,calibration,K02,K02-R01-light,X22,cross,2,2,2,2,1,CAL-B1-R01,light,512,64,2,1,0,247.121,258.983,41.819,3.2583,ok,warmup_waves=2; tracekit light; kv_handoff_derived=1/1
+P0,calibration,K02,K02-R02-light,X22,cross,2,2,2,2,1,CAL-B1-R02,light,512,64,2,1,0,249.665,256.343,46.111,3.2305,ok,warmup_waves=2; tracekit light; kv_handoff_derived=1/1
+P0,calibration,K02,K02-R03-light,X22,cross,2,2,2,2,1,CAL-B1-R03,light,512,64,2,1,0,247.719,258.358,44.419,3.2265,ok,warmup_waves=2; tracekit light; kv_handoff_derived=1/1
+P0,calibration,K03,K03-R01-baseline,L22,local,2,2,2,2,16,CAL-B16-R01,baseline,512,64,2,16,0,355.112,2883.597,121.295,3.4996,ok,warmup_waves=2; tracing off (baseline)
+P0,calibration,K03,K03-R01-light,L22,local,2,2,2,2,16,CAL-B16-R01,light,512,64,2,16,0,368.813,2776.471,131.142,3.5359,ok,warmup_waves=2; tracekit light; kv_handoff_derived=16/16
+P0,calibration,K03,K03-R02-light,L22,local,2,2,2,2,16,CAL-B16-R02,light,512,64,2,16,0,364.838,2806.725,128.674,3.5805,ok,warmup_waves=2; tracekit light; kv_handoff_derived=16/16
+P0,calibration,K03,K03-R03-light,L22,local,2,2,2,2,16,CAL-B16-R03,light,512,64,2,16,0,362.459,2825.151,126.587,3.5566,ok,warmup_waves=2; tracekit light; kv_handoff_derived=16/16
+P1,diagnostic,K03,K03-R01-deep,L22,local,2,2,2,2,16,CAL-B16-R01,deep,512,64,2,16,0,508.841,2012.415,172.36,4.0806,ok,warmup_waves=2; tracekit deep; kv_handoff_derived=16/16
+P0,calibration,K04,K04-R01-baseline,X22,cross,2,2,2,2,16,CAL-B16-R01,baseline,512,64,2,16,0,310.003,3303.191,85.055,3.3387,ok,warmup_waves=2; tracing off (baseline)
+P0,calibration,K04,K04-R01-light,X22,cross,2,2,2,2,16,CAL-B16-R01,light,512,64,2,16,0,311.69,3285.316,82.255,3.4215,ok,warmup_waves=2; tracekit light; kv_handoff_derived=16/16
+P0,calibration,K04,K04-R02-light,X22,cross,2,2,2,2,16,CAL-B16-R02,light,512,64,2,16,0,315.241,3248.313,83.878,3.4543,ok,warmup_waves=2; tracekit light; kv_handoff_derived=16/16
+P0,calibration,K04,K04-R03-light,X22,cross,2,2,2,2,16,CAL-B16-R03,light,512,64,2,16,0,566.066,1808.976,85.877,3.6322,ok,warmup_waves=2; tracekit light; kv_handoff_derived=16/16
+P1,diagnostic,K04,K04-R01-deep,X22,cross,2,2,2,2,16,CAL-B16-R01,deep,512,64,2,16,0,512.477,1998.137,122.718,3.6668,ok,warmup_waves=2; tracekit deep; kv_handoff_derived=16/16
+P0,calibration,K05,K05-R01-baseline,L41,local,4,1,1,4,32,CAL-B32-R01,baseline,512,64,2,32,0,535.774,3822.506,300.138,3.5455,ok,warmup_waves=2; tracing off (baseline)
+P0,calibration,K05,K05-R01-light,L41,local,4,1,1,4,32,CAL-B32-R01,light,512,64,2,32,0,540.562,3788.65,300.221,3.5826,ok,warmup_waves=2; tracekit light; kv_handoff_derived=32/32
+P0,calibration,K05,K05-R02-light,L41,local,4,1,1,4,32,CAL-B32-R02,light,512,64,2,32,0,547.2,3742.688,306.761,3.591,ok,warmup_waves=2; tracekit light; kv_handoff_derived=32/32
+P0,calibration,K05,K05-R03-light,L41,local,4,1,1,4,32,CAL-B32-R03,light,512,64,2,32,0,543.951,3765.043,305.4,3.583,ok,warmup_waves=2; tracekit light; kv_handoff_derived=32/32
+P1,diagnostic,K05,K05-R01-deep,L41,local,4,1,1,4,32,CAL-B32-R01,deep,512,64,2,32,0,691.957,2959.722,358.643,3.8055,ok,warmup_waves=2; tracekit deep; kv_handoff_derived=32/32
+P1,validation,K06,K06-R01-baseline,L22,local,2,2,2,2,32,VAL-B32-R01,baseline,512,64,2,,,,,,,,
+P1,validation,K06,K06-R02-baseline,L22,local,2,2,2,2,32,VAL-B32-R02,baseline,512,64,2,,,,,,,,
+P1,validation,K06,K06-R03-baseline,L22,local,2,2,2,2,32,VAL-B32-R03,baseline,512,64,2,,,,,,,,
+P1,validation,K06,K06-R04-baseline,L22,local,2,2,2,2,32,VAL-B32-R04,baseline,512,64,2,,,,,,,,
+P1,validation,K06,K06-R05-baseline,L22,local,2,2,2,2,32,VAL-B32-R05,baseline,512,64,2,,,,,,,,
+P1,validation,K06,K06-R01-light,L22,local,2,2,2,2,32,VAL-B32-R01,light,512,64,2,,,,,,,,
+P1,validation,K06,K06-R02-light,L22,local,2,2,2,2,32,VAL-B32-R02,light,512,64,2,,,,,,,,
+P1,validation,K06,K06-R03-light,L22,local,2,2,2,2,32,VAL-B32-R03,light,512,64,2,,,,,,,,
+P1,validation,K07,K07-R01-baseline,X22,cross,2,2,2,2,32,VAL-B32-R01,baseline,512,64,2,,,,,,,,
+P1,validation,K07,K07-R02-baseline,X22,cross,2,2,2,2,32,VAL-B32-R02,baseline,512,64,2,,,,,,,,
+P1,validation,K07,K07-R03-baseline,X22,cross,2,2,2,2,32,VAL-B32-R03,baseline,512,64,2,,,,,,,,
+P1,validation,K07,K07-R04-baseline,X22,cross,2,2,2,2,32,VAL-B32-R04,baseline,512,64,2,,,,,,,,
+P1,validation,K07,K07-R05-baseline,X22,cross,2,2,2,2,32,VAL-B32-R05,baseline,512,64,2,,,,,,,,
+P1,validation,K07,K07-R01-light,X22,cross,2,2,2,2,32,VAL-B32-R01,light,512,64,2,,,,,,,,
+P1,validation,K07,K07-R02-light,X22,cross,2,2,2,2,32,VAL-B32-R02,light,512,64,2,,,,,,,,
+P1,validation,K07,K07-R03-light,X22,cross,2,2,2,2,32,VAL-B32-R03,light,512,64,2,,,,,,,,
+P1,validation,K08,K08-R01-baseline,L41,local,4,1,1,4,64,VAL-B64-R01,baseline,512,64,2,,,,,,,,
+P1,validation,K08,K08-R02-baseline,L41,local,4,1,1,4,64,VAL-B64-R02,baseline,512,64,2,,,,,,,,
+P1,validation,K08,K08-R03-baseline,L41,local,4,1,1,4,64,VAL-B64-R03,baseline,512,64,2,,,,,,,,
+P1,validation,K08,K08-R04-baseline,L41,local,4,1,1,4,64,VAL-B64-R04,baseline,512,64,2,,,,,,,,
+P1,validation,K08,K08-R05-baseline,L41,local,4,1,1,4,64,VAL-B64-R05,baseline,512,64,2,,,,,,,,
+P1,validation,K08,K08-R01-light,L41,local,4,1,1,4,64,VAL-B64-R01,light,512,64,2,,,,,,,,
+P1,validation,K08,K08-R02-light,L41,local,4,1,1,4,64,VAL-B64-R02,light,512,64,2,,,,,,,,
+P1,validation,K08,K08-R03-light,L41,local,4,1,1,4,64,VAL-B64-R03,light,512,64,2,,,,,,,,

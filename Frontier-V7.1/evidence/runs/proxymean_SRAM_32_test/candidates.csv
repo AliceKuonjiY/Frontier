@@ -1,0 +1,4 @@
+﻿total,device,qps,p,d,profile,replicas,cap,lanes,least
+32,SRAM,64,4,28,proxymean_D14_PP4_B2_404c3bebf4,2,2,1,0
+32,SRAM,32,4,28,proxymean_D14_PP4_B2_404c3bebf4,2,2,1,0
+32,SRAM,32,8,24,proxymean_D24_PP3_B10_9cbda3d616,1,10,1,0

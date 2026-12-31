@@ -1,0 +1,46 @@
+{
+  "source": "Original Qwen2.5-3B AF16 estimated model, no HPP2 measurements",
+  "window": [
+    5,
+    30,
+    2
+  ],
+  "seeds": [
+    42,
+    43,
+    44,
+    45,
+    46
+  ],
+  "variants": [
+    "baseline",
+    "no_wire",
+    "half_wire",
+    "zero_ffn_device",
+    "half_ffn_device",
+    "half_retained",
+    "half_attention_kernel",
+    "half_kv",
+    "zero_gap",
+    "half_gap"
+  ],
+  "baseline_matched": 25,
+  "compiler": {
+    "command": [
+      "g++",
+      "-O3",
+      "-std=c++17",
+      "-pthread",
+      "-Wall",
+      "-Wextra",
+      "-ffp-contract=off",
+      "-static"
+    ],
+    "compiler": "g++ (x86_64-posix-seh-rev0, Built by MinGW-W64 project) 8.1.0",
+    "source_sha256": "7e0a7edcbc1ae3e0fec758eb046be686bd1a06a59d2d6bb87b3f10397c4133c1",
+    "python": "3.11.5 | packaged by Anaconda, Inc. | (main, Sep 11 2023, 13:26:23) [MSC v.1916 64 bit (AMD64)]"
+  },
+  "old_handoff_ms": 1.607689,
+  "old_gap_ms": 0.538369,
+  "jobs": 250
+}

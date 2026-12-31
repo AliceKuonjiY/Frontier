@@ -1,0 +1,15 @@
+﻿tp_pack,operator,rows,filled,estimated_sol
+16,attn_decode,162,0,0
+16,attn_kv_cache_save,162,0,0
+16,attn_pre_proj,60,0,0
+16,attn_post_proj,60,0,0
+16,attn_rope,60,0,0
+16,mlp_up_proj,60,60,60
+16,mlp_down_proj,60,60,60
+32,attn_decode,81,0,0
+32,attn_kv_cache_save,81,0,0
+32,attn_pre_proj,12,0,0
+32,attn_post_proj,12,0,0
+32,attn_rope,12,0,0
+32,mlp_up_proj,12,0,0
+32,mlp_down_proj,12,0,0

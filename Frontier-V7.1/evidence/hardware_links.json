@@ -1,0 +1,19 @@
+{
+  "note": "A-X hardware snapshot. Only link and clock assumptions are carried forward. The 3B model shape comes from q25_config.json.",
+  "source_sha256": "581373a485516102aed4e1e1fc684e669312fc389e81416f8baf8592ac745291",
+  "parameters": {
+    "SLM_per_die": 8,
+    "SLM_GBs": 32,
+    "SLCI_GBs": 1200,
+    "SLCI_ns": 12,
+    "SL_ns": 55,
+    "SL_switch_ns": 65,
+    "die_multicast_GBs": 1024,
+    "reduction_GBs": 1024,
+    "gpu_leaf_cards": 4,
+    "gpu_pcie_AF_GBs": 26,
+    "gpu_kv_GBs": 34.05,
+    "kv_wire_start_us": 50,
+    "base_clock_GHz": 1.45
+  }
+}

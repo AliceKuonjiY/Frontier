@@ -1,0 +1,87 @@
+{
+  "clock": [
+    8,
+    45,
+    4,
+    [
+      9241,
+      9257,
+      9293,
+      9311,
+      9323
+    ]
+  ],
+  "keys": [
+    "primary_D16_PP4_B7_0c1d5e0b52",
+    "primary_D18_PP3_B5_5a18f5cd77",
+    "primary_D18_PP4_B12_d24c5fdd7c",
+    "primary_D18_PP5_B17_f78bba5309",
+    "primary_D20_PP3_B10_4ae46575fb",
+    "primary_D20_PP3_B5_64e1f8ad70",
+    "primary_D20_PP4_B17_3401c5e192",
+    "primary_D20_PP5_B20_360e90b639",
+    "primary_D22_PP4_B15_40c6fc926a",
+    "primary_D22_PP5_B25_7440a9f360",
+    "primary_D22_PP6_B31_ed2bfdeba0",
+    "primary_D24_PP3_B14_3f6a8f30fb",
+    "primary_D24_PP4_B19_0ec81ea8b4",
+    "primary_D24_PP6_B34_81260f63c9",
+    "primary_D26_PP4_B19_206a3bc5d3",
+    "primary_D26_PP6_B29_68636fa2d9",
+    "primary_D28_PP4_B23_e6bbab8d23",
+    "primary_D28_PP6_B38_461b439b8f",
+    "primary_D30_PP5_B28_cf74dd15f4",
+    "primary_D30_PP5_B31_39f62dd331",
+    "primary_D30_PP6_B34_3abe2ab870",
+    "primary_D32_PP4_B17_2a3c079a2f",
+    "primary_D32_PP4_B28_97f5345761",
+    "primary_D32_PP8_B62_976dc9e8f8",
+    "primary_D34_PP5_B33_f43ea443bf",
+    "primary_D34_PP7_B46_97caa4151a",
+    "primary_D36_PP5_B33_8eb55fac2a",
+    "primary_D36_PP5_B38_735a3a6862",
+    "primary_D38_PP6_B40_5c32b0544b",
+    "primary_D38_PP6_B46_bd6eb62450",
+    "primary_D38_PP8_B62_0d0666ee05",
+    "primary_D42_PP6_B40_0eae82e31e",
+    "primary_D42_PP6_B49_34fab4dcc7",
+    "primary_D42_PP8_B62_51f7831142",
+    "primary_D44_PP6_B49_d5fbcbd54e",
+    "primary_D46_PP10_B87_b9e02b0d40",
+    "primary_D46_PP7_B61_66f177297a",
+    "primary_D50_PP7_B61_b807113460",
+    "primary_D50_PP8_B62_31254d7c43",
+    "primary_D58_PP8_B68_22cc006997",
+    "primary_D62_PP9_B78_1a61198278"
+  ],
+  "seed_hashes": [
+    [
+      9241,
+      "ccaed01f63b9b6ba29192652fcffc3af0d09f742bf2b83910296de637cb96ba0",
+      16291
+    ],
+    [
+      9257,
+      "985497c0d32b96a9a69c78c2d08dfaf05e5996d4f72e3ed6ec9a46b63ad36538",
+      16391
+    ],
+    [
+      9293,
+      "8c186c71e6089cff7f1770807652903af93d4b2e1287432c23e05ccbeb2c4cda",
+      16447
+    ],
+    [
+      9311,
+      "fe5c0b566627b516d8be0ba1349cd255e92c6dffeb1001b307c6b45a95d8dc31",
+      16378
+    ],
+    [
+      9323,
+      "54692a6ceaa1b4b19301b81c91acfa29903dc9c46b60465a2ddbfeca3cdc97c5",
+      16511
+    ]
+  ],
+  "source": "434199ba03dae02e0e7ba7edbdb3903bbc5181c2386fca9da2a6636349d2bbdf",
+  "plan": "cce8f5f16395f57571225306cdc53661798a824e0fb473c2cc7caf07fa904686",
+  "sig": "8cfb9242d1e77b819fe4a32eac0b09f730777e0871ca3c316ecde8983187d57a"
+}

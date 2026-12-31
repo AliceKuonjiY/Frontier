@@ -9,6 +9,7 @@ from matplotlib.lines import Line2D
 from matplotlib.ticker import MaxNLocator, StrMethodFormatter
 
 from experiments.qps.online import peak
+from frontier.performance.kv_policy import scenario_label
 from .chart import ASIDE, INK, LEFT, RIGHT, SLATE, STYLES, _annotate_c, _figure, _font, _label, _rule
 
 
@@ -17,6 +18,12 @@ TITLES = {
     "paired_f8": "两组均固定 F = 8，分别扫描 3 种 P、A 配比",
     "fixed_p4a4f8": "两组均固定 P4 / A4 / F8，仅替换 Decode FFN 的硬件",
 }
+
+
+def _scenario(fig, meta, x, y):
+    label = scenario_label(meta)
+    if label:
+        _label(fig, x, y, "情景假设 · " + label, 10, INK, True, align="right")
 
 
 def sidebar(fig, r, y):
@@ -47,7 +54,9 @@ def decorate(fig, groups, meta, joint):
                               color=color, lw=2.1, marker=mark, ms=7, markevery=[1],
                               mec="white", mew=.8))
         _label(fig, x+.035, .823, name, 11.2, INK)
-    _label(fig, RIGHT, .823, "浅色为通过筛查的点，实线连接组内前沿", 10, align="right")
+    legend_right = .60 if meta.get("kv_policy") else RIGHT
+    _label(fig, legend_right, .823, "浅色为通过筛查的点，实线连接组内前沿", 10, align="right")
+    _scenario(fig, meta, .954, .823)
     sidebar(fig, peak(groups["h200"]), .754)
     _rule(fig, ASIDE, .947, .466)
     sidebar(fig, peak(groups["hpp2"]), .433)
@@ -110,6 +119,7 @@ def layout_page(pair, page, count, meta):
            11, align="right")
     _label(fig, .045, .882, "每个点标注目标 QPS / 平均并发数 C。C 包含排队和执行中的请求，按在途时间计算。"
            "两图使用相同的坐标范围。", 11, SLATE)
+    _scenario(fig, meta, .958, .882)
     _rule(fig, .045, .958, .845)
     xs = [r["tps_user"] for panel in pair for r in panel]
     ymax = max(r["tps"] for panel in pair for r in panel)

@@ -1,0 +1,80 @@
+{
+  "clock": [
+    8,
+    45,
+    4,
+    [
+      9241,
+      9257,
+      9293,
+      9311,
+      9323
+    ]
+  ],
+  "keys": [
+    "primary_D18_PP4_B12_d24c5fdd7c",
+    "primary_D18_PP5_B17_f78bba5309",
+    "primary_D20_PP4_B17_3401c5e192",
+    "primary_D20_PP5_B20_360e90b639",
+    "primary_D22_PP5_B17_c9d081ec4f",
+    "primary_D22_PP5_B25_7440a9f360",
+    "primary_D24_PP4_B17_ff4ec2c242",
+    "primary_D24_PP5_B23_c60aeee0af",
+    "primary_D24_PP5_B25_3dfc1102e5",
+    "primary_D24_PP6_B34_81260f63c9",
+    "primary_D26_PP4_B19_206a3bc5d3",
+    "primary_D26_PP5_B28_f8fea40453",
+    "primary_D26_PP7_B46_ad8f4d8427",
+    "primary_D28_PP4_B23_e6bbab8d23",
+    "primary_D28_PP6_B38_461b439b8f",
+    "primary_D28_PP7_B46_0859cf2353",
+    "primary_D30_PP7_B46_555b334cd6",
+    "primary_D30_PP8_B56_95a8d5c627",
+    "primary_D32_PP6_B46_2a73a00f43",
+    "primary_D32_PP8_B62_976dc9e8f8",
+    "primary_D34_PP7_B46_97caa4151a",
+    "primary_D34_PP8_B62_39823a20c1",
+    "primary_D36_PP6_B46_d36d6455fe",
+    "primary_D36_PP8_B62_fb4ca28afe",
+    "primary_D38_PP10_B87_04363a7119",
+    "primary_D38_PP6_B46_bd6eb62450",
+    "primary_D42_PP10_B87_98c69996cd",
+    "primary_D42_PP6_B49_34fab4dcc7",
+    "primary_D46_PP10_B87_278c85ede9",
+    "primary_D46_PP7_B61_66f177297a",
+    "primary_D50_PP13_B127_6152924a8b",
+    "primary_D50_PP7_B61_b807113460",
+    "primary_D58_PP13_B127_904ba660f9",
+    "primary_D58_PP8_B68_22cc006997"
+  ],
+  "seed_hashes": [
+    [
+      9241,
+      "ef2e14b9cc879d8a63b27780d14384ae011978a10fd958b793cfedf61a8c551a",
+      65559
+    ],
+    [
+      9257,
+      "9da86b80bfce39983d86b647117d433bf5901f76260503d5cb4e4e2a4c66d6ae",
+      65418
+    ],
+    [
+      9293,
+      "4393ed5c4b5a73560c89b6c507f17ef9cf8ce6e55e5ec75e6e0e369c934774da",
+      65653
+    ],
+    [
+      9311,
+      "bab359e1dfb55d5620cf5a847b897cf828aab867182329b9b24d9244c0363ac9",
+      65393
+    ],
+    [
+      9323,
+      "17d737fe588ca28a2e6143d5496c7d0ee797e1a5a053ea55e91f92b4a19374ca",
+      65590
+    ]
+  ],
+  "source": "434199ba03dae02e0e7ba7edbdb3903bbc5181c2386fca9da2a6636349d2bbdf",
+  "plan": "1b527391c644e34a2ee36bc6c09f194298e92f06cb29e59609b0c0a22cbc51b9",
+  "sig": "c8bd503b519476fa3e208f95e616731bb4da25547aea1b315251c8fb3cbcf494"
+}

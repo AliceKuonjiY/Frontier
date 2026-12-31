@@ -1,0 +1,9 @@
+{
+  "dies_per_chip": 2,
+  "apcs_per_die": 32,
+  "physical_mib_per_die": 192,
+  "bank0_reservations_per_apc": 4,
+  "scale_kib_per_reservation": 176,
+  "default_planning_mib_per_die": 10,
+  "ideal_planning_mib_per_die": 0
+}

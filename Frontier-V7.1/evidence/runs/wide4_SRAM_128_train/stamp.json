@@ -1,0 +1,16 @@
+{
+  "sig": "a9da0325ed87af2808040ad22fbf9ef21e6b5b92ac17295f85d277600ea87705",
+  "sha256": "31e6aacfc4e4f926b7afbc92a31c1edbe2e6ec8ab5ece00f1ce549904b20a338",
+  "count": 6105,
+  "seconds": 18.515,
+  "clock": [
+    5,
+    18,
+    3,
+    [
+      9181,
+      9199,
+      9221
+    ]
+  ]
+}

@@ -1,0 +1,92 @@
+{
+  "gpu_sha256": "b4395860d81da5163728b367e1e026bbc2ee6dcea5b2558628ae8dee1b8fbdbf",
+  "hpp2_device_ms": {
+    "1": 0.004850465792714545,
+    "10": 0.021864948875421314,
+    "11": 0.02405144376296344,
+    "12": 0.026237938650505575,
+    "13": 0.028424433538047706,
+    "14": 0.030610928425589837,
+    "15": 0.032797423313131964,
+    "16": 0.0349839182006741,
+    "17": 0.037170413088216225,
+    "18": 0.03935690797575836,
+    "19": 0.041543402863300494,
+    "2": 0.006163000550946331,
+    "20": 0.04372989775084263,
+    "21": 0.045916392638384755,
+    "22": 0.04810288752592688,
+    "23": 0.050289382413469016,
+    "24": 0.05247587730101115,
+    "25": 0.054662372188553285,
+    "26": 0.05684886707609541,
+    "27": 0.059035361963637546,
+    "28": 0.06122185685117967,
+    "29": 0.06340835173872181,
+    "3": 0.007475535309178117,
+    "30": 0.06559484662626393,
+    "31": 0.06778134151380606,
+    "32": 0.0699678364013482,
+    "4": 0.008788070067409904,
+    "5": 0.010932474437710657,
+    "6": 0.013118969325252788,
+    "7": 0.015305464212794918,
+    "8": 0.01749195910033705,
+    "9": 0.01967845398787918
+  },
+  "hpp2_source": "V7.1 analytic SOL and one TP16 ring per layer, default parameters",
+  "input_sha256": {
+    "data/profiling/compute/h200/Qwen3-4B/attention_kernel_only.csv": "ea8d2961292520ae1788c6605bf57aa4024f9a74c98e3b93a439f3934769f0b6",
+    "data/profiling/compute/h200/Qwen3-4B/kernel_gap.csv": "dab1b7c62f43a34a9033621bb723d67a4cd32f940d758b203544c729c5d55885",
+    "data/profiling/compute/h200/Qwen3-4B/linear_op_kernel_only.csv": "a802c6e7569b788a17e0e35de0d165e58698aa44cf7249e5075aee6bd98680cd",
+    "data/profiling/compute/hpp2/Qwen3-4B/linear_op_kernel_only.csv": "b42f4ea6a0f0eab9d680bdc925075daa6dff84dd48cc835fa2e6af88d7a7a8c5",
+    "data/profiling/network/h200_dgx/all_reduce_vllm_custom_ar.csv": "33c399c7abcd15a18ad7490a6d73ffc90324fbfcf969d77de39b7d90c28c16c6",
+    "data/profiles/gpu_profile.json": "b4395860d81da5163728b367e1e026bbc2ee6dcea5b2558628ae8dee1b8fbdbf"
+  },
+  "offloaded_ms": {
+    "1": {
+      "mlp_activation_ms": 0.076032,
+      "mlp_gap_ms": 0.09822902400000001,
+      "mlp_projection_ms": 0.8586881607595974,
+      "mlp_reduce_ms": 0.15791354224977858
+    },
+    "16": {
+      "mlp_activation_ms": 0.081792,
+      "mlp_gap_ms": 0.09822902400000001,
+      "mlp_projection_ms": 0.8964785462879594,
+      "mlp_reduce_ms": 0.163294
+    },
+    "2": {
+      "mlp_activation_ms": 0.076032,
+      "mlp_gap_ms": 0.09822902400000001,
+      "mlp_projection_ms": 0.8754732909879677,
+      "mlp_reduce_ms": 0.15727714402125775
+    },
+    "32": {
+      "mlp_activation_ms": 0.08524799999999999,
+      "mlp_gap_ms": 0.09822902400000001,
+      "mlp_projection_ms": 0.9686021527379881,
+      "mlp_reduce_ms": 0.16818269548272807
+    },
+    "4": {
+      "mlp_activation_ms": 0.076032,
+      "mlp_gap_ms": 0.09822902400000001,
+      "mlp_projection_ms": 0.8728267718752558,
+      "mlp_reduce_ms": 0.15765319751992915
+    },
+    "8": {
+      "mlp_activation_ms": 0.07776,
+      "mlp_gap_ms": 0.09822902400000001,
+      "mlp_projection_ms": 0.8869653829909143,
+      "mlp_reduce_ms": 0.15996737289636848
+    }
+  },
+  "removed_launches_per_layer": 6,
+  "schema": 2,
+  "sol_audit": {
+    "max_relative_error": 3.8377e-10,
+    "max_serial_relative_error": 3.9396e-10,
+    "operators": 180,
+    "rows": 60
+  }
+}

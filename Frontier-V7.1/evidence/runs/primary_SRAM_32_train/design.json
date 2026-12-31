@@ -1,0 +1,62 @@
+{
+  "clock": [
+    2,
+    8,
+    1,
+    [
+      101,
+      211
+    ]
+  ],
+  "keys": [
+    "primary_D14_PP4_B2_404c3bebf4",
+    "primary_D16_PP3_B3_458f5dec66",
+    "primary_D16_PP4_B7_0c1d5e0b52",
+    "primary_D18_PP3_B1_3e915ae191",
+    "primary_D18_PP3_B5_5a18f5cd77",
+    "primary_D18_PP4_B12_d24c5fdd7c",
+    "primary_D18_PP5_B17_f78bba5309",
+    "primary_D20_PP3_B10_4ae46575fb",
+    "primary_D20_PP3_B5_64e1f8ad70",
+    "primary_D20_PP4_B17_3401c5e192",
+    "primary_D20_PP5_B20_360e90b639",
+    "primary_D22_PP4_B15_40c6fc926a",
+    "primary_D22_PP5_B17_c9d081ec4f",
+    "primary_D22_PP5_B25_7440a9f360",
+    "primary_D22_PP6_B31_ed2bfdeba0",
+    "primary_D24_PP3_B10_9cbda3d616",
+    "primary_D24_PP3_B14_3f6a8f30fb",
+    "primary_D24_PP4_B17_ff4ec2c242",
+    "primary_D24_PP4_B19_0ec81ea8b4",
+    "primary_D24_PP5_B23_c60aeee0af",
+    "primary_D24_PP5_B25_3dfc1102e5",
+    "primary_D24_PP6_B34_81260f63c9",
+    "primary_D26_PP4_B19_206a3bc5d3",
+    "primary_D26_PP5_B24_486d36b055",
+    "primary_D26_PP5_B28_f8fea40453",
+    "primary_D26_PP6_B34_7aa33b8d94",
+    "primary_D26_PP7_B46_ad8f4d8427",
+    "primary_D28_PP4_B19_7d802d9d24",
+    "primary_D28_PP4_B23_e6bbab8d23",
+    "primary_D28_PP5_B25_670988b65d",
+    "primary_D28_PP5_B33_0d1f0b36ee",
+    "primary_D28_PP7_B46_0859cf2353",
+    "primary_D30_PP5_B28_cf74dd15f4",
+    "primary_D30_PP5_B31_39f62dd331"
+  ],
+  "seed_hashes": [
+    [
+      101,
+      "bc814b2548f3956c0251c1f2a7da767fefdd91ab6cb17b6b9b23f00cebf6d4c3",
+      8177
+    ],
+    [
+      211,
+      "380a61427dbd4b87565f570cfaf23cb3b67f57541e2717dc41690353cf8746c8",
+      8196
+    ]
+  ],
+  "source": "434199ba03dae02e0e7ba7edbdb3903bbc5181c2386fca9da2a6636349d2bbdf",
+  "plan": "86d7f9017a2a72b33bc5a44aafec919c879981c5b4b611234c6c9093cb52d52e",
+  "sig": "5cc8ddc2dde92f60d1f10dca51d4031d7cc795594870b09dcd42947ccfe992a6"
+}

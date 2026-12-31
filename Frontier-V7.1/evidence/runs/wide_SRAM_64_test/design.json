@@ -1,0 +1,79 @@
+{
+  "clock": [
+    10,
+    120,
+    5,
+    [
+      9341,
+      9391,
+      9431,
+      9437,
+      9461,
+      9491,
+      9533,
+      9547,
+      9619,
+      9629
+    ]
+  ],
+  "keys": [
+    "primary_D20_PP5_B20_360e90b639",
+    "primary_D22_PP5_B25_7440a9f360",
+    "primary_D28_PP4_B23_e6bbab8d23"
+  ],
+  "seed_hashes": [
+    [
+      9341,
+      "d023d9d67157a7b2ae445485d6a05839d34b6c62726c5ef331facdd77c0a30d0",
+      130699
+    ],
+    [
+      9391,
+      "e296a627751e39b8e9e9297b9884a3170c085eae4ec062b13a936a60e8d0156d",
+      131099
+    ],
+    [
+      9431,
+      "3d0fd2746ee82dec657972139463d00c5ef74d5b9014e847e35b8b3abd6961cb",
+      131012
+    ],
+    [
+      9437,
+      "076965a8276e6c10e8c0a46ef8ad2934f94a13527700adadeee9663e638f3558",
+      131374
+    ],
+    [
+      9461,
+      "5bf406cfe43430112b3b3fae9f519378eaabd3f98275f74ba047e06b88e0cd8c",
+      131226
+    ],
+    [
+      9491,
+      "ae035fbce6d3f17941872f7d1266a7c7ad5f6dcbef4c6c7671120988b28e0450",
+      131643
+    ],
+    [
+      9533,
+      "890edff55e6c402aa9bde3dcc8b012bf1fd013e0753a333366d5189a983cbbe1",
+      130877
+    ],
+    [
+      9547,
+      "7f19bedd0ae596139ec819fd757e3970bb151b1da19c5e8f22be6ca6f92a2a66",
+      130785
+    ],
+    [
+      9619,
+      "2e4811bb318e62e073652e423adba16bb6e904bc42fd1b1b84ba57d5e08b1e36",
+      131201
+    ],
+    [
+      9629,
+      "245f64ab2427f4750ee35fd1232abb83018bc8ba8e24205d8fec9665bd193a01",
+      130838
+    ]
+  ],
+  "source": "434199ba03dae02e0e7ba7edbdb3903bbc5181c2386fca9da2a6636349d2bbdf",
+  "plan": "7b9e2f3c495f89b19e23f289d0bfa56f8aa7fb5ac6eafa1ed3d93b9fade32686",
+  "sig": "e9e9f641b7b57d8aeeeac45f2c6a68059d5ed21261bb2f5651d6de4835315bc6"
+}

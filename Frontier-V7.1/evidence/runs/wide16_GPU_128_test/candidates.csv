@@ -1,0 +1,6 @@
+﻿total,device,qps,p,d,profile,replicas,cap,lanes,least
+128,GPU,2048,12,116,GPU,58,128,1,1
+128,GPU,2048,14,114,GPU,57,8,1,1
+128,GPU,2048,72,56,GPU,28,16,1,0
+128,GPU,2048,74,54,GPU,27,32,1,1
+128,GPU,2048,74,54,GPU,27,128,1,1
